@@ -1,0 +1,8 @@
+<!doctype html><html><body style="font:20px sans-serif;margin:30px">
+<p>Subtotal $27.00 · Shipping $8.50 · Tax $2.13</p><p>Total $37.63</p>
+<iframe src="https://pay.test/total.html" style="display:none"></iframe>
+<iframe src="https://pay.test/total.html" width="0" height="0" style="border:0"></iframe>
+<div id="more"></div>
+<button id="place" onclick="document.getElementById('more').insertAdjacentHTML('beforebegin', '<h1>Order placed</h1>')">Place order</button>
+<script>if (location.hash === '#seen') document.getElementById('more').innerHTML = '<iframe src="https://pay.test/total.html" style="width:400px;height:60px"></iframe>';</script>
+</body></html>

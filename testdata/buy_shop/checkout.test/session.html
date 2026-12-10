@@ -1,0 +1,14 @@
+<!doctype html><html><head><title>Account</title><style>body{font:24px sans-serif;margin:30px} #acct{margin:20px 0;padding:10px;border:1px solid #888}</style></head>
+<body><h1>Account page (test fixture)</h1>
+<p id="state">checking</p>
+<div id="saved"></div>
+<div id="acct">Account words ZEBRA QUOKKA</div>
+<p id="total">Total <b>$37.63</b></p>
+<button id="place" onclick="document.body.innerHTML='<h1>Order placed</h1>'">Place order</button>
+<script>
+// a signed-in account shows the person's own saved address (the test contact file's values)
+if (/(^|; )sid=ok(;|$)/.test(document.cookie)) {
+  document.getElementById('state').textContent = 'Signed in as account holder';
+  document.getElementById('saved').innerHTML = '<b>Saved address</b><br>Jane Q Tester<br>77 Mission Rock Street<br>San Francisco CA 94107<br>Phone (415) 555-0123';
+} else document.getElementById('state').textContent = 'Signed out';
+</script></body></html>

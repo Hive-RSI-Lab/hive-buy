@@ -1,0 +1,520 @@
+#!/usr/bin/env python3
+"""buy_record.mjs (hive buy record) against the dummy shop in testdata/buy_shop: every text field is masked in every frame (the card
+iframe included), the recording is OCR'd and a frame with a card number deletes everything, the order button is pressed only at the
+approved total, a goto off the merchant or a literal card number in the steps is refused before Chrome starts, and the card number and
+CVC never reach the terminal. The refusals, the OCR and total-matching rules and `hive buy record`'s own checks run everywhere in seconds;
+the live part (Chrome, ffmpeg, tesseract, about 3 min, six browsers at a time: run it under `heavy timeout 300`) runs only where playwright-core is already
+installed (~/.cache/hive-buy-node, HIVE_BUY_NODE) and prints `skip live` elsewhere, such as postland's no-network sandbox."""
+import json, os, re, shutil, subprocess, sys, tempfile, time
+from pathlib import Path
+
+CORE = Path(__file__).resolve().parent; SHOP = CORE / "testdata" / "buy_shop"
+tmp = Path(tempfile.mkdtemp(prefix="buyrec-")); CARD = "4242424242424242"; CVC = "314"
+cardf = tmp / "card.json"; cardf.write_text(json.dumps({"id": "lsrq_t", "card": {"number": CARD, "cvc": CVC, "exp_month": 12, "exp_year": 2029,
+                                                         "billing_address": {"postal_code": "94107"}}})); cardf.chmod(0o600)
+ENV = {**os.environ, "HIVE_CMD": "hive", "HIVE_BUY_RECORD_FIXTURE": str(SHOP)}
+# the person's contact file (placeholder values): typed only through $contact.* tokens, masked in page text, looked for by the OCR
+CONTACT = {"email": "jane.tester@example.com", "phone": "+1 415 555 0123", "name": "Jane Q Tester",
+           "address": {"line1": "77 Mission Rock Street", "city": "San Francisco", "state": "CA", "postal_code": "94107", "country": "US"}}
+contactf = tmp / "contact.json"; contactf.write_text(json.dumps(CONTACT)); contactf.chmod(0o600)
+CSTEPS = [{"goto": "https://checkout.test/contact.html"}, {"fill": "#email", "value": "$contact.email"}, {"fill": "#phone", "value": "$contact.phone"},
+          {"fill": "#name", "value": "$contact.name"}, {"fill": "#line1", "value": "$contact.address.line1"},
+          {"fill": "#line2", "value": "$contact.address.line2"}, {"fill": "#city", "value": "$contact.address.city"},
+          {"select": "#state", "value": "$contact.address.state_name"}, {"fill": "#zip", "value": "$contact.address.postal_code"},
+          {"click": "#next"}, {"wait": 300}, {"shot": "side"}]
+def private(o): return [v for v in ("jane", "Tester", "Mission", "555 0123", "555-0123", "5550123") if v.lower() in o.lower()]
+
+def rec(*a, code=0):
+    p = subprocess.run(["node", str(CORE / "buy_record.mjs"), *a], env=ENV, capture_output=True, text=True, timeout=240)
+    o = p.stdout + p.stderr
+    assert p.returncode == code, f"{a[:1]}: exit {p.returncode}, wanted {code}\n{o}"
+    assert CARD not in o and " ".join([CARD[i:i + 4] for i in range(0, 16, 4)]) not in o and f'"{CVC}"' not in o and f"={CVC}" not in o, "card reached the terminal"
+    return o
+def steps(name, l): f = tmp / f"{name}.json"; f.write_text(json.dumps(l)); return str(f)
+def res_of(o): return json.loads([l for l in o.splitlines() if l.startswith("{")][-1])
+def dryrun(name, l, *a, code=0, max_total="37.63"):
+    return rec("run", "--dry", "--steps", steps(name, l), *a, "--out", str(tmp / name), "--allow-host", "checkout.test",
+               *(["--max-total", max_total] if max_total else []), code=code)
+# --session: a 0600 list of cookies; another site's cookie is dropped; it needs --contact
+SESSION = [{"name": "sid", "value": "ok", "domain": "checkout.test", "path": "/"}, {"name": "ad", "value": "x", "domain": ".ads.example", "path": "/"}]
+sessf = tmp / "session.json"; sessf.write_text(json.dumps(SESSION)); sessf.chmod(0o600)
+CONFIRM = {"waitFor": "text=Order placed"}
+def confirmed(l):  # a real run needs a waitFor or expect after place: add the fixtures' "Order placed" if a test has none
+    i = next((i for i, x in enumerate(l) if "place" in x), None)
+    return l if i is None or any("waitFor" in x or "expect" in x for x in l[i + 1:]) else l[:i + 1] + [CONFIRM] + l[i + 1:]
+def run(name, l, code=0, max_total="37.63", host="checkout.test", confirm=True):
+    out = tmp / name; l = confirmed(l) if confirm else l
+    return out, rec("run", "--steps", steps(name, l), "--card", str(cardf), "--out", str(out), "--allow-host", host, "--max-total", max_total, code=code)
+
+FILL = [{"goto": "https://checkout.test/"}, {"fill": "#email", "value": "someone@example.com"}, {"fill": "#phone", "value": "415 555 0100"},
+        {"fill": "#addr", "value": "1 Main St, Springfield"}, {"type": "#cc", "value": "$card.number"},
+        {"fill": "#zip", "value": "$card.billing_address.postal_code"}, {"type": "#number", "value": "$card.number", "in": "#pay"},
+        {"type": "#exp", "value": "$card.exp", "in": "#pay"}, {"type": "#cvc", "value": "$card.cvc", "in": "#pay"}, {"shot": "filled"}]
+
+# --- refused before Chrome starts (exit 2, nothing written) ---
+for bad, why in [([{"goto": "https://evil.example/"}], "approved merchant"), ([{"goto": "http://checkout.test/"}], "approved merchant"),
+                 ([{"goto": "https://checkout.test.evil.com/"}], "approved merchant"),
+                 ([{"goto": "https://checkout.test/"}, {"type": "#cc", "value": "4242 4242 4242 4242"}], "$card.number"),
+                 ([{"goto": "https://checkout.test/"}, {"place": "#place", "total": "41.00"}], "is not the approved"),
+                 ([{"goto": "https://checkout.test/"}, {"place": "#place", "total": "37.00"}], "is not the approved"),
+                 ([{"goto": "https://checkout.test/"}, {"click": "#saveCard"}], "saving the card"),
+                 ([{"goto": "https://checkout.test/"}, {"press": "Enter", "on": "#remember_card"}], "saving the card"),
+                 ([{"goto": "https://checkout.test/"}, {"select": "#saveMyInfo", "value": "yes"}], "saving the card"),
+                 ([{"goto": "https://checkout.test/", "click": "#x"}], "exactly one"), ([{"shot": "../x"}], "shot names"),
+                 ([{"goto": "https://checkout.test/"}, {"fill": "#email", "value": "x", "optional": True}], "only a click or a check"),
+                 ([{"goto": "https://checkout.test/"}, {"check": "#save-card"}], "saving the card"),
+                 ([{"goto": "https://checkout.test/"}, {"click": "button.recharge"}], "adding balance"),
+                 ([{"goto": "https://checkout.test/"}, {"wallet": "full"}], "wallet is"),
+                 ({"mask_css": ["a{color:red}"], "steps": [{"goto": "https://checkout.test/"}]}, "mask_css")]:
+    out, o = run("refused", bad, code=2); assert why in o, o; assert not out.exists(), "a refused run must not start"
+
+# --- the rules themselves, no browser ---
+u = subprocess.run(["node", "--input-type=module", "-e", f"""
+import * as m from {json.dumps((CORE / "buy_record.mjs").as_uri())};
+const ok = (c, w) => {{ if (!c) {{ console.error('FAIL ' + w); process.exitCode = 1; }} }};
+ok(JSON.stringify(m.stockWords('ESP32-C6 x 1\\n1 item on backorder\\nOut of Stock\\nSOLD OUT\\nPre-order now\\nOnly 2 left in stock\\n1 item on backorder')) === JSON.stringify(['1 item on backorder', 'out of stock', 'sold out', 'pre-order', 'only 2 left in stock']), 'stock words: each once, lower case, with the count');
+ok(m.stockWords('In stock\\nBack in stock soon? Ships today\\nOrder total $37.63').length === 0, 'stock words: none on an in-stock cart');
+ok(m.stockWords('Sorry, we do not have enough "Black Pill" in stock to fulfill your order').length === 1, 'stock words: WooCommerce not enough in stock');
+ok(m.cartPage('https://www.universal-solder.ca/cart/?add-to-cart=1') && m.cartPage('https://www.adafruit.com/shopping_cart') && m.cartPage('https://shop.test/checkouts/cn/x') && !m.cartPage('https://www.adafruit.com/product/5337'), 'cart and checkout pages by url');
+ok(m.leaks('Card 4242 4242 4242 4242'), 'spaced 4242'); ok(m.leaks('5555-5555-5555-4444'), 'dashed mastercard');
+ok(m.leaks('x 424242424242 y', {{number: '4242424242424242'}}), '12 digits of this card');
+ok(!m.leaks('Order 55120 total $37.63 card ending 4242 phone 415 555 0100'), 'a receipt'); ok(!m.leaks('Tracking 1Z999AA10123456784'), 'tracking');
+ok(!m.leaks('1234 5678 9012 3456'), 'not Luhn');
+ok(!m.leaks('Email address *\\ne000000000000006080\\nOrder number'), 'a masked field read as zeros'); ok(m.leaks('0 4242 4242 4242 4242'), 'a zero before a card');
+ok(!m.leaks('Email address *\\n0200000000060000060\\nOrder number'), 'a masked field read as 02 then mostly zeros'); ok(m.leaks('4000 0566 5566 5556'), 'a card with a few zeros');
+ok(m.shows('Total $37.63', '37.63') && m.shows('Total: 1,037.63 USD', '1037.63') && m.shows('Total 37,63 EUR', '37.63'), 'shows');
+ok(!m.shows('Total $137.63', '37.63') && !m.shows('Total $37.639', '37.63') && !m.shows('Total $41.00', '37.63'), 'shows a longer number');
+ok(m.hostOK('https://www.checkout.test/x', 'checkout.test') && m.hostOK('https://pay.checkout.test/', 'www.checkout.test'), 'subdomains');
+ok(!m.hostOK('https://checkout.test.evil.com/', 'checkout.test') && !m.hostOK('https://evilcheckout.test/', 'checkout.test') && !m.hostOK('http://checkout.test/', 'checkout.test'), 'other hosts');
+ok(m.cents('37.6') === 3760 && m.cents('$1,037.63') === 103763 && isNaN(m.cents('abc')), 'cents');
+// a number wrapped over two lines (OCR of a narrow box), and what isn't one
+ok(m.leaks('Review\\n\\n4242 4242\\n\\n4242 4242\\n\\nTotal $37.63'), 'wrapped Luhn number');
+ok(m.leaks('Card\\n4242 4242 42\\n42 4242 4242', {{number: '4242424242424242'}}), 'wrapped, this card');
+ok(!m.leaks('Phone\\n415 555 0100\\n\\n94107\\nTotal $37.63'), 'phone then zip');
+// the total check: labelled totals, not just the amount somewhere on the page
+const J = (t, o) => m.judge(t, {{max: 3763, ...o}});
+ok(J('Subtotal $27.00 · Shipping $8.50 · Tax $2.13\\nTotal $37.63', {{total: 3763}}) === null, 'the fixture cart');
+ok(J('Order total:\\n$37.63', {{total: 3763}}) === null && J('Total savings $5.00 Order total $37.63', {{total: 3763}}) === null, 'labels');
+ok(J('Total tax $3.00\\nDiscount total $2.00\\nTotal (incl. tax) $37.63', {{total: 3763}}) === null, 'a part or a saving is not the total');
+ok(J('Merchandise Total\\n$27.00\\nShipping Charge\\n$20.63\\nCoupon\\n-$10.00\\nGrand Total\\n$37.63', {{total: 3763}}) === null && J('Merchandise Total $27.00\\nGrand Total $35.10', {{total: 3763}}), 'JLC: merchandise and shipping charge are parts, the grand total is checked');
+for (const t of ['Total $37.63\\nAmount payable: $35.10', 'Total $37.63\\nAmount to be paid: $35.10', 'Total $37.63\\nPayment amount: $35.10', 'Total $37.63\\nFinal amount $35.10', 'Order Total:\\nUSD $35.10\\nTotal $37.63', 'Total $37.63\\nTotal after coupon: $35.10', 'Total after discount $35.10', 'Discounted total: $35.10', 'Total (coupon applied) $35.10', 'Grand total (saved $2.53): $35.10'])
+  ok(J(t, {{total: 3763}}), 'a lower total after a coupon stops: ' + t);
+for (const t of ['Approve the payment in the app', 'Open your bank app to approve', 'We sent a code to your phone', 'Authentication required', 'Waiting for your bank'])
+  ok(m.threeDS(t), '3DS wording: ' + t);
+ok(m.threeDS('', ['https://hooks.stripe.com/3d_secure_2/hosted?x'], 'checkout.test') && m.threeDS('', ['https://hcaptcha.com.evil.test/challenge'], 'checkout.test'), '3DS urls: stripe hosted, a look-alike captcha host');
+ok(m.balances('Credit: $5.00')[0]?.cents === 500 && m.SAVECARD.test('Set as default payment method') && m.SAVECARD.test('Bind card'), 'credit line, default card, bind card');
+ok(J('Pay with a new card\\nAccount balance: $0.00\\nOrder total $37.63', {{total: 3763}}) === null, 'a pay line does not carry to a labelled balance');
+ok(/45.00/.test(J('Subtotal $37.63\\nShipping $7.37\\nTotal $45.00', {{total: 3763}})), 'a subtotal at the approved amount, a higher total');
+ok(/another currency/.test(J('Total 37,63 €', {{total: 3763}})) && /another currency/.test(J('Total CA$37.63', {{total: 3763}})), 'currency');
+ok(J('Total 37,63 €', {{total: 3763, currency: 'eur'}}) === null, 'euro buy');
+ok(/not 35.00/.test(J('Total $37.63', {{total: 3500}})), 'the stated total');
+ok(/52.00/.test(J('Order placed\\nTotal charged $52.00', {{}})) && J('Order 55120. Total $37.63. Paid with card ending 4242.', {{}}) === null, 'after the button');
+ok(/99.00/.test(J('Review 37.63, you might also like $99.00', {{total: 3763}})), 'no label: nothing above the approved amount');
+ok(m.resolve('$card.billing_address.state_name', {{billing_address: {{state: 'NY'}}}}) === 'New York' && m.resolve('$card.billing_address.state_name', {{billing_address: {{state: 'ca'}}}}) === 'California'
+   && m.resolve('$card.billing_address.state_name', {{billing_address: {{state: 'Ontario'}}}}) === 'Ontario' && m.resolve('$card.billing_address.state', {{billing_address: {{state: 'NY'}}}}) === 'NY', 'state names');
+ok(m.money('Qty 3 376.30').map((x) => x.cents).join() === '37630' && m.money('Total 1.037,63 €')[0].cents === 103763, 'money');
+// the contact file: tokens, a missing line2 is empty, the values to mask, and what the OCR counts as a leak
+const C = {json.dumps(CONTACT)};
+ok(m.resolve('$contact.address.state_name', null, C) === 'California' && m.resolve('$contact.email', null, C) === C.email
+   && m.resolve('$contact.address.line2', null, C) === '' && m.resolve('$card.billing_address.line2', {{billing_address: {{}}}}) === '', 'contact tokens');
+const P = m.privates(null, C);
+ok(['jane tester@example com', '77 mission rock street', '77 mission', '94107', 'california', 'jane', 'tester'].every((w) => P.words.includes(w))
+   && P.digits.join() === '5550123' && !P.words.includes('q'), 'privates');
+ok(m.privates({{billing_address: {{name: 'Card Holder', line1: '1 Billing Way'}}}}, null).words.includes('1 billing way'), 'the card billing address in a real run');
+ok(m.streetKey('77 Mission Rock St') === '77 mission' && m.streetKey('PO Box 5') === '' && m.normw('Jane.Tester@Example.com') === ' jane tester@example com ', 'normw, streetKey');
+ok(m.contactLeaks('Your information\\nJANE.TESTER@EXAMPLE.COM', C) && m.contactLeaks('Phone (415) 555-0123', C) && m.contactLeaks('Jane Q Tester', C)
+   && m.contactLeaks('77 Mission Rock St reet', C) && m.contactLeaks('Ship to: Tester, Jane', C) && m.contactLeaks('77 Mission Rock St', C)
+   && m.contactLeaks('JaneQTester', C) && m.contactLeaks('Call\\n(415)\\n555-\\n0123', C), 'contact leaks');
+ok(!m.contactLeaks('Order 55120, total $37.63, San Francisco CA 94107, phone 415 555 0100', C) && !m.contactLeaks('Jane Q Tester', null)
+   && !m.contactLeaks('Jane Doe\\nMary Tester', C) && !m.contactLeaks('Ship to 1 Main St', {{address: {{line1: '101 Main Street'}}}})
+   && !m.contactLeaks('Call\\n555-\\nTotal\\n0123', C), 'not a contact leak');
+// what is printed: contact values become [contact], however they are spaced
+m.setPriv(m.privRes(P, C.phone));
+const cl = m.clean('typed JANE.TESTER@example.com at 77 Mission Rock Street, phone 415-555-0123');
+ok(!/jane|mission|555/i.test(cl) && /\\[contact\\]/.test(cl), 'clean: ' + cl);
+// --session: only the merchant's own cookies, made secure; a value with a line break or ; is dropped
+const SC = m.sessionCookies([{{name: 'sid', value: 'ok', domain: '.jlcpcb.com', path: '/', expires: 1900000000, httpOnly: true, sameSite: 'None'}},
+  {{name: 'a', value: 'b', domain: 'cart.jlcpcb.com', session: true}}, {{name: 'ad', value: 'x', domain: '.ads.example'}},
+  {{name: 'e', value: 'x', domain: 'evil-jlcpcb.com'}}, {{name: 'n', value: 'a\\nb', domain: 'jlcpcb.com'}}, {{name: 's', value: 'a;b', domain: 'jlcpcb.com'}}], 'jlcpcb.com');
+ok(SC.length === 2 && SC.every((c) => c.secure) && SC[0].expires === 1900000000 && SC[0].sameSite === 'None' && SC[1].expires === -1 && SC[1].sameSite === 'Lax', 'sessionCookies ' + JSON.stringify(SC));
+const SP = m.sessionCookies([{{name: 'p', value: 'v', domain: '.jlcpcb.com'}}, {{name: 'c', value: 'v', domain: 'com'}}, {{name: 'e', value: 'v', domain: 'evil-jlcpcb.com'}},
+  {{name: 'o', value: 'v', domain: 'other.jlcpcb.com'}}], 'cart.jlcpcb.com');
+ok(SP.map((c) => c.name).join() === 'p', 'sessionCookies: a parent domain kept, a sibling and a bare suffix not ' + JSON.stringify(SP));
+ok(m.sessionCookies({{}}, 'x.com') === null && m.sessionCookies([{{name: 'a', value: 'b', domain: 'www.x.com'}}], 'www.x.com').length === 1, 'sessionCookies shape');
+// the wallet: no saved card, no balance
+ok(/saved card/.test(m.wallet('Saved cards\\nVisa ending in 4242\\nBalance $0.00')) && /saved card/.test(m.wallet('Pay with **** 4242\\nBalance: $0.00'))
+   && /saved card/.test(m.wallet('Mastercard 5454 exp 12/29\\nBalance 0.00')), 'a saved card');
+ok(/balance of 12.50/.test(m.wallet('Account balance: $12.50')) && /credit of 3.00/.test(m.wallet('Store credit\\n$3.00', 'no-card')), 'a balance');
+ok(m.wallet('Pay with a new card\\nAccount balance: $0.00') === null && /no balance line/.test(m.wallet('Pay with a new card'))
+   && m.wallet('Pay with a new card', 'no-card') === null && m.wallet('Balance due $37.63\\nBalance: $0', 'empty') === null, 'a clean wallet');
+ok(m.balances('Wallet balance: US$1,234.50').map((b) => b.cents).join() === '123450', 'balances');
+ok(m.balances('Balance $0.00   Store credit $5.00').map((b) => b.cents).join() === '0,500' && /credit of 5.00/.test(m.wallet('Balance $0.00   Store credit $5.00')), 'every balance on a line');
+ok(/saved card/.test(m.wallet('Visa ending 4242\\nBalance $0.00')) && /saved card/.test(m.wallet('Card last 4: 4242\\nBalance $0.00')), 'saved card wording');
+// 3-D Secure: the page's words or a bank frame off the merchant's host
+ok(m.threeDS('Verify your payment') && m.threeDS('3D Secure authentication') && m.threeDS('Enter the one-time passcode sent to your phone'), '3ds text');
+ok(m.threeDS('', ['https://acs.bank.example/challenge'], 'jlcpcb.com') && !m.threeDS('', ['https://jlcpcb.com/challenge'], 'jlcpcb.com')
+   && !m.threeDS('Order total $37.63', ['https://jlcpcb.com/pay'], 'jlcpcb.com'), '3ds frames');
+ok(m.threeDS('Approve the payment in your banking app') && m.threeDS('Purchase authentication') && !m.threeDS('Order placed. Thank you')
+   && !m.threeDS('', ['https://js.stripe.com/v3/elements-inner-card-abc.html#acs'], 'jlcpcb.com') && !m.threeDS('', ['https://newassets.hcaptcha.com/captcha/v1/challenge'], 'jlcpcb.com'), '3ds wording, not a card element or a captcha');
+// never a saved card, a top-up or a coupon
+ok(m.SAVECARD.test('Save this card for future payments') && m.SAVECARD.test('Remember my card details') && !m.SAVECARD.test('Save address'), 'SAVECARD');
+ok(m.SAVECARD.test('Save my info for 1-click checkout') && m.SAVECARD.test('Use this card for future purchases') && m.SAVECARD.test('Keep it for future use')
+   && m.SAVECARD.test(m.selWords('#saveCard')) && !m.SAVECARD.test('Continue to payment') && !m.SAVECARD.test('Save shipping address'), 'SAVECARD: Link, future use, camelCase');
+ok(J('Total $37.63\\nTotal payable $30.00', {{total: 3763}}) && J('Total $37.63\\nOrder total $37.63', {{total: 3763}}) === null, 'judge: every labelled total is the approved one');
+ok(m.TOPUP.test('Recharge') && m.TOPUP.test('Top up balance') && m.TOPUP.test('Buy coupons') && !m.TOPUP.test('Apply coupon'), 'TOPUP');
+// mask_css: selectors only
+ok(m.maskCss(null) === '' && /:is\\(#acct\\)/.test(m.maskCss(['#acct'])) && m.maskCss(['a{{}}']) === null && m.maskCss(['a;b']) === null
+   && m.maskCss(['a/*x*/']) === null && m.maskCss('a') === null && m.maskCss(['']) === null, 'maskCss');
+"""], capture_output=True, text=True)
+assert u.returncode == 0, u.stdout + u.stderr
+
+def ocr(f): return subprocess.run(["tesseract", str(f), "-", "--psm", "11"], capture_output=True, text=True).stdout
+
+# --- dry runs hold no card: --card and a place step's total with no --max-total are refused ---
+assert "takes no --card" in rec("run", "--dry", "--steps", steps("d0", FILL), "--card", str(cardf), "--out", str(tmp / "d0"), "--allow-host", "checkout.test", code=2)
+assert "needs --max-total" in rec("run", "--dry", "--steps", steps("d1", FILL + [{"place": "#place", "total": "37.63"}]), "--out", str(tmp / "d1"), "--allow-host", "checkout.test", code=2)
+assert not (tmp / "d0").exists() and not (tmp / "d1").exists()
+# --- the contact file: a real run's $contact token needs it; one anyone else can read, a symlink, a missing value or a path that
+# isn't a contact token is refused, before Chrome starts ---
+def creal(name, l, *a, code=2):
+    return rec("run", "--steps", steps(name, confirmed(l)), "--card", str(cardf), *a, "--out", str(tmp / name), "--allow-host", "checkout.test", "--max-total", "37.63", code=code)
+assert "needs --contact" in creal("c0", CSTEPS)
+(tmp / "open.json").write_text(json.dumps(CONTACT)); (tmp / "open.json").chmod(0o644)
+assert "chmod 600" in rec("run", "--dry", "--steps", steps("c1", CSTEPS), "--contact", str(tmp / "open.json"), "--out", str(tmp / "c1"), "--allow-host", "checkout.test", code=2)
+(tmp / "nostreet.json").write_text(json.dumps({"email": "a@example.com"})); (tmp / "nostreet.json").chmod(0o600)
+assert "has no $contact.phone" in creal("c2", CSTEPS, "--contact", str(tmp / "nostreet.json"))
+(tmp / "link.json").symlink_to(contactf)
+assert "symlink" in rec("run", "--dry", "--steps", steps("c3", CSTEPS), "--contact", str(tmp / "link.json"), "--out", str(tmp / "c3"), "--allow-host", "checkout.test", code=2)
+o = creal("c4", [{"goto": "https://checkout.test/contact.html"}, {"fill": "#email", "value": "$contact.notes"}], "--contact", str(contactf))
+assert "not a contact token" in o and not private(o), o
+assert not any((tmp / d).exists() for d in ("c0", "c1", "c2", "c3", "c4"))
+assert "needs --contact" in dryrun("s0", [{"goto": "https://checkout.test/session.html"}], "--session", str(sessf), code=2)
+(tmp / "sess-open.json").write_text(json.dumps(SESSION)); (tmp / "sess-open.json").chmod(0o644)
+assert "chmod 600" in dryrun("s1", [{"goto": "https://checkout.test/session.html"}], "--session", str(tmp / "sess-open.json"), "--contact", str(contactf), code=2)
+(tmp / "sess-other.json").write_text(json.dumps(SESSION[1:])); (tmp / "sess-other.json").chmod(0o600)
+assert "no cookie for checkout.test" in dryrun("s2", [{"goto": "https://checkout.test/session.html"}], "--session", str(tmp / "sess-other.json"), "--contact", str(contactf), code=2)
+assert not any((tmp / d).exists() for d in ("s0", "s1", "s2"))
+
+# the real Adafruit steps' order button and confirmation (the real Adafruit steps file): the button by its visible text, the
+# confirmation by an order number; the test shop's "Place order" and "Order 55120" match them
+REAL_PLACE = "role=button[name=/^\\s*(submit|place|complete|confirm)( my| your| the)? order\\s*$/i]"
+REAL_DONE = "text=/order\\s*(number|no\\.?|#)?\\s*:?\\s*#?\\s*\\d{4,}/i"
+
+def have_live():
+    nm = Path(os.environ.get("HIVE_BUY_NODE") or os.environ.get("H2_BUY_NODE") or next((d for d in (Path.home() / ".cache" / "h2-buy-node",) if d.exists()), Path.home() / ".cache" / "hive-buy-node")) / "node_modules" / "playwright-core"
+    pwc = Path.home() / ".cache" / "ms-playwright"
+    return (nm / "package.json").exists() and pwc.is_dir() and any(d.name.startswith("ffmpeg-") for d in pwc.iterdir()) \
+        and all(shutil.which(x) for x in ("tesseract", "ffmpeg")) and Path("/usr/bin/google-chrome").exists()
+LIVE = have_live()
+
+def live():
+    def whole():
+        # --- the whole checkout, masked: placed, recorded, scanned clean; then the same card can't be used again ---
+        out, o = run("ok", FILL + [{"place": "#place"}, {"waitFor": "text=Order placed"}, {"shot": "receipt"}])
+        res = json.loads([l for l in o.splitlines() if l.startswith("{")][-1])
+        assert res["card_number_seen"] is False and res["stopped"] is None and res["frames_scanned"] >= 5, res
+        assert (out / "checkout.webm").stat().st_size > 10000 and (out / "receipt.png").exists() and (out / "filled.png").exists()
+        assert not list(out.glob(".video-*")) and not list(out.glob(".stage-*")), "the raw video dir is gone"
+        assert "$card.number" in o and "$card.cvc" in o, "steps are logged by token"
+        assert json.loads(rec("scan", "--card", str(cardf), str(out / "checkout.webm"), str(out / "filled.png")))["card_number_seen"] is False
+        o = rec("run", "--steps", steps("again", FILL), "--card", str(cardf), "--out", str(out), "--allow-host", "checkout.test", "--max-total", "37.63", code=2)
+        assert "one card, one purchase" in o and json.loads((out / "card-used.json").read_text())["placed"] is True, o
+        txt = ocr(out / "filled.png")
+        assert "someone@example" not in txt and "Main St" not in txt and "94107" not in txt, "a field showed in the clear:\n" + txt
+        assert "Order placed" in subprocess.run(["tesseract", str(out / "receipt.png"), "-"], capture_output=True, text=True).stdout
+
+    def totals():
+        # --- a higher total at checkout: stop, press nothing, keep the (clean) recording ---
+        out, o = run("higher", [{"goto": "https://checkout.test/#higher"}, {"place": "#place"}, {"shot": "after"}], code=4)
+        assert "a total of 41.00" in o and (out / "checkout.webm").exists() and not (out / "after.png").exists(), o
+        out, o = run("expect", [{"goto": "https://checkout.test/"}, {"expect": "Free shipping"}], code=4); assert "Free shipping" in o
+
+    def totals2():
+        # --- a subtotal at the approved amount with a higher total, a price in euros, a total that rises at the button ---
+        for page, why in (("totals", "a total of 45.00"), ("eur", "another currency")):
+            out, o = run(page, [{"goto": f"https://checkout.test/{page}.html"}, {"place": "#place"}, {"shot": "after"}], code=4)
+            assert why in o and "not placed" in o and not (out / "after.png").exists(), o
+        # --- a total in a hidden or 0x0 frame (an invisible captcha's script text) doesn't count; one in a shown frame does ---
+        out, o = run("frames", [{"goto": "https://checkout.test/frames.html"}, {"wait": 500}, {"place": "#place"}], code=0)
+        assert '"stopped": null' in o.replace('"stopped":null', '"stopped": null'), o
+        out, o = run("framesseen", [{"goto": "https://checkout.test/frames.html#seen"}, {"wait": 500}, {"place": "#place"}], code=4)
+        assert "a total of 41.00" in o, "the shown frame's total counts: " + o
+        out, o = run("late", [{"goto": "https://checkout.test/late.html"}, {"place": "#place"}, {"shot": "after"}], code=5)
+        assert "after the order button" in o and "52.00" in o and (out / "checkout.webm").exists(), o
+        # --- with the card in, a plain click is checked like the order button: no buying around the place step ---
+        out, o = run("click", [{"goto": "https://checkout.test/#higher"}, {"type": "#cc", "value": "$card.number"}, {"click": "#place"}], code=4)
+        assert "nothing pressed" in o and "41.00" in o, o
+
+    def button():
+        # --- the order button found by its visible text and the confirmation by the order number (the real Adafruit steps file) ---
+        out, o = run("realsel", FILL + [{"place": REAL_PLACE}, {"waitFor": REAL_DONE}, {"shot": "receipt"}])
+        assert '"stopped": null' in o.replace('"stopped":null', '"stopped": null') and json.loads((out / "card-used.json").read_text())["placed"], o
+        # --- no order button: stop with nothing pressed, keep the clean recording, say to cancel the (used) card ---
+        out, o = run("nobutton", FILL + [{"place": "text=Submit Order"}, {"shot": "after"}], code=4)
+        assert "is not on the page" in o and "hive buy cancel" in o and "nothing pressed" in o, o
+        assert (out / "checkout.webm").stat().st_size > 10000 and not (out / "after.png").exists(), "the recording is kept; no step after the stop"
+        assert '"card_number_seen": false' in o.replace('"card_number_seen":false', '"card_number_seen": false'), o
+        assert not json.loads((out / "card-used.json").read_text()).get("placed"), "a button never found is never marked pressed"
+        assert "Order placed" not in ocr(out / "filled.png")
+        # --- the button pressed but no confirmation: the run says the order may be placed and not to cancel ---
+        out, o = run("noconf", FILL + [{"place": "#place"}, {"waitFor": "text=Thank you for shopping"}], code=4)
+        assert "WAS pressed" in o and "do not cancel" in o and (out / "checkout.webm").exists(), o
+        # --- a dry run at a page with no such button: would_press is false ---
+        o = rec("run", "--dry", "--steps", steps("drynob", [{"goto": "https://checkout.test/"}, {"place": "text=Submit Order"}]), "--out", str(tmp / "drynob"),
+                "--allow-host", "checkout.test", "--max-total", "37.63")
+        pc = json.loads([l for l in o.splitlines() if l.startswith("{")][-1])["place_check"]
+        assert pc["would_press"] is False and pc["button_found"] is False and "not on the page" in pc["why"], pc
+
+    def mask():
+        # --- a page that echoes the number as text: the echoed line is masked too ---
+        out, o = run("echo", [{"goto": "https://checkout.test/echo.html"}, {"type": "#cc", "value": "$card.number"}, {"wait": 500}, {"shot": "typed"}])
+        assert "Total" in ocr(out / "typed.png")
+        # --- echoed in separate 4-digit spans (no long run to mask): caught by OCR, everything deleted, exit 3 ---
+        out, o = run("echospans", [{"goto": "https://checkout.test/echospans.html"}, {"type": "#cc", "value": "$card.number"}, {"wait": 500}, {"shot": "typed"}], code=3)
+        assert "card number showed" in o and not [f for f in out.iterdir() if f.name != "card-used.json"], "nothing unscanned is left: " + o
+        # --- an address echoed with its phone is masked as a plain bar: rows of discs OCR as digit runs (one passed Luhn on Adafruit) ---
+        out, o = run("addr", [{"goto": "https://checkout.test/address.html"}, {"wait": 300}, {"shot": "addr"}])
+        sharp = tmp / "addr-sharp.png"
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(out / "addr.png"), "-vf", "scale=iw*3:ih*3:flags=lanczos,format=gray,lutyuv=y='if(lt(val,235),0,255)'", str(sharp)], check=True)
+        for f in (out / "addr.png", sharp):
+            t = ocr(f); assert "Total" in t or f == sharp, t; assert not re.search(r"\d{4}", re.sub(r"37\.63", "", t)), f"digits read from the masked address: {t}"
+        # --- a dry run that fills an email the recorder draws as discs, a tick beside it: recorded and scanned clean ---
+        o = dryrun("mtick", [{"goto": "https://checkout.test/masked-tick.html"}, {"fill": "#email", "value": "dry-run@example.com"}, {"wait": 300}, {"shot": "filled"}])
+        r = json.loads([l for l in o.splitlines() if l.startswith("{")][-1]); assert r["card_number_seen"] is False and (tmp / "mtick" / "filled.png").exists(), r
+        # --- card fields in shadow roots (attachShadow and declarative) are masked ---
+        out, o = run("shadow", [{"goto": "https://checkout.test/shadow.html"}, {"type": "#open >> #in", "value": "$card.number"},
+                                {"type": "#decl >> #in", "value": "$card.number"}, {"wait": 300}, {"shot": "typed"}])
+        assert json.loads([l for l in o.splitlines() if l.startswith("{")][-1])["card_number_seen"] is False
+        # --- a field that turns the mask off, or an element that isn't a field: nothing typed ---
+        for sel in ("#cc", "#div"):
+            out, o = run("unmasked" + sel[1:], [{"goto": "https://checkout.test/unmasked.html"}, {"type": sel, "value": "$card.number"}], code=4)
+            assert "not a text field the mask covers" in o and not (out / "card-used.json").exists(), o
+
+    def hosts():
+        # --- a link off the merchant: no step acts on the other host; a popup is recorded and scanned too ---
+        out, o = run("nav", [{"goto": "https://checkout.test/nav.html"}, {"click": "#go"}, {"type": "#cc", "value": "$card.number"}], code=4)
+        assert "now at other.test" in o and "not https on checkout.test" in o and not (out / "card-used.json").exists(), o
+        out, o = run("popup", [{"goto": "https://checkout.test/nav.html"}, {"click": "#pop"}, {"wait": 1500}])
+        assert (out / "popup-1.webm").exists() and "a popup opened: other.test" in o, o
+        # --- killed halfway: the unscanned recording is deleted ---
+        pr = subprocess.Popen(["node", str(CORE / "buy_record.mjs"), "run", "--steps", steps("kill", [{"goto": "https://checkout.test/"}, {"wait": 30000}]),
+                               "--card", str(cardf), "--out", str(tmp / "kill"), "--allow-host", "checkout.test", "--max-total", "37.63"],
+                              env=ENV, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        for l in pr.stdout:
+            if l.startswith("step 2"): break
+        time.sleep(2); pr.terminate(); pr.wait(30)
+        assert pr.returncode != 0 and not list((tmp / "kill").iterdir()), list((tmp / "kill").iterdir())
+
+    def dry():
+        # --- a dry run: card fields only checked, address placeholders, totals read at the button and nothing pressed, no card-used ---
+        out = tmp / "dry"
+        o = rec("run", "--dry", "--steps", steps("dry", FILL + [{"place": "#place"}, {"shot": "after"}]), "--out", str(out), "--allow-host", "checkout.test", "--max-total", "37.63")
+        res = json.loads([l for l in o.splitlines() if l.startswith("{")][-1])
+        assert res["dry"] is True and res["stopped"] is None and res["card_number_seen"] is False, res
+        cf = res["card_fields"]; assert [c["token"] for c in cf] == ["$card.number", "$card.billing_address.postal_code", "$card.number", "$card.exp", "$card.cvc"], cf
+        assert all(c["masked"] for c in cf) and [c["cross_origin"] for c in cf] == [False, False, True, True, True], cf
+        assert res["place_check"]["would_press"] is True and "37.63" in res["place_check"]["totals"] and res["place_check"]["button_found"], res
+        assert any(f["cross_origin"] and any(x["autocomplete"] == "cc-number" for x in f["fields"]) for f in res["survey"]), res["survey"]
+        assert not (out / "card-used.json").exists() and not (out / "after.png").exists(), "place ends a dry run; nothing marks a card"
+        assert "Order placed" not in subprocess.run(["tesseract", str(out / "filled.png"), "-"], capture_output=True, text=True).stdout
+        o = rec("run", "--dry", "--steps", steps("dryhi", [{"goto": "https://checkout.test/#higher"}, {"place": "#place"}]), "--out", str(tmp / "dryhi"),
+                "--allow-host", "checkout.test", "--max-total", "37.63")
+        pc = json.loads([l for l in o.splitlines() if l.startswith("{")][-1])["place_check"]
+        assert pc["would_press"] is False and "41.00" in pc["why"], pc
+        # an unmasked field is a finding in a dry run, not a stop
+        o = rec("run", "--dry", "--steps", steps("dryun", [{"goto": "https://checkout.test/unmasked.html"}, {"fill": "#cc", "value": "$card.number"}]),
+                "--out", str(tmp / "dryun"), "--allow-host", "checkout.test")
+        assert "NOT masked" in o, o
+        # an optional click that isn't on the page is skipped; one that is, is pressed
+        o = rec("run", "--dry", "--steps", steps("dryopt", [{"goto": "https://checkout.test/"}, {"click": "#no-such-button", "optional": 1500},
+                                                            {"fill": "#email", "value": "x@example.com"}]), "--out", str(tmp / "dryopt"), "--allow-host", "checkout.test")
+        assert "optional: not on the page, skipped" in o and "step 3" in o and '"stopped": null' in o.replace('"stopped":null', '"stopped": null'), o
+
+    def contact():
+        # --- a dry run types placeholders, never the file's own email, phone, name or street; it keeps the file's city, state and
+        # zip, so the place check reads the quote for the person's area, and masks those three ---
+        out = tmp / "cdry"
+        o = rec("run", "--dry", "--steps", steps("cdry", CSTEPS + [{"place": "#place"}]), "--contact", str(contactf), "--out", str(out),
+                "--allow-host", "checkout.test", "--max-total", "37.63")
+        res = json.loads([l for l in o.splitlines() if l.startswith("{")][-1])
+        assert res["contact_seen"] is False and res["stopped"] is None and "$contact.email" in o and not private(o), o
+        assert res["place_check"]["would_press"] is True and res["place_check"]["totals"] == ["37.63"], res["place_check"]  # the San Francisco quote
+        t = ocr(out / "side.png"); assert "Your information" in t and "37.63" in t and "Dry Run" in t and not private(t) and "Francisco" not in t, t
+        # a different total for the address: the place check says a real run would stop
+        o = rec("run", "--dry", "--steps", steps("cdry2", CSTEPS + [{"place": "#place"}]), "--contact", str(contactf), "--out", str(tmp / "cdry2"),
+                "--allow-host", "checkout.test", "--max-total", "35.00")
+        assert "would stop" in o and "37.63" in o, o
+        # no --contact: the New York placeholder, $5.87 shipping
+        o = rec("run", "--dry", "--steps", steps("cdry3", CSTEPS + [{"place": "#place"}]), "--out", str(tmp / "cdry3"), "--allow-host", "checkout.test", "--max-total", "35.00")
+        assert '"would_press": true' in o.replace('"would_press":true', '"would_press": true') and "35.00" in o, o
+        # a real run types the file: echoed in the sidebar but masked, logged only by token
+        o = creal("creal", CSTEPS + [{"place": "#place"}], "--contact", str(contactf), code=0)
+        res = json.loads([l for l in o.splitlines() if l.startswith("{")][-1])
+        assert res["contact_seen"] is False and res["card_number_seen"] is False and not private(o), o
+        t = ocr(tmp / "creal" / "side.png"); assert "Your information" in t and "37.63" in t and not private(t), t
+        # the name over two elements: each word is masked on its own
+        split = [dict(s, goto="https://checkout.test/contact.html#split") if "goto" in s else s for s in CSTEPS]
+        o = creal("csplit", split, "--contact", str(contactf), code=0)
+        assert '"contact_seen": false' in o.replace('"contact_seen":false', '"contact_seen": false'), o
+        t = ocr(tmp / "csplit" / "side.png"); assert "Your information" in t and not private(t), t
+        # a chosen option, a button's value, a placeholder, a phone over three elements, a same-origin and a cross-origin frame
+        echo = [{"goto": "https://checkout.test/contact-echo.html"}, {"fill": "#email", "value": "$contact.email"},
+                {"fill": "#phone", "value": "$contact.phone"}, {"fill": "#name", "value": "$contact.name"},
+                {"fill": "#line1", "value": "$contact.address.line1"}, {"fill": "#city", "value": "$contact.address.city"},
+                {"fill": "#zip", "value": "$contact.address.postal_code"}, {"click": "#next"}, {"wait": 1500}, {"shot": "echo"}]
+        o = creal("cecho", echo, "--contact", str(contactf), code=0)
+        assert '"contact_seen": false' in o.replace('"contact_seen":false', '"contact_seen": false'), o
+        t = ocr(tmp / "cecho" / "echo.png"); assert "Echoes" in t and "Frame" in t and not private(t), t  # the split phone masks its whole short line
+        # the name drawn on a canvas, which the mask can't see: the OCR reads it, everything is deleted, exit 3
+        o = creal("ccanvas", [{"goto": "https://checkout.test/canvas-name.html"}, {"fill": "#name", "value": "$contact.name"}, {"click": "#next"},
+                              {"wait": 800}, {"shot": "canvas"}], "--contact", str(contactf), code=3)
+        assert "contact details" in o and not private(o) and not [f for f in (tmp / "ccanvas").iterdir()], o
+
+    def session():
+        # --- --session signs the fresh browser in; the account's saved address (the contact file's values) is masked in a dry run ---
+        o = dryrun("sess", [{"goto": "https://checkout.test/session.html"}, {"expect": "Signed in as"}, {"wait": 300}, {"shot": "acct"}],
+                   "--session", str(sessf), "--contact", str(contactf), max_total=None)
+        r = res_of(o); assert "signed in: 1 cookies" in o and r["stopped"] is None and r["contact_seen"] is False and not private(o), o
+        t = ocr(tmp / "sess" / "acct.png"); assert "Signed in" in t and not private(t), t  # the saved-address box draws masked
+        # no session: signed out (the expect stops it)
+        o = dryrun("nosess", [{"goto": "https://checkout.test/session.html"}, {"expect": "Signed in as"}], max_total=None, code=4)
+        assert "Signed in as" in o, o
+        # mask_css draws the selected element as a grey bar; without it the words read
+        dryrun("mcss0", [{"goto": "https://checkout.test/session.html"}, {"wait": 300}, {"shot": "a"}], max_total=None)
+        assert "ZEBRA" in ocr(tmp / "mcss0" / "a.png")
+        dryrun("mcss", {"mask_css": ["#acct", "#nothing .here"], "steps": [{"goto": "https://checkout.test/session.html"}, {"wait": 300}, {"shot": "a"}]}, max_total=None)
+        t = ocr(tmp / "mcss" / "a.png"); assert "ZEBRA" not in t and "QUOKKA" not in t and "Account page" in t, t
+        o = dryrun("mcssbad", {"mask_css": ["#x:nth-child("], "steps": [{"goto": "https://checkout.test/session.html"}]}, max_total=None, code=2)
+        assert "isn't valid CSS" in o and not (tmp / "mcssbad" / "checkout.webm").exists(), o
+
+    def guards():
+        # --- the payment page: a saved card or a balance stops (a dry run too); a clean one passes ---
+        W = lambda h, mode="empty": [{"goto": f"https://checkout.test/wallet.html#{h}"}, {"wait": 200}, {"wallet": mode}, {"place": "#place"}]
+        r = res_of(dryrun("wclean", W("clean"))); assert r["stopped"] is None and r["place_check"]["would_press"] is True, r
+        assert "saved card" in dryrun("wcard", W("card"), code=4)
+        assert "balance of 12.50" in dryrun("wbal", W("balance"), code=4)
+        assert "no balance line" in dryrun("wnobal", W("nobal"), code=4)
+        dryrun("wnobal2", W("nobal", "no-card"))
+        # --- never tick save-card, never top up: the element's own words stop it; a ticked box stops place ---
+        o = dryrun("sv1", [{"goto": "https://checkout.test/savebox.html"}, {"check": "#keep"}], code=4); assert "save-card box" in o, o
+        o = dryrun("sv2", [{"goto": "https://checkout.test/savebox.html"}, {"click": "#b1"}], code=4); assert "adding balance" in o, o
+        o = dryrun("sv2b", [{"goto": "https://checkout.test/savebox.html"}, {"click": "span >> nth=0"}], code=4); assert "save-card box" in o, o  # the label's own words
+        o = dryrun("sv3", [{"goto": "https://checkout.test/savebox.html#ticked"}, {"check": "#terms"}, {"place": "#place"}], code=4)
+        assert "a save-card box is ticked before step 2" in o, o
+        o = dryrun("sv11", [{"goto": "https://checkout.test/savebox.html#fill"}, {"fill": "#email", "value": "a@example.com"}, {"check": "#terms"}], code=4)
+        assert "a save-card box is ticked before step 3" in o, o  # ticked by a fill, like Link's save-my-info
+        r = res_of(dryrun("sv3b", [{"goto": "https://checkout.test/savebox.html#ticked"}, {"place": "#place"}]))
+        assert r["place_check"]["would_press"] is False and r["place_check"]["save_card_ticked"] is True and "save-card" in r["place_check"]["why"], r
+        r = res_of(dryrun("sv4", [{"goto": "https://checkout.test/savebox.html#ticked"}, {"uncheck": "#keep"}, {"place": "#place"}]))
+        assert r["place_check"]["would_press"] is True and r["place_check"]["save_card_ticked"] is False, r
+        S2 = "https://checkout.test/savebox2.html"
+        o = dryrun("sv6", [{"goto": S2}, {"check": "#link"}], code=4); assert "save-card box" in o, o  # aria-labelledby: Link's wording
+        o = dryrun("sv7", [{"goto": S2}, {"select": "#sv", "value": "keep"}], code=4); assert "Nothing" in o, o
+        o = dryrun("sv8", [{"goto": S2}, {"click": "#opts"}, {"click": "#next"}], code=4); assert "left a save-card box ticked" in o, o  # a hidden box a press ticked
+        r = res_of(dryrun("sv9", [{"goto": S2}, {"click": "#next"}, {"place": "#place"}]))  # a class toggle turned on: the place check refuses it
+        assert r["place_check"]["would_press"] is False and r["place_check"]["save_card_ticked"] is True, r
+        o = dryrun("sv10", [{"goto": S2}, {"click": "#tog"}, {"click": "#next"}], code=4); assert "step 2 left a save-card box ticked" in o, o  # a wordless toggle, read by its row
+        out, o = run("sv5", [{"goto": "https://checkout.test/savebox.html#ticked"}, {"place": "#place"}], code=4)
+        assert "save-card box is ticked" in o and "WAS pressed" not in o, o
+        # --- a total a cent off stops the run with nothing pressed ---
+        out, o = run("cent", [{"goto": "https://checkout.test/"}, {"place": "#place", "total": "37.62"}, {"shot": "after"}], max_total="37.62", code=4)
+        assert "37.63" in o and not (out / "after.png").exists(), o
+        out, o = run("cent2", [{"goto": "https://checkout.test/"}, {"place": "#place", "total": "37.64"}, {"shot": "after"}], max_total="37.64", code=4)
+        assert "not 37.64" in o and not (out / "after.png").exists(), o
+        # --- a dry place with no --max-total reads the totals only: the amount to ask Link for ---
+        r = res_of(dryrun("dnomax", FILL + [{"place": "#place"}], max_total=None))
+        assert r["place_check"]["would_press"] is None and r["place_check"]["totals"] == ["37.63"] and r["place_check"]["three_ds_text"] is False, r
+        # --- 3-D Secure after the order button: exit 6, the person's step, the recording kept ---
+        for name, h in (("tds", ""), ("tdsf", "#frame")):
+            out, o = run(name, [{"goto": f"https://checkout.test/3ds.html{h}"}, {"place": "#place"}], code=6)
+            assert "the person's step" in o and "WAS pressed" not in o and (out / "checkout.webm").exists(), o
+        out, o = run("tdsaway", [{"goto": "https://checkout.test/3ds.html#away"}, {"place": "#place"}], code=6); assert "the page went to acs.test" in o, o
+        out, o = run("tdsnew", [{"goto": "https://checkout.test/3ds.html#newframe"}, {"place": "#place"}], code=6); assert "a frame from pay.test showed" in o, o
+        o = rec("run", "--steps", steps("noconfirm", [{"goto": "https://checkout.test/"}, {"place": "#place"}]), "--card", str(cardf), "--out", str(tmp / "noconfirm"),
+                "--allow-host", "checkout.test", "--max-total", "37.63", code=2); assert "needs a waitFor or expect after place" in o, o
+        out, o = run("tdshid", [{"goto": "https://checkout.test/3ds.html#hidden"}, {"place": "#place"}])  # hidden or 1x1 bank frames: no challenge
+        # --session needs every contact value the account may show
+        (tmp / "nophone.json").write_text(json.dumps({k: v for k, v in CONTACT.items() if k != "phone"})); (tmp / "nophone.json").chmod(0o600)
+        o = dryrun("snoph", [{"goto": "https://checkout.test/session.html"}], "--session", str(sessf), "--contact", str(tmp / "nophone.json"), code=2)
+        assert "has no phone" in o, o
+
+    def scans():
+        # --- scan on its own: an unmasked screenshot is caught, a receipt with long non-card numbers isn't ---
+        def png(name, html):
+            h = tmp / f"{name}.html"; h.write_text(html); p = tmp / f"{name}.png"
+            subprocess.run(["/usr/bin/google-chrome", "--headless", "--disable-gpu", "--no-sandbox", f"--user-data-dir={tmp / 'chrome'}",
+                            "--window-size=1100,400", f"--screenshot={p}", h.as_uri()], capture_output=True, timeout=60)
+            assert p.exists(); return str(p)
+        leak = png("leak", '<body style="font:22px sans-serif;margin:30px">Card <input value="4242 4242 4242 4242" style="font:22px monospace;width:400px"></body>')
+        assert json.loads(rec("scan", leak, code=3))["card_number_seen"] is True
+        other = png("other", '<body style="font:22px sans-serif;margin:30px">Paid with 5555555555554444</body>')
+        rec("scan", other, code=3)  # any Luhn-valid number counts, not only this card's
+        # small grey text and a number wrapped over two lines: the second, sharpened OCR pass reads them
+        rec("scan", png("faint", '<body style="font:22px sans-serif;margin:30px"><p style="font:11px sans-serif;color:#aaa">Paid with 4242 4242 4242 4242</p>'
+                        '<p style="font:16px sans-serif;color:#ccc">Card 5555 5555 5555 4444</p></body>'), code=3)
+        rec("scan", png("wrapped", '<body style="font:22px sans-serif;margin:30px"><div style="width:120px;font:22px monospace">4242 4242 4242 4242</div></body>'), code=3)
+        okp = png("clean", '<body style="font:22px sans-serif;margin:30px">Order 55120 placed, total $37.63, card ending 4242. Phone 415 555 0100. Tracking 1Z999AA10123456784</body>')
+        rec("scan", "--card", str(cardf), okp)
+        # the person's email or phone in a frame fails the scan; the same receipt without them doesn't
+        for name, html in (("email", "Ship to jane.tester@example.com"), ("phone", "Call (415) 555-0123 on delivery")):
+            r = json.loads(rec("scan", "--contact", str(contactf), png("c" + name, f'<body style="font:22px sans-serif;margin:30px">{html}</body>'), code=3))
+            assert r["contact_seen"] is True and r["card_number_seen"] is False, r
+        assert json.loads(rec("scan", "--contact", str(contactf), "--card", str(cardf), okp))["contact_seen"] is False
+        # a disc-masked email with a tick beside it, as real pages draw it: in 26px monospace and 21px serif the disc row OCRs as a
+        # Luhn-valid run led by 0s ("0200000000060000060"); it scans clean, while a card number shown on the same page is still caught
+        page = (SHOP / "checkout.test" / "masked-tick.html").read_text()
+        for name, html in (("mtmono", page), ("mtserif", page.replace("font:26px monospace;letter-spacing:1px", "font:21px serif;letter-spacing:2px"))):
+            assert json.loads(rec("scan", png(name, html)))["card_number_seen"] is False, name
+        r = json.loads(rec("scan", png("mtleak", page.replace("<p>Order number</p>", "<p>Card 4242 4242 4242 4242</p>")), code=3))
+        assert r["card_number_seen"] is True, r
+
+    # independent cases, a few browsers at a time (one after another this takes about 6 min)
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(6) as ex:
+        for f in [ex.submit(t) for t in (whole, totals, totals2, button, mask, hosts, scans, dry, contact, session, guards)]: f.result()
+
+
+if LIVE: live()
+else: print("skip live: playwright-core isn't installed here (or Chrome, ffmpeg or tesseract is missing)")
+
+# --- through hive buy: an approved buy at checkout.test is recorded under its own 0700 dir ---
+st = tmp / "h2"; fake = tmp / "fake"; fake.mkdir(); stub = tmp / "h2stub"; stub.write_text("#!/bin/sh\ncat >/dev/null\necho posted\n"); stub.chmod(0o755)
+BENV = {**ENV, "HIVE_LINK_CLI": str(CORE / "testdata" / "fake_link_cli.py"), "HIVE_BUY_HOME": str(st), "HIVE_BIN": str(stub), "FAKE_LINK_DIR": str(fake), "HIVE_NAME": "tester"}
+def buy(*a, code=0):
+    p = subprocess.run([sys.executable, "-I", str(CORE / "buy.py"), *a], env=BENV, capture_output=True, text=True, timeout=280)
+    assert p.returncode == code, f"{a[:1]}: exit {p.returncode}\n{p.stdout}\n{p.stderr}"; assert CARD not in p.stdout + p.stderr; return p.stdout + p.stderr
+o = buy("ask", "--thread", "t1", "--merchant", "Dummy shop", "--url", "https://checkout.test/", "--item", "Leg tube", "--detail", "1 x aluminum tube, 4 ft",
+        "--amount", "37.63", "--shipping", "8.50", "--tax", "2.13", "--why", "the test fixture's cart, to check hive buy record end to end", "--test")
+bid = re.search(r"(lsrq_\w+)\s+pending_approval", o).group(1)
+(tmp / "nozip.json").write_text(json.dumps({"card": {"number": CARD, "cvc": CVC}}))
+assert "no $card.billing_address" in rec("run", "--steps", steps("zip", FILL), "--card", str(tmp / "nozip.json"), "--out", str(tmp / "nozip"),
+                                         "--allow-host", "checkout.test", "--max-total", "37.63", code=2)
+assert not (tmp / "nozip").exists(), "a missing card field is refused before Chrome starts"
+FILL = [s for s in FILL if s.get("fill") != "#zip"]  # the fake link-cli's card has no billing address
+assert "no live card" in buy("record", bid, "--steps", steps("b", FILL), code=1)
+(fake / "status").write_text("approved"); buy("wait", bid)
+assert "not https on checkout.test" in buy("record", bid, "--steps", steps("c", [{"goto": "https://other.test/"}]), code=2)
+if LIVE:
+    d = st / "buy-recordings" / bid; (d / ".stage-old").mkdir(parents=True); (d / ".stage-old" / "checkout.webm").write_text("a killed run's")
+    o = buy("record", bid, "--steps", steps("b", FILL + [{"place": "#place"}, {"waitFor": "text=Order placed"}, {"shot": "receipt"}]))
+    assert "then: hive buy done" in o and (d / "checkout.webm").exists() and (d / "receipt.png").exists() and (d.stat().st_mode & 0o777) == 0o700, o
+    assert not (d / ".stage-old").exists(), "a killed run's unscanned stage is deleted"
+    assert "one card, one purchase" in buy("record", bid, "--steps", steps("b", FILL), code=2)  # rule 2: the card is spent
+    # the full rehearsal: done deletes the card and posts the recording and receipt; audit finds all six conditions met
+    board = tmp / "board.jsonl"; board.write_text(json.dumps({"thread": "t1", "at": "2000-01-01T00:00:00", "text": "a clean thread"}) + "\n")
+    BENV["HIVE_BUY_BOARD"] = str(board)
+    cards = st / "buy-cards"; assert list(cards.glob("*.json")), "the card file is there until done"
+    o = buy("done", bid, "--recording", str(d / "checkout.webm"), "--receipt", str(d / "receipt.png"), "--charged", "37.63")
+    assert not list(cards.iterdir()), "no card file left after done"
+    o = buy("audit")
+    assert "test buys done 1 (met 1); breaches 0" in o and "real buys done 0" in o, o
+    assert "all met" in o, o
+    # a dry run never picks up the person's own contact file: a world-readable one there would be refused if it did
+    (st / "buy-contact.json").write_text(json.dumps(CONTACT)); (st / "buy-contact.json").chmod(0o644)
+    o = buy("record", "--dry", "--url", "https://checkout.test/", "--max-total", "37.63", "--steps", steps("bd", [{"goto": "https://checkout.test/"}, {"place": "#place"}]))
+    assert "dry run in" in o and "the total check passes" in o and '"dry"' not in (st / "buys.jsonl").read_text(), o
+assert "takes no buy id" in buy("record", bid, "--dry", "--url", "https://checkout.test/", "--steps", steps("bd", [{"goto": "https://checkout.test/"}]), code=1)
+assert "needs --url" in buy("record", "--dry", "--steps", steps("bd", [{"goto": "https://checkout.test/"}]), code=1)
+assert '"ev": "record"' in (st / "buys.jsonl").read_text() and CARD not in (st / "buys.jsonl").read_text()
+shutil.rmtree(tmp, ignore_errors=True)
+print("ok")

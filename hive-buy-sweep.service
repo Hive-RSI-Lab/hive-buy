@@ -1,0 +1,9 @@
+[Unit]
+Description=buy sweep: delete one-time card files whose buy ended, expired or is over 6 h old, and cancel those cards at Link (buy.py rule 4)
+
+[Service]
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Type=oneshot
+Nice=15
+UMask=0077
+ExecStart=/usr/bin/python3 -I %h/modules/buy/buy.py sweep

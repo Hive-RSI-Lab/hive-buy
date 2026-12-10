@@ -1,0 +1,15 @@
+<!doctype html><html><head><style>
+/* a billing form after the email was typed: the field drawn as discs (as the recorder masks it) with a green tick beside it.
+   In 26px monospace the disc row OCRs as "0200000000060000060", which passes Luhn (the 2026-12-01 false hits). */
+body{font:15px sans-serif;margin:30px;width:600px}
+label{display:block;margin:4px 0;font-weight:600}
+.row{position:relative;width:520px}
+input{font:26px monospace;letter-spacing:1px;width:100%;padding:10px 34px 10px 10px;border:1px solid #ccc;border-radius:3px;-webkit-text-security:disc}
+.tick{position:absolute;right:10px;top:12px}
+</style></head><body>
+<h3>Billing details</h3>
+<label for="email">Email address *</label>
+<div class="row"><input id="email" value="dry-run@example.com"><svg class="tick" width="16" height="16" viewBox="0 0 16 16"><path d="M2 8l4 4 8-8" stroke="#2e7d32" stroke-width="2.5" fill="none"/></svg></div>
+<p>Order number</p>
+<p>Total $37.63</p>
+</body></html>

@@ -1,0 +1,12 @@
+<!doctype html><html><head><title>Payment</title><style>body{font:24px sans-serif;margin:30px} input[type=checkbox]{width:24px;height:24px}</style></head>
+<body><h1>Card payment (test fixture)</h1>
+<div class="row"><input type="checkbox" id="keep"> <span>Remember my card details for next time</span></div>
+<div class="row"><input id="email" placeholder="Email"></div>
+<div class="row"><input type="checkbox" id="terms"> <span>I agree to the terms</span></div>
+<button id="b1">Top up balance</button>
+<p id="total">Total <b>$37.63</b></p>
+<button id="place" onclick="document.body.innerHTML='<h1>Order placed</h1>'">Place order</button>
+<script>if (location.hash === '#ticked') document.getElementById('keep').checked = true;
+// #fill: like Link, the save box ticks itself once an email is typed
+document.getElementById('email').addEventListener('input', () => { if (location.hash === '#fill') document.getElementById('keep').checked = true; });</script>
+</body></html>

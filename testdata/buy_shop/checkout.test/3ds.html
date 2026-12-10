@@ -1,0 +1,10 @@
+<!doctype html><html><head><title>Payment</title><style>body{font:24px sans-serif;margin:30px} iframe{width:500px;height:200px}</style></head>
+<body><h1>Card payment (test fixture)</h1>
+<p id="total">Total <b>$37.63</b></p>
+<button id="place" onclick="setTimeout(() => { document.body.innerHTML = location.hash === '#frame'
+  ? '<h1>Processing</h1><iframe src=&quot;https://acs.test/challenge.html&quot;></iframe>'
+  : location.hash === '#hidden' ? '<h1>Order placed</h1><iframe style=&quot;display:none&quot; src=&quot;https://acs.test/challenge.html&quot;></iframe><iframe style=&quot;width:1px;height:1px&quot; src=&quot;https://acs.test/challenge.html&quot;></iframe>'
+  : location.hash === '#newframe' ? '<h1>One moment</h1><iframe src=&quot;https://pay.test/total.html&quot;></iframe>'
+  : location.hash === '#away' ? (location.href = 'https://acs.test/challenge.html', '')
+  : '<h1>Verify your payment</h1><p>Enter the one-time passcode sent to your phone.</p>'; }, 1500)">Place order</button>
+</body></html>

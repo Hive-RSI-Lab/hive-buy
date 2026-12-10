@@ -1,0 +1,45 @@
+name: ci
+# buy's own tests on GitHub's standard hosted runner of a public repository (free, no minute cap).
+# The module train releases a commit only when this check is green. The tests are stdlib Python
+# plus node: Link is a fake (testdata/fake_link_cli.py) and every shop is a local page on 127.0.0.1.
+# test_buy_record prints `skip live` here, since the runner has no playwright-core: a green check doesn't
+# cover the live recorder (masking, OCR, the place gate in a real browser), which runs where Chrome is.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "22"
+      - name: tests
+        shell: bash
+        run: |
+          for t in test_buy_caps.py test_buy.py test_buy_renew.py test_drafts.py test_order.py test_buy_callback.py test_buy_record.py test_buy_shops.py; do
+            echo "== $t"
+            python3 "$t" || echo "FAILED $t"
+          done 2>&1 | tee "$RUNNER_TEMP/check.log"
+          test "${PIPESTATUS[0]}" = 0 && ! grep -q '^FAILED ' "$RUNNER_TEMP/check.log"
+      - name: name the failing cases
+        if: failure()
+        shell: bash
+        run: |
+          grep -a -E '^(FAIL|FAILED|ERROR|not ok|Traceback|AssertionError|[A-Za-z]*Error)' "$RUNNER_TEMP/check.log" | head -20 | while IFS= read -r l; do
+            echo "::error::${l:0:400}"
+          done

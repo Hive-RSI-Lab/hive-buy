@@ -1,0 +1,11 @@
+<!doctype html><html><head><title>Payment</title><style>body{font:24px sans-serif;margin:30px}</style></head>
+<body><h1>Payment (test fixture)</h1><div id="w"></div>
+<p id="total">Total <b>$37.63</b></p>
+<button id="place" onclick="document.body.innerHTML='<h1>Order placed</h1>'">Place order</button>
+<script>
+const h = location.hash.slice(1), w = document.getElementById('w');
+w.innerHTML = h === 'card' ? '<p>Saved cards</p><p>Visa ending in 4242</p><p>Account balance: $0.00</p>'
+  : h === 'balance' ? '<p>Account balance: $12.50</p>'
+  : h === 'nobal' ? '<p>Pay with a new card</p>'
+  : '<p>Pay with a new card</p><p>Account balance: $0.00</p>';
+</script></body></html>
