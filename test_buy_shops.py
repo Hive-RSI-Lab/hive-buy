@@ -112,6 +112,12 @@ assert [x["quoted"] for x in card["shops"]] == [day(2), day(7)] and not card.get
 run(*ask("McMaster-Carr", "https://www.mcmaster.com/91290A113", "37.63", "8.50", "--shops", shops_file([FRESH[0], {**FRESH[1], "quoted": day(30)}])))
 assert len(creates()) == n + 2
 
+# 7 runs the live recorder (Chrome, then ffmpeg and tesseract for its OCR scan): where one is missing (GitHub's runner has neither
+# ffmpeg nor tesseract) the scan fails closed and every shop is kept, so skip it there, as test_buy_record does
+import shutil
+if not (all(shutil.which(x) for x in ("ffmpeg", "tesseract")) and (os.environ.get("CHROME") or shutil.which("google-chrome") or shutil.which("chromium"))):
+    print("skip requote: needs ffmpeg, tesseract and Chrome"); shutil.rmtree(tmp, ignore_errors=True); print("ok"); sys.exit(0)
+
 # 7. one-command re-quote (buy rung "One-command re-quote"): each shop with "steps" gets a dry run (no card) on the local test shop;
 # "total" and "quoted" change only on a clean run with exactly one total read, and a shop that can't be re-read keeps both
 RENV = {**ENV, "HIVE_BUY_RECORD_FIXTURE": str(CORE / "testdata" / "buy_shop")}
