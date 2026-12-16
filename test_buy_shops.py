@@ -112,6 +112,31 @@ assert [x["quoted"] for x in card["shops"]] == [day(2), day(7)] and not card.get
 run(*ask("McMaster-Carr", "https://www.mcmaster.com/91290A113", "37.63", "8.50", "--shops", shops_file([FRESH[0], {**FRESH[1], "quoted": day(30)}])))
 assert len(creates()) == n + 2
 
+# 6b. walked steps (buy rung "Walked-steps guard"): a real ask on a shop with a "steps" file needs requote's "walked" stamp for that
+# file as it is now, at the shop's total and quoted day; else it is refused before Link, whatever the quote's age. Section 7 checks
+# that requote writes the stamp.
+import hashlib
+wsteps = tmp / "walk-dry.json"; wsteps.write_text(json.dumps([{"goto": "https://www.mcmaster.com/cart"}, {"place": "#place"}]))
+wsha = lambda: hashlib.sha256(wsteps.read_bytes()).hexdigest()[:16]
+def wshop(**k): return {**FRESH[0], "steps": wsteps.name, "walked": {"steps": wsha(), "total": "37.63", "date": day(2)}, **k}
+def wask(first): return run(*ask("McMaster-Carr", "https://www.mcmaster.com/91290A113", "37.63", "8.50", "--shops", shops_file([first, FRESH[1]]), test=False), code=1)
+n = len(creates())
+assert "has a steps file that hive buy requote has never walked" in wask({**FRESH[0], "steps": wsteps.name})
+assert "hive buy requote" in wask({**FRESH[0], "steps": wsteps.name}) and "then ask" in wask({**FRESH[0], "steps": wsteps.name})
+assert "steps file" in wask(wshop(steps="gone-dry.json")) and "is missing" in wask(wshop(steps="gone-dry.json"))
+assert "total 37.63 is not the 35.10 its walk read" in wask(wshop(walked={"steps": wsha(), "total": "35.10", "date": day(2)}))
+assert f"says quoted {day(2)} but its walk was on {day(3)}" in wask(wshop(walked={"steps": wsha(), "total": "37.63", "date": day(3)}))
+good = wshop(); wsteps.write_text(wsteps.read_text() + "\n")   # one byte added after the walk
+assert f"steps file changed after its walk on {day(2)}" in wask(good)
+assert len(creates()) == n, "an unwalked, edited or retyped steps quote must not reach Link"
+# walked as it is now: it goes ahead; a test ask is not checked (a test buys nothing); a shop with no "steps" is quoted by hand, unchecked
+run(*ask("McMaster-Carr", "https://www.mcmaster.com/91290A113", "37.63", "8.50", "--shops", shops_file([wshop(), FRESH[1]]), test=False))
+run(*ask("McMaster-Carr", "https://www.mcmaster.com/91290A113", "37.63", "8.50", "--shops", shops_file([{**FRESH[0], "steps": wsteps.name}, FRESH[1]])))
+assert len(creates()) == n + 2
+# only the shop asked for is checked: the next shop's unwalked steps don't stop the ask
+run(*ask("McMaster-Carr", "https://www.mcmaster.com/91290A113", "37.63", "8.50", "--shops", shops_file([wshop(), {**FRESH[1], "steps": "gone-dry.json"}]), test=False))
+assert len(creates()) == n + 3
+
 # stock_line is pure (no recorder), so it sits before section 7's skip: the words as written, one inside a longer one goes, counted
 # words lead, only whole words fit (Universal-Solder's checkout, 2026-12-02, read four words for one backorder and the cap cut the
 # last mid-word)
@@ -151,6 +176,9 @@ out = requote(ok, "--rate", "usd=2")
 j = json.loads(ok.read_text())
 assert [(x["total"], x["quoted"]) for x in j["shops"]] == [("45.00", day(0)), ("75.26", day(0))], j
 assert j["shops"][0]["note"] == "kept as is" and j["why"] == "Cheapest all in and in stock.", j
+# each shop re-read is stamped with its walk, the stamp a real ask checks (6b)
+assert [x["walked"] for x in j["shops"]] == [{"steps": hashlib.sha256((rq / f).read_bytes()).hexdigest()[:16], "total": t, "date": day(0)}
+                                            for f, t in (("higher-dry.json", "45.00"), ("same-dry.json", "75.26"))], j
 assert f"37.63 (quoted {day(9)}) -> 45.00 (quoted {day(0)})" in out and "up 7.37" in out and "USD 37.63 at 2.0" in out and "rewrote" in out, out
 # (buy rung "Re-quote reads shipping too") the one shipping line beside the total is re-read too: totals.html says "Shipping $7.37",
 # index.html "Shipping $8.50" in USD, times the rate

@@ -47,7 +47,7 @@ The rules, enforced here where code can (the hive's reviewer ruled them; `hive b
 Ledger: ~/.hive/buys.jsonl, one event per line; a buy's state is its events merged in order. HIVE_LINK_CLI, HIVE_BUY_HOME and HIVE_BIN
 override the link-cli binary, the state dir and the hive command used to post (the tests use stubs; H2_ names work too).
 The state dir is ~/.hive (~/.h2 on a hive that has only that)."""
-import argparse, datetime as dt, json, math, os, re, secrets, shutil, subprocess, sys, tempfile, time, urllib.parse
+import argparse, datetime as dt, hashlib, json, math, os, re, secrets, shutil, subprocess, sys, tempfile, time, urllib.parse
 from pathlib import Path
 
 HOME = Path.home()
@@ -334,6 +334,32 @@ def load_shops(path, cur, real=False):
                     "pays": pays, "quoted": quote_date(x, name, real), "note": str(x.get("note") or "").strip()[:200]})
     out[0]["best"] = True
     return out, why[:500]
+def steps_sha(f):
+    """What a walk is tied to: the steps file's bytes, hashed (16 hex), so an edit after the walk shows."""
+    return hashlib.sha256(Path(f).read_bytes()).hexdigest()[:16]
+def walk_check(path, name):
+    """A real ask on a shop with a "steps" file: that file must have been walked by requote (its "walked" stamp), be unchanged since,
+    and the shop's total and quoted day must be the ones the walk read. Else the Link card could be approved for a checkout the
+    steps no longer reach, or for a total nobody read at the order button. A shop with no "steps" is quoted by hand and not checked here."""
+    p = Path(path).expanduser()
+    try: j = json.loads(p.read_text())
+    except (OSError, ValueError) as e: die(f"--shops {path}: {e}")
+    x = next((s for s in j.get("shops") or [] if isinstance(s, dict) and str(s.get("name") or "").strip()[:120].lower() == name.lower()), None)
+    if not x or not x.get("steps"): return
+    steps = Path(str(x["steps"])).expanduser()
+    if not steps.is_absolute(): steps = p.parent / steps
+    fix = f"re-walk it with {CMD} buy requote {path} (a dry run to the order button, no card), then ask"
+    if not steps.is_file(): die(f"--shops: {name}'s steps file {steps} is missing: {fix}")
+    w = x.get("walked")
+    if not isinstance(w, dict) or not w.get("steps"): die(f"--shops: {name} has a steps file that {CMD} buy requote has never walked: {fix}")
+    if w["steps"] != steps_sha(steps): die(f"--shops: {name}'s steps file changed after its walk on {w.get('date')}: {fix}")
+    def cents(v):
+        m = re.fullmatch(r"\$?\s*(\d{1,6})(?:\.(\d{1,2}))?", str(v or "").strip())
+        return int(m[1]) * 100 + int((m[2] or "0").ljust(2, "0")) if m else None
+    if cents(x.get("total")) is None or cents(x.get("total")) != cents(w.get("total")):
+        die(f"--shops: {name}'s total {x.get('total')} is not the {w.get('total')} its walk read on {w.get('date')}: {fix}")
+    if str(x.get("quoted") or "")[:10] != str(w.get("date") or ""):
+        die(f"--shops: {name} says quoted {x.get('quoted')} but its walk was on {w.get('date')}: {fix}")
 def person_post(pid):
     """True if pid is a post by the person on the board: the only thing that lets a Link shop stand in for a best shop without Link."""
     if not re.fullmatch(r"[0-9a-f]{12}", pid or ""): return False
@@ -416,6 +442,7 @@ def cmd_ask(a):
         if mine["pays"] != "link": die(f"{mine['name']} {PAYS[mine['pays']]}, so a Link card can't pay it: take one of the other ways on")
         if not mine.get("best") and not a.chosen:
             die(f"the best shop in --shops is {shops[0]['name']}, which takes Link: ask for it, or put {mine['name']} first and say why it is best")
+        if not a.test: walk_check(a.shops, mine["name"])   # its steps walked, unchanged, at this total and day
         spec.update(shops=shops, shops_why=why, chosen=a.chosen or None)
     if a.no_watch: os.environ["HIVE_BUY_NOWATCH"] = "1"
     b = create(spec)
@@ -737,7 +764,8 @@ def cmd_requote(a):
     has one (a fact about stock no page shows, such as parts that must be bought into stock first).
     A shop whose checkout is in another currency ("checkout_currency") needs --rate CUR=X to be rewritten. A shop with "session": true
     (its cart is in a signed-in account) is run with --session FILE, and only that shop: without --session it is a miss. Nothing else in the file
-    changes; a shop that can't be re-quoted keeps its old total and date, and the exit is 1 so the stale quote is not missed."""
+    changes; a shop that can't be re-quoted keeps its old total and date, and the exit is 1 so the stale quote is not missed.
+    A shop re-read clean is stamped "walked" (its steps file's hash, the total, the day): a real ask on it checks that stamp (walk_check)."""
     path = Path(a.shops).expanduser()
     try: j = json.loads(path.read_text())
     except (OSError, ValueError) as e: die(f"requote {a.shops}: {e}")
@@ -785,6 +813,8 @@ def cmd_requote(a):
         m = re.fullmatch(r"\$?\s*(\d{1,6})(?:\.(\d{1,2}))?", str(x.get("total") or "").strip())
         was = int(m[1]) * 100 + int((m[2] or "0").ljust(2, "0")) if m else None
         x["total"], x["quoted"] = f"{new / 100:.2f}", today; changed = True
+        # the walk: what a real ask checks (walk_check), so a steps file edited after this run, or a total typed by hand, is refused
+        x["walked"] = {"steps": steps_sha(steps), "total": x["total"], "date": today}
         print(f"{name}: {old} -> {new / 100:.2f} (quoted {today}){note}" + ("" if was is None or was == new else f", {'up' if new > was else 'down'} {abs(new - was) / 100:.2f}")
               + ("; \"note\" is not re-read: check it against the shots" if x.get("note") not in (None, "") else ""))
         # the stock words the run saw on the cart and checkout pages it passed: none is "in stock", else the words, each with the day read
@@ -1213,7 +1243,7 @@ def main(argv=None):
     p.add_argument("--line", action="append", help="a cart line 'name;qty;unit price' (repeat); they must add up to amount - shipping - tax")
     p.add_argument("--currency", default="usd"); p.add_argument("--why", required=True, help="why this part from this merchant; the person reads it in Link")
     p.add_argument("--test", action="store_true", help="Link test mode: a test card, no real money")
-    p.add_argument("--shops", help="JSON: the 2 to 4 best shops compared, best first, each with total, stock, arrival, how it takes payment (pays: link, invoice, bank, po, quote, no-one-time-card) and the day quoted (quoted: YYYY-MM-DD, at most 7 days old on a real ask); required unless --test. If the best can't take Link, nothing is asked: the person picks a way (exit 7)")
+    p.add_argument("--shops", help="JSON: the 2 to 4 best shops compared, best first, each with total, stock, arrival, how it takes payment (pays: link, invoice, bank, po, quote, no-one-time-card) and the day quoted (quoted: YYYY-MM-DD, at most 7 days old on a real ask; a shop with steps also needs requote's walked stamp for that file as it is, at that total and day); required unless --test. If the best can't take Link, nothing is asked: the person picks a way (exit 7)")
     p.add_argument("--chosen", help="the person's post choosing to pay by Link at a shop that isn't the best one in --shops")
     p.add_argument("--no-watch", action="store_true", help=f"no background watcher: you run {CMD} buy wait yourself"); p.set_defaults(f=cmd_ask)
     p = sp.add_parser("wait", help="wait for the answer in Link; on approval the card is written to its 0600 file")
