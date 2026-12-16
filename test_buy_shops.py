@@ -137,6 +137,29 @@ assert len(creates()) == n + 2
 run(*ask("McMaster-Carr", "https://www.mcmaster.com/91290A113", "37.63", "8.50", "--shops", shops_file([wshop(), {**FRESH[1], "steps": "gone-dry.json"}]), test=False))
 assert len(creates()) == n + 3
 
+# 6c. ask --check (buy rung "Ask preflight"): every refusal a real ask makes, then a stop before Link. Nothing is asked in Link,
+# posted, or written to the ledger or the shop log, whether it passes, refuses or would hand the person the shop choice.
+n, ledger, nposts = len(creates()), (state / "buys.jsonl").read_text(), posts.read_text()
+shoplog = (state / "buy-shops.jsonl").read_text()
+def chk(first, *more, code=1, amount="37.63"):
+    return run(*ask("McMaster-Carr", "https://www.mcmaster.com/91290A113", amount, "8.50", "--shops", shops_file([first, FRESH[1]]), "--check", *more, test=False), code=code)
+out = chk(wshop(), code=0)
+assert "check: passes every refusal a real ask makes; it would ask Link for $37.63 at McMaster-Carr" in out and "$29.13 goods, $8.50 shipping, $0.00 tax" in out, out
+assert "Nothing was asked, posted or recorded" in out
+assert "has a steps file that hive buy requote has never walked" in chk({**FRESH[0], "steps": wsteps.name})
+assert "Bolt Depot was quoted" in run(*ask("McMaster-Carr", "https://www.mcmaster.com/91290A113", "37.63", "8.50", "--check",
+                                          "--shops", shops_file([wshop(), {**FRESH[1], "quoted": day(8)}]), test=False), code=1)
+assert "but --amount is $37.64" in chk(wshop(), amount="37.64")
+assert "over the hive's cap" in chk(wshop(), amount="9999")
+assert "--shops FILE: a real ask names" in run(*ask("McMaster-Carr", "https://www.mcmaster.com/91290A113", "37.63", "8.50", "--check", test=False), code=1)
+# the best shop can't take Link: --check says the choice would be posted, and posts nothing
+out = run(*ask("McMaster-Carr", "https://www.mcmaster.com/91290A113", "37.63", "8.50", "--shops", S, "--check"), code=7)
+assert "check: the best shop, Acme Fasteners" in out and "ask Link for nothing (exit 7)" in out, out
+# a test ask can be checked too
+assert "a test ask makes; it would ask Link for $37.63" in run(*ask("McMaster-Carr", "https://www.mcmaster.com/91290A113", "37.63", "8.50", "--shops", shops_file(FRESH), "--check"))
+assert len(creates()) == n and (state / "buys.jsonl").read_text() == ledger and posts.read_text() == nposts, "--check must not reach Link or post"
+assert (state / "buy-shops.jsonl").read_text() == shoplog, "--check writes no shop choice"
+
 # stock_line is pure (no recorder), so it sits before section 7's skip: the words as written, one inside a longer one goes, counted
 # words lead, only whole words fit (Universal-Solder's checkout, 2026-12-02, read four words for one backorder and the cap cut the
 # last mid-word)

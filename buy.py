@@ -404,7 +404,7 @@ def choose(a, spec, shops, why):
 
 # ---- commands ----
 def cmd_ask(a):
-    sweep()
+    if not a.check: sweep()   # --check changes nothing: no sweep (it may revoke in Link), no post, no Link call
     cur = a.currency.lower()
     if cur not in CURRENCIES: die(f"currency {cur!r}: one of {', '.join(sorted(CURRENCIES))}")
     amount, ship, tax = money(a.amount, "--amount"), money(a.shipping, "--shipping"), money(a.tax, "--tax")
@@ -438,12 +438,20 @@ def cmd_ask(a):
         if not mine: die(f"--merchant {a.merchant!r} is not one of the shops in --shops: ask for a shop you compared")
         if mine["total"] != amount: die(f"--shops gives {mine['name']} {fmt(mine['total'], cur)} but --amount is {fmt(amount, cur)}: one quote, one total")
         if a.chosen and not person_post(a.chosen): die(f"--chosen {a.chosen}: not a post by the person on the board (only their pick lets another shop stand in)")
-        if shops[0]["pays"] != "link" and not a.chosen: choose(a, spec, shops, why)  # whichever shop --merchant names: the person picks
+        if shops[0]["pays"] != "link" and not a.chosen:   # whichever shop --merchant names: the person picks
+            if a.check:
+                print(f"check: the best shop, {shops[0]['name']}, {PAYS[shops[0]['pays']]}: this ask would post the shop choice for the person"
+                      " and ask Link for nothing (exit 7)"); sys.exit(CHOOSE_EXIT)
+            choose(a, spec, shops, why)
         if mine["pays"] != "link": die(f"{mine['name']} {PAYS[mine['pays']]}, so a Link card can't pay it: take one of the other ways on")
         if not mine.get("best") and not a.chosen:
             die(f"the best shop in --shops is {shops[0]['name']}, which takes Link: ask for it, or put {mine['name']} first and say why it is best")
         if not a.test: walk_check(a.shops, mine["name"])   # its steps walked, unchanged, at this total and day
         spec.update(shops=shops, shops_why=why, chosen=a.chosen or None)
+    if a.check:
+        print(f"check: passes every refusal a{' test' if a.test else ' real'} ask makes; it would ask Link for {fmt(amount, cur)} at {a.merchant.strip()[:120]}"
+              f" ({fmt(goods, cur)} goods, {fmt(ship, cur)} shipping, {fmt(tax, cur)} tax). Nothing was asked, posted or recorded.")
+        return
     if a.no_watch: os.environ["HIVE_BUY_NOWATCH"] = "1"
     b = create(spec)
     print(f"{b['id']}  {b['status']}  " + (f"a watcher wakes you (@{b['agent']}) in thread {b['thread']} when the person answers: end your turn"
@@ -1245,7 +1253,10 @@ def main(argv=None):
     p.add_argument("--test", action="store_true", help="Link test mode: a test card, no real money")
     p.add_argument("--shops", help="JSON: the 2 to 4 best shops compared, best first, each with total, stock, arrival, how it takes payment (pays: link, invoice, bank, po, quote, no-one-time-card) and the day quoted (quoted: YYYY-MM-DD, at most 7 days old on a real ask; a shop with steps also needs requote's walked stamp for that file as it is, at that total and day); required unless --test. If the best can't take Link, nothing is asked: the person picks a way (exit 7)")
     p.add_argument("--chosen", help="the person's post choosing to pay by Link at a shop that isn't the best one in --shops")
-    p.add_argument("--no-watch", action="store_true", help=f"no background watcher: you run {CMD} buy wait yourself"); p.set_defaults(f=cmd_ask)
+    p.add_argument("--no-watch", action="store_true", help=f"no background watcher: you run {CMD} buy wait yourself")
+    p.add_argument("--check", action="store_true", help="preflight: every refusal this ask would make (caps, month, shops, quote age, walked steps,"
+                   " totals), then stop before Link: prints what it would ask, or the refusal (exit 1) or the shop choice (exit 7); nothing is asked, posted or recorded")
+    p.set_defaults(f=cmd_ask)
     p = sp.add_parser("wait", help="wait for the answer in Link; on approval the card is written to its 0600 file")
     p.add_argument("id"); p.add_argument("--timeout", type=int, default=1800)
     p.add_argument("--wake", action="store_true", help="the watcher's mode (ask starts it): post the answer with an @ for the asking agent"); p.set_defaults(f=cmd_wait)
