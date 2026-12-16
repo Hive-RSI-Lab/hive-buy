@@ -65,7 +65,9 @@ for bad, why in [([{"goto": "https://evil.example/"}], "approved merchant"), ([{
                  ([{"goto": "https://checkout.test/"}, {"check": "#save-card"}], "saving the card"),
                  ([{"goto": "https://checkout.test/"}, {"click": "button.recharge"}], "adding balance"),
                  ([{"goto": "https://checkout.test/"}, {"wallet": "full"}], "wallet is"),
-                 ({"mask_css": ["a{color:red}"], "steps": [{"goto": "https://checkout.test/"}]}, "mask_css")]:
+                 ({"mask_css": ["a{color:red}"], "steps": [{"goto": "https://checkout.test/"}]}, "mask_css"),
+                 ({"stock_in": ["a\nb"], "steps": [{"goto": "https://checkout.test/"}]}, "stock_in"),
+                 ({"stock_in": 7, "steps": [{"goto": "https://checkout.test/"}]}, "stock_in")]:
     out, o = run("refused", bad, code=2); assert why in o, o; assert not out.exists(), "a refused run must not start"
 
 # --- the rules themselves, no browser ---
@@ -75,6 +77,12 @@ const ok = (c, w) => {{ if (!c) {{ console.error('FAIL ' + w); process.exitCode 
 ok(JSON.stringify(m.stockWords('ESP32-C6 x 1\\n1 item on backorder\\nOut of Stock\\nSOLD OUT\\nPre-order now\\nOnly 2 left in stock\\n1 item on backorder')) === JSON.stringify(['1 item on backorder', 'out of stock', 'sold out', 'pre-order', 'only 2 left in stock']), 'stock words: each once, lower case, with the count');
 ok(m.stockWords('In stock\\nBack in stock soon? Ships today\\nOrder total $37.63').length === 0, 'stock words: none on an in-stock cart');
 ok(m.stockWords('Sorry, we do not have enough "Black Pill" in stock to fulfill your order').length === 1, 'stock words: WooCommerce not enough in stock');
+// stock_in: on a shared cart the words come from the order's own blocks only; with none matched, from the whole page
+ok(m.scopedStock('Y18 x 5\\nY14 x 5\\n[C2879306] out of stock', ['Y18 x 5']).length === 0, 'scopedStock: another item short, the order in stock');
+ok(JSON.stringify(m.scopedStock('Y18 x 5 out of stock\\nY14 x 5', ['Y18 x 5 out of stock'])) === '["out of stock"]', 'scopedStock: the order short');
+ok(JSON.stringify(m.scopedStock('Y18 x 5\\nY14 out of stock', [])) === '["out of stock"]' && m.scopedStock('Sold out', null).length === 1, 'scopedStock: no block, the whole page');
+ok(JSON.stringify(m.stockSels(null)) === '[]' && JSON.stringify(m.stockSels('.a')) === '[".a"]' && m.stockSels(['.a', '']) === null
+   && m.stockSels([]) === null && m.stockSels(['a\\nb']) === null && m.stockSels(3) === null, 'stockSels');
 ok(m.cartPage('https://www.universal-solder.ca/cart/?add-to-cart=1') && m.cartPage('https://www.adafruit.com/shopping_cart') && m.cartPage('https://shop.test/checkouts/cn/x') && !m.cartPage('https://www.adafruit.com/product/5337'), 'cart and checkout pages by url');
 ok(m.leaks('Card 4242 4242 4242 4242'), 'spaced 4242'); ok(m.leaks('5555-5555-5555-4444'), 'dashed mastercard');
 ok(m.leaks('x 424242424242 y', {{number: '4242424242424242'}}), '12 digits of this card');
@@ -386,6 +394,8 @@ def live():
         t = ocr(tmp / "mcss" / "a.png"); assert "ZEBRA" not in t and "QUOKKA" not in t and "Account page" in t, t
         o = dryrun("mcssbad", {"mask_css": ["#x:nth-child("], "steps": [{"goto": "https://checkout.test/session.html"}]}, max_total=None, code=2)
         assert "isn't valid CSS" in o and not (tmp / "mcssbad" / "checkout.webm").exists(), o
+        o = dryrun("stockbad", {"stock_in": [".item:has-text("], "steps": [{"goto": "https://checkout.test/session.html"}]}, max_total=None, code=2)
+        assert "stock_in has a selector" in o and not (tmp / "stockbad" / "checkout.webm").exists(), o
 
     def guards():
         # --- the payment page: a saved card or a balance stops (a dry run too); a clean one passes ---

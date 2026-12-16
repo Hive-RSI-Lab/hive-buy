@@ -53,7 +53,8 @@ redirect elsewhere is logged ("now at HOST") and the next acting step stops with
 scanned like the main recording.
 
 Steps: a JSON list, run in order, or {"mask_css": [SELECTOR, ...], "steps": [...]} where each selector's elements draw as grey
-bars in every frame (a selector with { } ; < \\ or a comment, or one the page can't parse, is exit 2). Each step may carry "in": "<iframe selector>" (or a list, for nested iframes) to act inside that frame.
+bars in every frame (a selector with { } ; < \\ or a comment, or one the page can't parse, is exit 2). A "stock_in": SELECTOR (or a list) beside them names the order's own item blocks on a shared cart: a dry run reads
+its stock words from those blocks only, or from the whole page where none matches (one the page can't parse is exit 2). Each step may carry "in": "<iframe selector>" (or a list, for nested iframes) to act inside that frame.
   {"goto": "https://..."}              only https, only the approved merchant's host (--allow-host) or its subdomains
   {"click": SEL} {"fill": SEL, "value": V} {"type": SEL, "value": V} (key by key, for payment fields that need it)
   {"select": SEL, "value": V} {"check": SEL} {"uncheck": SEL} {"press": KEY, "on": SEL} {"wait": MS} {"waitFor": SEL}
@@ -632,6 +633,15 @@ export function stockWords(text) {
   return [...found];
 }
 // a cart or checkout page by its host and path (/cart/, /shopping_cart, /checkout, /checkouts/..., /basket, /bag)
+// A steps file may name "stock_in": the selector (or a list) of the order's own item blocks on a shared cart page (JLC's cart lists every
+// file the account has; a part short on another file is no word about this order). When one matches, the stock words are read from
+// those blocks only; when none does (a checkout page that lists only the ticked items) the whole page is read, as with no key.
+export function scopedStock(page, blocks) { return stockWords(blocks && blocks.length ? blocks.join('\n') : page); }
+export function stockSels(x) {
+  if (x == null) return [];
+  const l = [].concat(x);
+  return l.length && l.every((v) => typeof v === 'string' && v.trim() && v.length <= 300 && !/[\r\n]/.test(v)) ? l : null;
+}
 export const cartPage = (u) => { try { const x = new URL(u); return /cart|basket|\bbag\b|checkout/i.test(x.hostname + x.pathname); } catch { return false; } };
 // The named lines a shop's shipping is the sum of (Adafruit's "DHL Express Worldwide Customs Prepaid $34.19" and "Prepaid Duties
 // and Taxes: $2.49"), for a page that labels its carrier by name, not "Shipping": for each label, the first amount after it on a line
@@ -705,7 +715,9 @@ async function run(a) {
   if (!stepsFile || !out || !allow || (!max && !dry)) die('run needs --steps, --out, --allow-host and --max-total', 2);
   let steps; try { steps = JSON.parse(readFileSync(stepsFile, 'utf8')); } catch (e) { die('--steps: ' + e.message, 2); }
   let maskSels = [];  // {"mask_css": [...], "steps": [...]}: selectors the mask draws as grey bars too
-  if (steps && typeof steps === 'object' && !Array.isArray(steps)) { maskSels = steps.mask_css ?? []; steps = steps.steps; }
+  let stockIn = [];  // {"stock_in": SELECTOR or [...]}: the order's own item blocks, where the stock words are read
+  if (steps && typeof steps === 'object' && !Array.isArray(steps)) { maskSels = steps.mask_css ?? []; stockIn = stockSels(steps.stock_in); steps = steps.steps; }
+  if (stockIn == null) die('--steps: stock_in is a selector or a list of them (one line each, at most 300 characters)', 2);
   if (!Array.isArray(steps) || !steps.length) die('--steps must be a JSON list of steps (or {"mask_css": [...], "steps": [...]})', 2);
   const extraCss = maskCss(maskSels);
   if (extraCss == null) die('--steps: mask_css is a list of CSS selectors, none with { } ; < \\ or a comment in it', 2);
@@ -790,6 +802,15 @@ async function run(a) {
   } catch (e) { try { await browser?.close(); } catch {} wipe(); die(clean(e.message.split('\n')[0], card)); }
   const badSel = await page.evaluate((l) => l.filter((x) => { try { document.querySelector(x); return false; } catch { return true; } }), maskSels).catch(() => maskSels);
   if (badSel.length) { try { await browser.close(); } catch {} wipe(); die('--steps: mask_css has a selector that isn\'t valid CSS: ' + clean(badSel[0]), 2); }
+  for (const x of stockIn) if (!(await page.locator(x).count().then(() => true, () => false))) {
+    try { await browser.close(); } catch {} wipe(); die('--steps: stock_in has a selector the page can\'t parse: ' + clean(x), 2);
+  }
+  // the stock words of the page as it stands: the stock_in blocks' text in every shown frame when any matches, else the whole page
+  const stockNow = async () => {
+    const blocks = [];
+    if (stockIn.length) for (const f of page.frames()) { try { if (await shown(f)) for (const x of stockIn) blocks.push(...await f.locator(x).allInnerTexts()); } catch {} }
+    return scopedStock(await pageText(page), blocks);
+  };
   // the frames a bank challenge could be in: shown and at least 50x50 (a hidden fraud-check or captcha frame is no challenge)
   const frameUrls = async () => { const u = []; for (const f of page.frames()) if (await shown(f, 50, 50).catch(() => false)) u.push(f.url()); return u; };
   const popups = []; ctx.on('page', (p) => { if (p !== page) { popups.push(p); console.log('a popup opened: ' + clean(hostOf(p.url()), card)); } });
@@ -804,7 +825,7 @@ async function run(a) {
   };
   try {
     for (const [n, s] of steps.entries()) {
-      if (dry && cartPage(page.url())) for (const w of stockWords(await pageText(page))) stockSeen.add(w);  // the page the last step left
+      if (dry && cartPage(page.url())) for (const w of await stockNow()) stockSeen.add(w);  // the page the last step left
       const ins = s.in == null ? [] : [].concat(s.in);
       const at = ins.reduce((f, sel) => f.frameLocator(sel), page), loc = (sel) => at.locator(sel).first();
       const label = Object.entries(s).map(([k, v]) => `${k}=${typeof v === 'string' && /^\$(card|contact)\./.test(v) ? v : clean(JSON.stringify(v), card)}`).join(' ');
@@ -881,7 +902,7 @@ async function run(a) {
         const stop = bad || (saved ? 'a save-card box is ticked' : null) || (found ? null : 'the order button is not on the page');
         placeCheck = { would_press: maxC ? !stop : null, why: maxC ? stop : 'no --max-total: the totals are only read', totals: totals(text, struck).map((m) => (m.cents / 100).toFixed(2)), shipping: shippings(text, struck),
           ...(lineLabels ? { shipping_lines: namedLines(text, lineLabels) } : {}),
-          stock: [...new Set([...stockSeen, ...stockWords(text)])],
+          stock: [...new Set([...stockSeen, ...await stockNow()])],
           button_found: found, save_card_ticked: saved > 0, three_ds_text: tds };
         console.log('  dry: at the order button: ' + (!maxC ? 'totals read (' + (placeCheck.totals.join(' / ') || 'none labelled') + '), shipping read (' + (placeCheck.shipping.join(' / ') || 'none') + ')'
           + (lineLabels ? ', lines read (' + lineLabels.map((l) => l + ': ' + (placeCheck.shipping_lines[l].join(' / ') || 'none')).join('; ') + ')' : '')

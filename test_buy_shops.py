@@ -112,10 +112,20 @@ assert [x["quoted"] for x in card["shops"]] == [day(2), day(7)] and not card.get
 run(*ask("McMaster-Carr", "https://www.mcmaster.com/91290A113", "37.63", "8.50", "--shops", shops_file([FRESH[0], {**FRESH[1], "quoted": day(30)}])))
 assert len(creates()) == n + 2
 
+# stock_line is pure (no recorder), so it sits before section 7's skip: the words as written, one inside a longer one goes, counted
+# words lead, only whole words fit (Universal-Solder's checkout, 2026-12-02, read four words for one backorder and the cap cut the
+# last mid-word)
+sys.path.insert(0, str(CORE)); import buy as _buy
+assert _buy.stock_line(["backorder", "available on backorder", "backordered", "1 item on backorder"]) == \
+    "1 item on backorder; available on backorder; backordered"
+assert _buy.stock_line(["sold out", "only 3 left in stock"]) == "only 3 left in stock; sold out" and _buy.stock_line([]) == "in stock"
+assert len(_buy.stock_line([f"word number {i} on backorder" for i in range(9)])) <= 66
+
 # 7 runs the live recorder (Chrome, then ffmpeg and tesseract for its OCR scan): where one is missing (GitHub's runner has neither
 # ffmpeg nor tesseract) the scan fails closed and every shop is kept, so skip it there, as test_buy_record does
 import shutil
-if not (all(shutil.which(x) for x in ("ffmpeg", "tesseract")) and (os.environ.get("CHROME") or shutil.which("google-chrome") or shutil.which("chromium"))):
+_chrome = [p for p in (os.environ.get("CHROME"), "/usr/bin/google-chrome", "/usr/bin/chromium", "/usr/bin/chromium-browser") if p and os.path.exists(p)]
+if not (all(shutil.which(x) for x in ("ffmpeg", "tesseract")) and _chrome):
     print("skip requote: needs ffmpeg, tesseract and Chrome"); shutil.rmtree(tmp, ignore_errors=True); print("ok"); sys.exit(0)
 
 # 7. one-command re-quote (buy rung "One-command re-quote"): each shop with "steps" gets a dry run (no card) on the local test shop;
@@ -183,6 +193,16 @@ assert f"Backorder Shop: stock 'in stock (2026-11-20)' -> '1 item on backorder (
 assert f"Stocked Shop: stock '2 on backorder' -> 'in stock ({day(0)})'" in out and f"Blank Shop: stock -> 'in stock ({day(0)})'" in out, out
 assert "stock words (1 item on backorder)" in out and "stock words (none)" in out, out
 assert "\"note\" is not re-read" in out and "\"stock\" and" not in out, out
+# (buy rung "Stock words scoped to the order") a shared cart lists other orders too: with "stock_in" naming the order's own block the
+# words come from it alone, so a part short on another item leaves the shop in stock, and the order's own short part still shows;
+# without the key the whole cart page is read, as before
+for name, page, scope in (("other", "cart-two.html", "Y18"), ("mine", "cart-two-short.html", "Y18"), ("wide", "cart-two.html", None)):
+    (rq / f"{name}-dry.json").write_text(json.dumps({**({"stock_in": f".item:has-text('{scope}')"} if scope else {}),
+        "steps": [{"goto": f"https://checkout.test/{page}"}, {"goto": "https://checkout.test/index.html"}, {"place": "#place"}]}))
+sf = rq / "scope.json"; sf.write_text(json.dumps({"why": "Cheapest all in and in stock.", "shops": [
+    shop("Other Short", "other-dry.json"), shop("Mine Short", "mine-dry.json"), shop("Whole Cart", "wide-dry.json")]}))
+out = requote(sf); j = json.loads(sf.read_text())
+assert [x["stock"] for x in j["shops"]] == [f"in stock ({day(0)})", f"out of stock ({day(0)})", f"out of stock ({day(0)})"], (j, out)
 # (buy rung "Live signed-in re-quote") a shop's "stock_keep" (JLC's extended parts that must be bought into stock, which no page
 # shows) follows the words read, so the re-quote doesn't drop it; with no stock words read the old line is kept whole as before
 kk = rq / "keep.json"; kk.write_text(json.dumps({"why": "Cheapest all in and in stock.", "shops": [
@@ -198,13 +218,6 @@ tf = rq / "struck.json"; tf.write_text(json.dumps({"why": "Cheapest all in and i
 out = requote(tf); j = json.loads(tf.read_text())
 assert (j["shops"][0]["total"], j["shops"][0]["shipping"]) == ("71.41", "1.50"), (j, out)
 assert "totals read (71.41), shipping read (1.50)" in out, out
-# the words as written: one inside a longer one goes, counted words lead, only whole words fit (Universal-Solder's checkout,
-# 2026-12-02, read four words for one backorder and the cap cut the last mid-word)
-sys.path.insert(0, str(CORE)); import buy as _buy
-assert _buy.stock_line(["backorder", "available on backorder", "backordered", "1 item on backorder"]) == \
-    "1 item on backorder; available on backorder; backordered"
-assert _buy.stock_line(["sold out", "only 3 left in stock"]) == "only 3 left in stock; sold out" and _buy.stock_line([]) == "in stock"
-assert len(_buy.stock_line([f"word number {i} on backorder" for i in range(9)])) <= 66
 # the dry run masks and scans as ever, and nothing reaches Link or the ledger
 assert len(creates()) == n and (state / "buys.jsonl").read_text() == ledger, "a requote asks Link for nothing and writes no buy"
 # a scan hit and a page with two totals: the file is left byte for byte as it was, and the exit is 1 naming both
