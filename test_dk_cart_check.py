@@ -115,6 +115,7 @@ class TestBom(unittest.TestCase):
 
     def test_obsolete_status_and_clauses(self):
         for col, text, bad in (("Part Status", "Obsolete", 1), ("Notes", "obsolete; original part has no stock", 1),
+                               ("Notes", "Obsolete - no replacement", 1),
                                ("Notes", "not obsolete", 0), ("Part Status", "Active", 0)):
             path = _raw(f"Digi-Key Part Number,Qty,{col}\n100-1234-1-ND,5,{text}\n")
             self.assertEqual(self.keys_path(path)[1], ["obsolete"] * bad, text)
@@ -201,6 +202,18 @@ class TestCart(unittest.TestCase):
                     "something new here"):
             total, refused, _ = self.cart(REFUSED + f"\n   {row}\n\n  Cart Summary\n  Total   $5.00\n")
             self.assertEqual((total, len(refused)), (5.0, 1), row)
+
+    def test_odd_row_beside_a_good_one(self):
+        good = "     100-1234-2-ND      24     C4   Valid options are:\n"
+        for gap in ("\n     Part number not found\n", ""):
+            _, refused, _ = self.cart(REFUSED + "\n" + good + gap + "     ABC5.0A 24   C5\n\n  Total   $5.00\n")
+            self.assertEqual(len(refused), 2, repr(gap))
+            self.assertIn("ABC5.0A", refused[1][1])
+
+    def test_backorder_row_with_shipping_words_is_held(self):
+        _, _, held = self.cart("  100-1234-1-ND\n  ABC\n"
+                               "  7   Backorder: will ship when available   0.1  $0.70\n  Total   $5.00\n")
+        self.assertEqual([p for p, _ in held], ["100-1234-1-ND"])
 
     def test_not_a_cart_is_an_error(self):
         for text in ("", "hello world\n", "%PDF-1.7\n", HEAD + "100-1234-1-ND,X,Y,2,C1,,\n"):

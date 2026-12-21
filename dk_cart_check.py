@@ -69,7 +69,7 @@ def _first(row, col):
 def _obsolete(note):
     """True when a note says this part is obsolete, not the one it replaced."""
     for clause in re.split(r"[;\n]", note):
-        clause = re.sub(r"(?i)\b(not|non)[ -]obsolete\b", "", clause)
+        clause = re.sub(r"(?i)\b(not|non)[ -]obsolete\b|\b(no|without)( \w+)? (replacement|substitut)\w*", "", clause)
         if re.search(r"(?i)\bobsolete\b|not stocked", clause) and not re.search(
                 r"(?i)\b(replac\w*|instead of|substitut\w*|original|previous|swapped)\b", clause):
             return True
@@ -164,7 +164,9 @@ REFUSED_HEAD = "were not added to your order"
 # a refused row: optional row number, part (it may hold single spaces), a wide
 # gap, quantity, then the reference/message
 ROW = re.compile(r"^\s*(?:\d+\s+)?(?P<part>\S+(?: \S+){0,3})\s{2,}(?P<qty>\d[\d,]*)(?=\s|$)")
-LOOSE_PART = re.compile(r"^\s*(?:\d+\s+)?\S+-ND\b", re.I)
+# looks like a row but isn't laid out like one: starts with an -ND number, or has
+# one space before the quantity
+LOOSE_ROW = re.compile(r"^\s*(?:\d+\s+)?(\S+-ND\b|\S+(?: \S+){0,3} \d[\d,]*(\s{2,}|\s*$))", re.I)
 IN_CART_NOT_A_ROW = re.compile(r"unit price|extended price|part number|when available|will ship", re.I)
 NOISE = re.compile(r"^\s*(\d+|View Options|Selected Packaging|please narrow your search in|"
                    r"our Product Index\.)\s*$", re.I)
@@ -205,7 +207,8 @@ def check_cart(path):
     held = []  # in-cart rows: a backorder/obsolete note, the number sits above it
     for i in range(cut):
         r = _reason(lines[i])
-        if not r or IN_CART_NOT_A_ROW.search(lines[i]):
+        if not r or (IN_CART_NOT_A_ROW.search(lines[i])
+                     and not re.search(r"\d", lines[i])):
             continue
         for j in range(i - 1, max(i - 8, -1), -1):
             cells = lines[j].split()
@@ -235,7 +238,7 @@ def check_cart(path):
             refused.append((m.group("part"), _reason(msg) or f"refused: {msg or 'no reason shown'}"))
         read = {k for k, _ in rows}
         for k, l in enumerate(block):
-            if k not in read and LOOSE_PART.match(l):
+            if k not in read and LOOSE_ROW.match(l):
                 refused.append(("?", f"refused row this can't read: {' '.join(l.split())}"))
                 read.add(k)
         if not read and _reason(" ".join(block)):
