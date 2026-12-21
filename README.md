@@ -42,6 +42,19 @@ hive order list [--all] | show ID
 
 States: drafted, quoted, waiting (for the person), ordered, shipped, arrived, stocked, returned, cancelled. The ledger is `~/.hive/orders.jsonl`, apart from `hive buy`'s. Every `hive buy` request shows as a card by itself, read from its ledger (waiting, approved, ordered, cancelled): don't also make one, and `hive order move` refuses it. A card given `--parts FILE` (CSV `LCSC Part Number,Quantity`, what was really ordered) is received into InvenTree when moved to arrived (`modules/jlc-cart/receive.py`) and then shows stocked; if that fails it stays arrived and the same move retries. Links are https only, and text that looks like a card number is refused. `--need-by DATE` on an Amazon card not ordered yet reads each item's earliest delivery (as a signed-out visitor sees it) and warns on stderr for any item that can't arrive by then; the card is written either way. Test: `python3 test_order.py`.
 
+## Checking a Digi-Key list (`hive-dk-check`)
+
+Before the person uploads a parts list to Digi-Key, run `hive-dk-check LIST.csv`. A list of makers' numbers once came back as a $0.00 cart with 20 of 21 lines refused. It flags lines Digi-Key would likely refuse:
+- full-reel numbers (`-2-ND`, `TR-ND`); the cut-tape ones end `-1-ND` or `CT-ND`;
+- cut-off numbers;
+- lines with only a maker's number, where Digi-Key picks the packaging or can't narrow it to one part;
+- quantities that aren't a whole number above 0;
+- notes that say obsolete.
+
+Digi-Reel numbers and repeated parts are warnings only. After an upload, `hive-dk-check --cart CART.txt` (from `pdftotext -layout` on the saved cart page) lists each refused row with its reason, the rows held in the cart for stock, and the total.
+
+Exit codes: 0 means nothing stops the order, 1 means a line needs fixing, 2 means the file can't be read as a list or a cart. It works offline from the file alone, with no stock or price lookup. Test: `python3 test_dk_cart_check.py`.
+
 ## Approving from the dashboard
 
 The buy card's *Open in Link* opens Link's own approve screen in a small window over the dashboard. Link's page refuses to be framed (`frame-ancestors 'self'`), so a pop-up is as close as it gets. Each request is made with `--completion-callback-url https://NAME/?linkback=1&t=THREAD` and a fresh `--nonce`, where NAME is `HIVE_BUY_CALLBACK_HOST` or else the first name in the dashboard's `outside.sites` that starts with the hive's command name and a dot (`hive.`). When the person answers, Link sends the window back there and the dashboard closes it. That address is never trusted: the watcher reads the answer from Link. With no outside name, requests go out without a callback, as before. Test: `test_buy_callback.py`.
