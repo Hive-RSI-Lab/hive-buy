@@ -31,7 +31,7 @@ jobs:
       - name: tests
         shell: bash
         run: |
-          for t in test_buy_caps.py test_buy.py test_buy_renew.py test_drafts.py test_order.py test_buy_callback.py test_buy_record.py test_buy_shops.py; do
+          for t in test_buy_caps.py test_buy.py test_buy_renew.py test_drafts.py test_order.py test_buy_callback.py test_buy_record.py test_buy_shops.py test_dk_cart_check.py; do
             echo "== $t"
             python3 "$t" || echo "FAILED $t"
           done 2>&1 | tee "$RUNNER_TEMP/check.log"

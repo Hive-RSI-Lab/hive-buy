@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Check a Digi-Key parts list (BOM csv) or a saved Digi-Key cart before anyone orders.
 
-Built from a real failure (December 2026): a cart uploaded from a parts list came to
-$0.00 because Digi-Key picked full-reel numbers, cut-off numbers and makers'
-part numbers it could not narrow to one part. This flags those lines offline,
-from the file alone. It does not look up stock or prices.
+Digi-Key can refuse most of an uploaded list when it holds full-reel numbers,
+cut-off numbers or makers' part numbers that match several parts. This flags
+those lines offline, from the file alone. It does not look up stock or prices.
 
   dk_cart_check.py BOM.csv          a list with "Digi-Key Part Number" and/or
                                     "Manufacturer Part Number", "Quantity"
+                                    (or "Quantity 1", "Qty")
   dk_cart_check.py --cart CART.txt  the text of a saved cart page
                                     (pdftotext -layout cart.pdf cart.txt)
 
@@ -31,13 +31,20 @@ FIX = {
                 "or refuses a maker's number several parts share; add the cut-tape number",
     "repeat": "the same part or board reference is on more than one line",
     "qty": "quantity is not a whole number above 0",
+    "no_qty": "the list has no quantity column (Quantity, Quantity 1 or Qty)",
+    "no_part": "a quantity but no part number, so Digi-Key can't order it",
     "obsolete": "the note says obsolete or not stocked",
 }
-WARN_ONLY = {"digireel", "repeat"}   # worth a look, but Digi-Key still takes the line
+WARN_ONLY = {"digireel", "repeat", "no_part"}   # worth a look, but Digi-Key still takes the line
 
-DK_COLS = ("digi-key part number", "digikey part number", "digi-key part #", "digikey part #",
-           "dk part number", "dk part #", "digikey", "digi-key")
-MPN_COLS = ("manufacturer part number", "mfr part number", "manufacturer part #", "mfr part #", "mpn")
+# headers after _norm: lower case, "-" "_" "." dropped, "digi key" as "digikey"
+_NUMBER = r"(part (number|num|no|#)|part|pn|p/n|sku|number|#)"
+DK_COL = re.compile(rf"(digikey|dk)( {_NUMBER})?")
+MPN_COL = re.compile(rf"mpn|(manufacturer|mfr|mfg) {_NUMBER}")
+ANY_COL = re.compile(r"part (number|num|no|#)")       # says nothing about whose number it is
+QTY_COL = re.compile(r"(order )?(quantity|qty)( 1)?")
+REF_COL = re.compile(r"(customer )?reference")
+NOTE_COL = re.compile(r"notes?|description|(part |product )?status")
 
 
 class InputError(Exception):
@@ -45,16 +52,28 @@ class InputError(Exception):
 
 
 def _norm(key):
-    return (key or "").strip().lower()
+    key = re.sub(r"[-_\s]+", " ", (key or "").replace(".", "")).strip().lower()
+    return key.replace("digi key", "digikey")
 
 
-def _col(row, *names):
-    """First non-empty value among the named columns (in the order given)."""
-    for name in names:
-        for key, val in row.items():
-            if _norm(key) == name and isinstance(val, str) and val.strip():
-                return val.strip()
-    return ""
+def _vals(row, col):
+    """Non-empty values of the columns whose header matches, in file order."""
+    return [v.strip() for k, v in row.items()
+            if isinstance(v, str) and v.strip() and col.fullmatch(_norm(k))]
+
+
+def _first(row, col):
+    return (_vals(row, col) or [""])[0]
+
+
+def _obsolete(note):
+    """True when a note says this part is obsolete, not the one it replaced."""
+    for clause in re.split(r"[;\n]", note):
+        clause = re.sub(r"(?i)\b(not|non)[ -]obsolete\b", "", clause)
+        if re.search(r"(?i)\bobsolete\b|not stocked", clause) and not re.search(
+                r"(?i)\b(replac\w*|instead of|substitut\w*|original|previous|swapped)\b", clause):
+            return True
+    return False
 
 
 def _qty_ok(qty):
@@ -64,35 +83,50 @@ def _qty_ok(qty):
 
 def _read_rows(path):
     try:
-        raw = open(path, "rb").read()
+        with open(path, "rb") as fh:
+            raw = fh.read()
     except OSError as e:
         raise InputError(f"cannot read {path}: {e.strerror}")
-    for enc in ("utf-8-sig", "cp1252"):  # Excel's plain CSV is cp1252
-        try:
+    text = None
+    for enc in ("utf-16",) if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else ("utf-8-sig", "cp1252"):
+        try:  # Excel's plain CSV is cp1252
             text = raw.decode(enc)
             break
         except UnicodeDecodeError:
             continue
+    if text is None or "\0" in text:
+        raise InputError(f"{path}: not a text file")
     reader = csv.DictReader(io.StringIO(text, newline=""))
-    names = {_norm(f) for f in (reader.fieldnames or [])}
-    if not names & set(DK_COLS + MPN_COLS):
-        raise InputError(f"{path}: no part-number column (want one of: Digi-Key Part Number, "
-                         f"Manufacturer Part Number); found {sorted(names) or 'no header'}")
-    for row in reader:
-        yield reader.line_num, row
+    try:
+        fields = reader.fieldnames or []
+        if not any(c.fullmatch(_norm(f)) for f in fields for c in (DK_COL, MPN_COL, ANY_COL)):
+            hint = "; is it separated by semicolons or tabs? save it with commas" \
+                if len(fields) == 1 and re.search(r"[;\t]", fields[0]) else ""
+            raise InputError(f"{path}: no part-number column in the first row (want Digi-Key Part Number or "
+                             f"Manufacturer Part Number); found {[f[:40] for f in fields[:12]] or 'no header'}{hint}")
+        for row in reader:
+            yield reader.line_num, row
+    except csv.Error as e:
+        raise InputError(f"{path}: not a readable CSV ({e})")
 
 
 def check_bom(path):
     """Return (lines checked, list of (csv line, part, problem key))."""
     found, seen_part, seen_ref, n = [], {}, {}, 0
     for i, row in _read_rows(path):
-        dk = _col(row, *DK_COLS)
-        mpn = _col(row, *MPN_COLS)
-        qty = _col(row, "quantity", "qty")
-        ref = _col(row, "customer reference", "reference")
-        note = " ".join(_col(row, c) for c in ("note", "description"))
+        dk, mpn, either = (_first(row, c) for c in (DK_COL, MPN_COL, ANY_COL))
+        if either and not dk and re.search(r"-ND$", either, re.I):
+            dk = either
+        mpn = mpn or either
+        qty = _first(row, QTY_COL)
+        ref = _first(row, REF_COL)
+        has_qty = any(QTY_COL.fullmatch(_norm(k)) for k in row if isinstance(k, str))
         if not (dk or mpn):
+            if qty:
+                found.append((i, "?", "no_part"))
             continue
+        if not has_qty and n == 0:
+            found.append((1, "header", "no_qty"))
         n += 1
         part = dk or mpn
         if dk:
@@ -104,10 +138,9 @@ def check_bom(path):
                 found.append((i, part, "shape"))
         else:
             found.append((i, part, "mpn_only"))
-        if not _qty_ok(qty):
+        if has_qty and not _qty_ok(qty):
             found.append((i, part, "qty"))
-        if re.search(r"(?i)\bobsolete\b|not stocked", note) and \
-                not re.search(r"(?i)\b(replac\w*|instead of|substitut\w*|original|previous|swapped)\b", note):
+        if any(_obsolete(v) for v in _vals(row, NOTE_COL)):
             found.append((i, part, "obsolete"))
         key = part.upper()
         if key in seen_part or (ref and ref in seen_ref and ref.lower() != "cables"):
@@ -128,8 +161,11 @@ CART_REASONS = [
     ("Backorder", "not in stock: backordered"),
 ]
 REFUSED_HEAD = "were not added to your order"
-# a refused row: optional row number, part, quantity, then the reference/message
-ROW = re.compile(r"^\s*(?:\d+\s+)?(?P<part>\S+)\s+(?P<qty>\d[\d,]*)\s{2,}")
+# a refused row: optional row number, part (it may hold single spaces), a wide
+# gap, quantity, then the reference/message
+ROW = re.compile(r"^\s*(?:\d+\s+)?(?P<part>\S+(?: \S+){0,3})\s{2,}(?P<qty>\d[\d,]*)(?=\s|$)")
+LOOSE_PART = re.compile(r"^\s*(?:\d+\s+)?\S+-ND\b", re.I)
+IN_CART_NOT_A_ROW = re.compile(r"unit price|extended price|part number|when available|will ship", re.I)
 NOISE = re.compile(r"^\s*(\d+|View Options|Selected Packaging|please narrow your search in|"
                    r"our Product Index\.)\s*$", re.I)
 
@@ -148,16 +184,20 @@ def check_cart(path):
     """Read a cart page's text.
 
     Return (total, refused, held): refused is a list of (part, reason) for rows
-    Digi-Key did not add; held is rows in the cart with a stock problem.
+    Digi-Key did not add (a row it can't read is listed as "?"); held is rows in the cart with a stock problem.
     """
     try:
-        text = open(path, encoding="utf-8", errors="replace").read()
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
     except OSError as e:
         raise InputError(f"cannot read {path}: {e.strerror}")
     total = None
     m = re.search(r"^\s*Total\s+\*?\s*(?:CA|US)?\$?([0-9,]+\.[0-9]{2})", text, re.M)
     if m:
         total = float(m.group(1).replace(",", ""))
+    if total is None and REFUSED_HEAD not in text:
+        raise InputError(f"{path}: not a saved cart's text (no Total line and no refused list); "
+                         "make it with: pdftotext -layout cart.pdf cart.txt")
     lines = text.splitlines()
     cut = next((k for k, l in enumerate(lines) if REFUSED_HEAD in l), len(lines))
     end = next((k for k, l in enumerate(lines) if k > cut and "Cart Summary" in l), len(lines))
@@ -165,7 +205,7 @@ def check_cart(path):
     held = []  # in-cart rows: a backorder/obsolete note, the number sits above it
     for i in range(cut):
         r = _reason(lines[i])
-        if not r:
+        if not r or IN_CART_NOT_A_ROW.search(lines[i]):
             continue
         for j in range(i - 1, max(i - 8, -1), -1):
             cells = lines[j].split()
@@ -193,11 +233,23 @@ def check_cart(path):
             tail = block[k][m.end():].strip()
             msg = (words + " " + tail).strip()
             refused.append((m.group("part"), _reason(msg) or f"refused: {msg or 'no reason shown'}"))
+        read = {k for k, _ in rows}
+        for k, l in enumerate(block):
+            if k not in read and LOOSE_PART.match(l):
+                refused.append(("?", f"refused row this can't read: {' '.join(l.split())}"))
+                read.add(k)
+        if not read and _reason(" ".join(block)):
+            refused.append(("?", f"refused row this can't read: {' '.join(' '.join(block).split())}"))
         block = []
+    if cut < len(lines) and not refused:
+        refused.append(("?", "the page says items were refused, but no row could be read"))
     return total, refused, held
 
 
 def main(argv):
+    if argv in (["-h"], ["--help"]):
+        print(__doc__.strip())
+        return 0
     try:
         if len(argv) == 2 and argv[0] == "--cart":
             total, refused, held = check_cart(argv[1])

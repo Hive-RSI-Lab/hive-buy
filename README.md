@@ -44,14 +44,14 @@ States: drafted, quoted, waiting (for the person), ordered, shipped, arrived, st
 
 ## Checking a Digi-Key list (`hive-dk-check`)
 
-Before the person uploads a parts list to Digi-Key, run `hive-dk-check LIST.csv`. A list of makers' numbers once came back as a $0.00 cart with 20 of 21 lines refused. It flags lines Digi-Key would likely refuse:
+Before the person uploads a parts list to Digi-Key, run `hive-dk-check LIST.csv`. It flags lines Digi-Key would likely refuse:
 - full-reel numbers (`-2-ND`, `TR-ND`); the cut-tape ones end `-1-ND` or `CT-ND`;
-- cut-off numbers;
+- numbers that don't end in `-ND` or have a space in them (a number cut off in the middle that still ends `-ND` isn't caught);
 - lines with only a maker's number, where Digi-Key picks the packaging or can't narrow it to one part;
 - quantities that aren't a whole number above 0;
-- notes that say obsolete.
+- a note or status that says obsolete.
 
-Digi-Reel numbers and repeated parts are warnings only. After an upload, `hive-dk-check --cart CART.txt` (from `pdftotext -layout` on the saved cart page) lists each refused row with its reason, the rows held in the cart for stock, and the total.
+Digi-Reel numbers, repeated parts and rows with a quantity but no part number are warnings only. It reads comma-separated files with the headings in the first row. After an upload, `hive-dk-check --cart CART.txt` (from `pdftotext -layout` on the saved cart page) lists each refused row with its reason (one it can't read shows as `?`), the rows held in the cart for stock, and the total.
 
 Exit codes: 0 means nothing stops the order, 1 means a line needs fixing, 2 means the file can't be read as a list or a cart. It works offline from the file alone, with no stock or price lookup. Test: `python3 test_dk_cart_check.py`.
 
