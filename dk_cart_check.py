@@ -66,10 +66,20 @@ def _first(row, col):
     return (_vals(row, col) or [""])[0]
 
 
+# words to ignore in a note: "not obsolete", and a replacement that is only
+# wanted ("no replacement", "replacement needed", "find a substitute")
+NOT_ABOUT_ANOTHER = re.compile(
+    r"\b(not|non|no longer)[ -]obsolete\b"
+    r"|\b(no|without|needs?|needed|requires?|find|choose|pick|want)( \w+){0,2} (replacement|substitut)\w*"
+    r"|\b(replacement|substitute)( part)?( is| was)?( still)? (needed|required|wanted|pending|tbd|missing)\b", re.I)
+
+
 def _obsolete(note):
     """True when a note says this part is obsolete, not the one it replaced."""
     for clause in re.split(r"[;\n]", note):
-        clause = re.sub(r"(?i)\b(not|non)[ -]obsolete\b|\b(no|without)( \w+)? (replacement|substitut)\w*", "", clause)
+        if re.match(r"(?i)\s*obsolete\s*([,.:(-]|$)", clause):   # "Obsolete, replace with X"
+            return True
+        clause = NOT_ABOUT_ANOTHER.sub("", clause)
         if re.search(r"(?i)\bobsolete\b|not stocked", clause) and not re.search(
                 r"(?i)\b(replac\w*|instead of|substitut\w*|original|previous|swapped)\b", clause):
             return True
@@ -167,6 +177,13 @@ ROW = re.compile(r"^\s*(?:\d+\s+)?(?P<part>\S+(?: \S+){0,3})\s{2,}(?P<qty>\d[\d,
 # looks like a row but isn't laid out like one: starts with an -ND number, or has
 # one space before the quantity
 LOOSE_ROW = re.compile(r"^\s*(?:\d+\s+)?(\S+-ND\b|\S+(?: \S+){0,3} \d[\d,]*(\s{2,}|\s*$))", re.I)
+# a row with single spaces all through: a part number (capitals, 6+ digits, or
+# small letters with a digit), a quantity, then the reference
+TIGHT_ROW = re.compile(r"^\s*(?:\d+\s+)?(?:(?=[^\sa-z]*[A-Z])[^\sa-z]{3,}(?: [^\sa-z]+){0,3}|\d{6,}"
+                       r"|(?=\S*[a-z])(?=\S*\d)[\w./+-]{5,}) \d[\d,]* \S")
+PAGE_FOOTER = re.compile(r"^\s*(page:? \d+( (of|/) ?\d+)?|\d+ ?(/|of) ?\d+)\s*$", re.I)
+# numbers a shipping footer holds: a phone number, "within 3 weeks"
+FOOTER_NUMBER = re.compile(r"\b(?:1-)?\d{3}-\d{3}-\d{4}\b|\bwithin \d+( ?(-|to) ?\d+)? (business )?(day|week)s?\b", re.I)
 IN_CART_NOT_A_ROW = re.compile(r"unit price|extended price|part number|when available|will ship", re.I)
 NOISE = re.compile(r"^\s*(\d+|View Options|Selected Packaging|please narrow your search in|"
                    r"our Product Index\.)\s*$", re.I)
@@ -180,6 +197,13 @@ def _partlike(tok):
 def _reason(text):
     rs = [r for m, r in CART_REASONS if m.lower() in text.lower()]
     return "; ".join(rs)
+
+
+def _less_footer_numbers(line):
+    """Drop a footer's phone number or lead time; a note on one row keeps its numbers."""
+    if re.search(r"\bitems\b", line, re.I) and "obsolete" not in line.lower():
+        return FOOTER_NUMBER.sub("", line)
+    return line
 
 
 def check_cart(path):
@@ -208,7 +232,7 @@ def check_cart(path):
     for i in range(cut):
         r = _reason(lines[i])
         if not r or (IN_CART_NOT_A_ROW.search(lines[i])
-                     and not re.search(r"\d", lines[i])):
+                     and not re.search(r"\d", _less_footer_numbers(lines[i]))):
             continue
         for j in range(i - 1, max(i - 8, -1), -1):
             cells = lines[j].split()
@@ -226,6 +250,8 @@ def check_cart(path):
     # with a part counts, known messages word the reason, else the raw text
     refused, block = [], []
     for line in lines[cut + 1:end] + [""]:
+        if PAGE_FOOTER.match(line):
+            continue
         if line.strip():
             block.append(line)
             continue
@@ -238,7 +264,7 @@ def check_cart(path):
             refused.append((m.group("part"), _reason(msg) or f"refused: {msg or 'no reason shown'}"))
         read = {k for k, _ in rows}
         for k, l in enumerate(block):
-            if k not in read and LOOSE_ROW.match(l):
+            if k not in read and (LOOSE_ROW.match(l) or TIGHT_ROW.match(l)):
                 refused.append(("?", f"refused row this can't read: {' '.join(l.split())}"))
                 read.add(k)
         if not read and _reason(" ".join(block)):
