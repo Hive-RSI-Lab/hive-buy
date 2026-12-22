@@ -116,6 +116,12 @@ class TestBom(unittest.TestCase):
     def test_obsolete_status_and_clauses(self):
         for col, text, bad in (("Part Status", "Obsolete", 1), ("Notes", "obsolete; original part has no stock", 1),
                                ("Notes", "Obsolete - no replacement", 1),
+                               ("Notes", "obsolete, replacement needed", 1),
+                               ("Notes", "Obsolete, needs a replacement", 1),
+                               ("Notes", "obsolete, find a substitute", 1),
+                               ("Notes", "replacement for obsolete ABC123", 0),
+                               ("Notes", "replaces the obsolete ABC123", 0),
+                               ("Notes", "no longer obsolete", 0),
                                ("Notes", "not obsolete", 0), ("Part Status", "Active", 0)):
             path = _raw(f"Digi-Key Part Number,Qty,{col}\n100-1234-1-ND,5,{text}\n")
             self.assertEqual(self.keys_path(path)[1], ["obsolete"] * bad, text)
@@ -209,6 +215,23 @@ class TestCart(unittest.TestCase):
             _, refused, _ = self.cart(REFUSED + "\n" + good + gap + "     ABC5.0A 24   C5\n\n  Total   $5.00\n")
             self.assertEqual(len(refused), 2, repr(gap))
             self.assertIn("ABC5.0A", refused[1][1])
+
+    def test_single_spaced_row_beside_a_good_one(self):
+        good = "     100-1234-2-ND      24     C4   Valid options are:\n"
+        for row in ("ABC5.0A 24 C5 Part number not found", "7 ABC5.0A 24 board-a: C5", "WXYZ 2 J2", "ABC 5.0A 1,000 C5"):
+            for gap in ("", "\n"):
+                _, refused, _ = self.cart(REFUSED + "\n" + good + gap + f"     {row}\n\n  Total   $5.00\n")
+                self.assertEqual(len(refused), 2, (row, gap))
+
+    def test_footers_are_not_rows(self):
+        good = "     100-1234-2-ND      24     C4   Valid options are:\n"
+        for foot in ("Page 1 of 2", "Page 3", "1/3", "Minimum order 10 pieces applies"):
+            _, refused, _ = self.cart(REFUSED + "\n" + good + f"\n   {foot}\n\n  Total   $5.00\n")
+            self.assertEqual(len(refused), 1, foot)
+        for foot in ("Backordered items will ship when available, call 1-800-555-0100",
+                     "Items on Backorder will ship within 3 weeks"):
+            _, _, held = self.cart(f"  {foot}\n  Total   $12.34\n")
+            self.assertEqual(held, [], foot)
 
     def test_backorder_row_with_shipping_words_is_held(self):
         _, _, held = self.cart("  100-1234-1-ND\n  ABC\n"
