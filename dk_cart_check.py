@@ -199,6 +199,13 @@ def _reason(text):
     return "; ".join(rs)
 
 
+def _less_footer_numbers(line):
+    """Drop a footer's phone number or lead time; a note on one row keeps its numbers."""
+    if re.search(r"\bitems\b", line, re.I) and "obsolete" not in line.lower():
+        return FOOTER_NUMBER.sub("", line)
+    return line
+
+
 def check_cart(path):
     """Read a cart page's text.
 
@@ -225,7 +232,7 @@ def check_cart(path):
     for i in range(cut):
         r = _reason(lines[i])
         if not r or (IN_CART_NOT_A_ROW.search(lines[i])
-                     and not re.search(r"\d", FOOTER_NUMBER.sub("", lines[i]))):
+                     and not re.search(r"\d", _less_footer_numbers(lines[i]))):
             continue
         for j in range(i - 1, max(i - 8, -1), -1):
             cells = lines[j].split()

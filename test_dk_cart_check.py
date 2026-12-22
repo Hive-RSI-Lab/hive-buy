@@ -247,7 +247,9 @@ class TestCart(unittest.TestCase):
                     "Backorder: will ship when available   7   0.10   0.70",
                     "7 pcs on Backorder will ship when available", "Backorder will ship 2027-01-15",
                     "Backorder qty 7 will ship when available", "7 will ship when available (Backorder)",
-                    "7  Backorder: will ship within 3 weeks"):
+                    "7  Backorder: will ship within 3 weeks", "Backorder: will ship within 3 weeks",
+                    "Backorder, will ship within 10-12 business days",
+                    "Obsolete, last stock will ship within 2 weeks", "Obsolete part number 640-456-1234"):
             _, _, held = self.cart(f"  100-1234-1-ND\n  ABC\n  {row}\n  Total   $5.00\n")
             self.assertEqual([p for p, _ in held], ["100-1234-1-ND"], row)
 
