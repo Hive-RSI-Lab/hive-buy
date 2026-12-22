@@ -77,6 +77,8 @@ NOT_ABOUT_ANOTHER = re.compile(
 def _obsolete(note):
     """True when a note says this part is obsolete, not the one it replaced."""
     for clause in re.split(r"[;\n]", note):
+        if re.match(r"(?i)\s*obsolete\s*([,.:(-]|$)", clause):   # "Obsolete, replace with X"
+            return True
         clause = NOT_ABOUT_ANOTHER.sub("", clause)
         if re.search(r"(?i)\bobsolete\b|not stocked", clause) and not re.search(
                 r"(?i)\b(replac\w*|instead of|substitut\w*|original|previous|swapped)\b", clause):
@@ -175,12 +177,13 @@ ROW = re.compile(r"^\s*(?:\d+\s+)?(?P<part>\S+(?: \S+){0,3})\s{2,}(?P<qty>\d[\d,
 # looks like a row but isn't laid out like one: starts with an -ND number, or has
 # one space before the quantity
 LOOSE_ROW = re.compile(r"^\s*(?:\d+\s+)?(\S+-ND\b|\S+(?: \S+){0,3} \d[\d,]*(\s{2,}|\s*$))", re.I)
-# a row with single spaces all through: a part number (capitals, or with a digit
-# and no small letters), a quantity, then the reference
-TIGHT_ROW = re.compile(r"^\s*(?:\d+\s+)?(?=[^\sa-z]*[A-Z])[^\sa-z]{3,}(?: [^\sa-z]+){0,3} \d[\d,]* \S")
-PAGE_FOOTER = re.compile(r"^\s*(page \d+( (of|/) ?\d+)?|\d+ ?(/|of) ?\d+)\s*$", re.I)
-# a stock word in a line with a quantity before it or a price is a row, not a footer
-STOCK_ROW = re.compile(r"(^|\s)\d[\d,]*\s+(\S+\s+)?backorder|backorder\w*:?\s+\d|\$\s?\d", re.I)
+# a row with single spaces all through: a part number (capitals, 6+ digits, or
+# small letters with a digit), a quantity, then the reference
+TIGHT_ROW = re.compile(r"^\s*(?:\d+\s+)?(?:(?=[^\sa-z]*[A-Z])[^\sa-z]{3,}(?: [^\sa-z]+){0,3}|\d{6,}"
+                       r"|(?=\S*[a-z])(?=\S*\d)[\w./+-]{5,}) \d[\d,]* \S")
+PAGE_FOOTER = re.compile(r"^\s*(page:? \d+( (of|/) ?\d+)?|\d+ ?(/|of) ?\d+)\s*$", re.I)
+# numbers a shipping footer holds: a phone number, "within 3 weeks"
+FOOTER_NUMBER = re.compile(r"\b(?:1-)?\d{3}-\d{3}-\d{4}\b|\bwithin \d+( ?(-|to) ?\d+)? (business )?(day|week)s?\b", re.I)
 IN_CART_NOT_A_ROW = re.compile(r"unit price|extended price|part number|when available|will ship", re.I)
 NOISE = re.compile(r"^\s*(\d+|View Options|Selected Packaging|please narrow your search in|"
                    r"our Product Index\.)\s*$", re.I)
@@ -222,7 +225,7 @@ def check_cart(path):
     for i in range(cut):
         r = _reason(lines[i])
         if not r or (IN_CART_NOT_A_ROW.search(lines[i])
-                     and not STOCK_ROW.search(lines[i])):
+                     and not re.search(r"\d", FOOTER_NUMBER.sub("", lines[i]))):
             continue
         for j in range(i - 1, max(i - 8, -1), -1):
             cells = lines[j].split()
