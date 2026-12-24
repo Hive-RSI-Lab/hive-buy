@@ -325,8 +325,10 @@ def check_list(path):
             short.append((part or "?", f"can't read its {what}; look at the page"))
             continue
         have, want = (int(v[0].replace(",", "")) for v in (stock, qty))
-        # "ABC-1", "abc-1" and "ABC 1" are one part
-        wants.setdefault(re.sub(r"[-_\s\u2010-\u2015]+", "", part).upper() or part, []).append((part, have, want))
+        # "ABC-1", "abc-1" and "ABC 1" are one part; between two digits the dash counts: "ABC1-10" is not "ABC11-0"
+        name = re.sub(r"(?<=\d)[-_\s\u2010-\u2015]+(?=\d)", "-", part)
+        name = re.sub(r"(?<!\d)[-_\s\u2010-\u2015]+|[-_\s\u2010-\u2015]+(?!\d)", "", name)
+        wants.setdefault(name.upper() or part, []).append((part, have, want))
         if want < 1:
             short.append((part, FIX["qty"]))
         elif have < want:
