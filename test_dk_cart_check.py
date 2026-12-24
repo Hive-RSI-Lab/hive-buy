@@ -269,6 +269,64 @@ class TestCart(unittest.TestCase):
         self.assertEqual(dk.main(["--cart", path]), 0)
 
 
+def _row(n, part, stock, qty, note="", above="", far=""):
+    """One My Lists row, laid out as pdftotext prints it (made-up parts)."""
+    pad = " " * 28
+    return ((f"{pad}{above}\n" if above else "")
+            + f"{pad}{part} \uf045".ljust(60) + f"{stock}\n"
+            + f"{pad}RES 1K OHM".ljust(124) + f"{qty}\n"
+            + f"   \uf055         {n}".ljust(57) + f"{note}".ljust(103) + f"{far}\n"
+            + "                  Quick View".ljust(57) + "View Substitutes\n" + " " * 124 + "Add Quantity\n\n\n")
+
+
+LIST_TOP = " " * 90 + "ASSEMBLIES\n\n" + " " * 92 + "1\n\n"
+LIST_HEAD = LIST_TOP + "   \uf055         # PRODUCT          AVAILABILITY          QUANTITY\n\n"
+
+
+class ListPage(unittest.TestCase):
+    def page(self, *rows):
+        return dk.check_list(_raw(LIST_HEAD + "".join(rows)))
+
+    def test_short_rows_are_named_with_the_pages_note(self):
+        n, short = self.page(_row(1, "ABC-1", "1,200 In Stock", "1,000"),
+                             _row(2, "ABC-2", "0 In Stock", 10, "10 expected in stock on 18-Feb-2030"),
+                             _row(3, "ABC-3", "4 In Stock", 5), _row(4, "ABC-4", "5 In Stock", 5))
+        self.assertEqual(n, 4)
+        self.assertEqual(short, [("ABC-2", "0 in stock, the list wants 10 (10 expected in stock on 18-Feb-2030)"),
+                                 ("ABC-3", "4 in stock, the list wants 5")])
+
+    def test_wrapped_part_number_and_numbers_in_other_columns(self):
+        n, short = self.page(_row(1, "16C/L1", "0 In Stock", 1, above="XYZ-PT1-", far="1 Cut Tape (CT) (540"))
+        self.assertEqual((n, short), (1, [("XYZ-PT1-16C/L1", "0 in stock, the list wants 1")]))
+
+    def test_a_row_it_cannot_read_is_never_a_pass(self):
+        for row in (_row(1, "ABC-1", "", 5), _row(1, "ABC-1", "9 In Stock", ""), _row(1, "ABC-1", "9 In Stock", 0)):
+            self.assertEqual(len(self.page(row)[1]), 1, row)
+
+    def test_repeated_part_is_added_up(self):
+        rows = [_row(1, "ABC-1", "15 In Stock", 10), _row(2, "ABC-1", "15 In Stock", 10)]
+        self.assertEqual(self.page(*rows)[1], [("ABC-1", "15 in stock, its 2 rows want 20 together")])
+        self.assertEqual(self.page(rows[0], _row(2, "ABC-1", "15 In Stock", 5))[1], [])
+        self.assertIn("want 30 together", self.page(rows[0], _row(2, "ABC-1", "15 In Stock", 20))[1][-1][1])
+
+    def test_assemblies_other_than_one_is_never_a_pass(self):
+        row = _row(1, "ABC-1", "15 In Stock", 10)
+        for old, new in (("1\n\n", "1,000\n\n"), ("1\n\n", "\n\n"), ("ASSEMBLIES", "")):
+            _, short = dk.check_list(_raw(LIST_HEAD.replace(old, new, 1) + row))
+            self.assertEqual([p for p, _ in short], ["ASSEMBLIES"], new)
+
+    def test_missing_row_is_said(self):
+        for nums in ((1, 3), (2, 3)):
+            _, short = self.page(*(_row(k, f"ABC-{k}", "9 In Stock", 1) for k in nums))
+            self.assertEqual([p for p, _ in short], ["?"], nums)
+
+    def test_exit_codes(self):
+        good = _raw(LIST_HEAD + _row(1, "ABC-1", "9 In Stock", 1))
+        bad = _raw(LIST_HEAD + _row(1, "ABC-1", "0 In Stock", 1))
+        self.assertEqual([dk.main(["--list", p]) for p in (good, bad, _raw("hello\n"), _raw(LIST_HEAD), "/no/such")],
+                         [0, 1, 2, 2, 2])
+
+
 REFUSED = "                  The following items were not added to your order due to an error.\n"
 
 
