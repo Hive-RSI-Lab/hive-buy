@@ -325,16 +325,19 @@ def check_list(path):
             short.append((part or "?", f"can't read its {what}; look at the page"))
             continue
         have, want = (int(v[0].replace(",", "")) for v in (stock, qty))
-        wants.setdefault(part, []).append((have, want))
+        # "ABC-1", "abc-1" and "ABC 1" are one part
+        wants.setdefault(re.sub(r"[-_\s\u2010-\u2015]+", "", part).upper() or part, []).append((part, have, want))
         if want < 1:
             short.append((part, FIX["qty"]))
         elif have < want:
             note = next((m.group() for l in block if (m := STOCK_NOTE.search(l))), "")
             short.append((part, f"{have} in stock, the list wants {want}" + (f" ({note})" if note else "")))
-    for part, rows in wants.items():
-        have, want = min(h for h, _ in rows), sum(w for _, w in rows)
+    for rows in wants.values():
+        have, want = min(h for _, h, _ in rows), sum(w for _, _, w in rows)
+        names = list(dict.fromkeys(p for p, _, _ in rows))
         if len(rows) > 1 and have < want:
-            short.append((part, f"{have} in stock, its {len(rows)} rows want {want} together"))
+            short.append((names[0], f"{have} in stock, its {len(rows)} rows want {want} together"
+                          + (f" (also written {', '.join(names[1:])})" if names[1:] else "")))
     if sorted(numbers) != list(range(1, len(starts) + 1)):
         short.append(("?", f"the page numbers its rows up to {max(numbers)} and {len(starts)} part numbers "
                            "could be read; a row is missing or cut off"))
