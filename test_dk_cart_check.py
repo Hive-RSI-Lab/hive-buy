@@ -314,6 +314,10 @@ class ListPage(unittest.TestCase):
             rows = _row(1, "ABC-1", "15 In Stock", 10), _row(2, other, "15 In Stock", 10)
             self.assertEqual(self.page(*rows)[1], [("ABC-1", f"15 in stock, its 2 rows want 20 together (also written {other})")])
         self.assertEqual(self.page(_row(1, "ABC-1.5", "15 In Stock", 10), _row(2, "ABC-15", "15 In Stock", 10))[1], [])
+        for one, two in (("ABC1-10", "ABC11-0"), ("ABC1-10", "ABC110"), ("311-1-1-ND", "31-111-ND")):
+            self.assertEqual(self.page(_row(1, one, "15 In Stock", 10), _row(2, two, "15 In Stock", 10))[1], [])
+        rows = _row(1, "AB-C1-10-ND", "15 In Stock", 10), _row(2, "abc1 10 nd", "15 In Stock", 10)
+        self.assertIn("want 20 together", self.page(*rows)[1][0][1])
 
     def test_assemblies_other_than_one_is_never_a_pass(self):
         row = _row(1, "ABC-1", "15 In Stock", 10)
