@@ -3,16 +3,21 @@
 
 Digi-Key can refuse most of an uploaded list when it holds full-reel numbers,
 cut-off numbers or makers' part numbers that match several parts. This flags
-those lines offline, from the file alone. It does not look up stock or prices.
+those lines offline, from the file alone. It does not look up stock or prices;
+--list only reads the stock printed on the saved page.
 
   dk_cart_check.py BOM.csv          a list with "Digi-Key Part Number" and/or
                                     "Manufacturer Part Number", "Quantity"
                                     (or "Quantity 1", "Qty")
   dk_cart_check.py --cart CART.txt  the text of a saved cart page
                                     (pdftotext -layout cart.pdf cart.txt)
+  dk_cart_check.py --list LIST.txt  the text of a saved My Lists page, made the
+                                    same way: names the lines with less in stock
+                                    than the list asks for, as the page showed it
 
-Exit 0 when nothing would stop the order, 1 when a line needs fixing,
-2 when the file can't be read as a list or cart.
+Exit 0 when it finds nothing that would stop the order (--list: every line it
+read has enough stock), 1 when a line needs fixing,
+2 when the file can't be read as a list, a cart or a My Lists page.
 """
 import csv
 import io
@@ -275,6 +280,67 @@ def check_cart(path):
     return total, refused, held
 
 
+COPY_ICON, ROW_ICON = "\uf045", "\uf055"     # drawn after each part number, before each row number
+IN_STOCK = re.compile(r"(?<![\w,.])(\d[\d,]*) In Stock\b")
+STOCK_NOTE = re.compile(r"(Estimated in-stock|\d[\d,]* (?:expected|estimated|past due|in stock at))(?: ?\S+)*")
+
+
+def check_list(path):
+    """Read a My Lists page's text.
+
+    Return (rows, short): short is a list of (part, what is wrong), one for each
+    row with less in stock than it asks for, each row that can't be read, each
+    repeated part whose rows together want too many, and an ASSEMBLIES box that isn't 1.
+    """
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            lines = fh.read().splitlines()
+    except OSError as e:
+        raise InputError(f"cannot read {path}: {e.strerror}")
+    starts = [i for i, l in enumerate(lines) if COPY_ICON in l]
+    numbers = [int(m.group(1)) for l in lines if (m := re.match(rf"\s*{ROW_ICON}\s+(\d+)(?=\s|$)", l))]
+    if not starts or not numbers:
+        raise InputError(f"{path}: not a saved My Lists page's text (no rows with a part number); "
+                         "make it with: pdftotext -layout list.pdf list.txt")
+    short, wants = [], {}
+    label = next(((i, m.start()) for i, l in enumerate(lines[:starts[0]]) if (m := re.search(r"\bASSEMBLIES\b", l))), None)
+    boxes = [m.group() for l in lines[label[0] + 1:label[0] + 7] for m in re.finditer(r"(?<!\S)\d[\d,]*(?!\S)", l)
+             if abs(m.start() - label[1]) <= 12] if label else []
+    if boxes != ["1"]:       # the list may need more of every part than its rows say
+        short.append(("ASSEMBLIES", f"the page is set to {boxes[0]}, and this only checks one; set it to 1, or multiply by hand"
+                      if len(boxes) == 1 else "can't read this box; check that it says 1"))
+    for start, end in zip(starts, starts[1:] + [len(lines)]):
+        part = lines[start].split(COPY_ICON)[0].strip()
+        above = lines[start - 1].strip() if start else ""
+        if above.endswith("-") and " " not in above:      # a long number wraps after a dash
+            part = above + part
+        block = lines[start:end]
+        stock = [m.group(1) for l in block for m in IN_STOCK.finditer(l)]
+        # the quantity box sits right above "Add Quantity"
+        col = next((l.index("Add Quantity") for l in block if "Add Quantity" in l), None)
+        qty = [m.group() for l in block for m in re.finditer(r"(?<!\S)\d[\d,]*(?!\S)", l)
+               if col is not None and abs(m.start() - col) <= 10]
+        if len(stock) != 1 or len(qty) != 1:
+            what = " or ".join(w for w, v in (("stock", stock), ("quantity", qty)) if len(v) != 1)
+            short.append((part or "?", f"can't read its {what}; look at the page"))
+            continue
+        have, want = (int(v[0].replace(",", "")) for v in (stock, qty))
+        wants.setdefault(part, []).append((have, want))
+        if want < 1:
+            short.append((part, FIX["qty"]))
+        elif have < want:
+            note = next((m.group() for l in block if (m := STOCK_NOTE.search(l))), "")
+            short.append((part, f"{have} in stock, the list wants {want}" + (f" ({note})" if note else "")))
+    for part, rows in wants.items():
+        have, want = min(h for h, _ in rows), sum(w for _, w in rows)
+        if len(rows) > 1 and have < want:
+            short.append((part, f"{have} in stock, its {len(rows)} rows want {want} together"))
+    if sorted(numbers) != list(range(1, len(starts) + 1)):
+        short.append(("?", f"the page numbers its rows up to {max(numbers)} and {len(starts)} part numbers "
+                           "could be read; a row is missing or cut off"))
+    return len(starts), short
+
+
 def main(argv):
     if argv in (["-h"], ["--help"]):
         print(__doc__.strip())
@@ -291,6 +357,12 @@ def main(argv):
             if held:
                 print(f"{len(held)} line(s) in the cart with a stock problem")
             return 1 if refused or held or not total else 0
+        if len(argv) == 2 and argv[0] == "--list":
+            n, short = check_list(argv[1])
+            for part, reason in short:
+                print(f"  {part}: {reason}")
+            print(f"{n} lines; {len(short)} short of stock or unreadable, as the saved page showed it; check that your list has {n} lines")
+            return 1 if short else 0
         if len(argv) == 1:
             n, found = check_bom(argv[0])
             for line, part, key in found:

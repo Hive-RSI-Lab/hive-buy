@@ -51,9 +51,9 @@ Before the person uploads a parts list to Digi-Key, run `hive-dk-check LIST.csv`
 - quantities that aren't a whole number above 0;
 - a note or status that says obsolete.
 
-Digi-Reel numbers, repeated parts and rows with a quantity but no part number are warnings only. It reads comma-separated files with the headings in the first row. After an upload, `hive-dk-check --cart CART.txt` (from `pdftotext -layout` on the saved cart page) lists each refused row with its reason (one it can't read shows as `?`), the rows held in the cart for stock, and the total.
+Digi-Reel numbers, repeated parts and rows with a quantity but no part number are warnings only. It reads comma-separated files with the headings in the first row. After an upload, `hive-dk-check --cart CART.txt` (from `pdftotext -layout` on the saved cart page) lists each refused row with its reason (one it can't read shows as `?`), the rows held in the cart for stock, and the total. `hive-dk-check --list LIST.txt` (the same `pdftotext -layout`, on a saved My Lists page) names each line with less in stock than the list asks for, with the page's own restock note; a row it can't read is listed too, and so is a part whose rows together want more than there is. It checks stock only, as the page showed it when it was saved, for one assembly: if the page's ASSEMBLIES box isn't 1 it says so, and it can't see whether "Include attrition %" is ticked. Rows missing from the end of the page can't be noticed, so compare the line count it prints with your list.
 
-Exit codes: 0 means nothing stops the order, 1 means a line needs fixing, 2 means the file can't be read as a list or a cart. It works offline from the file alone, with no stock or price lookup. Test: `python3 test_dk_cart_check.py`.
+Exit codes: 0 means it found nothing that stops the order (with `--list`, that every line it read has enough stock), 1 means a line needs fixing, 2 means the file can't be read as a list, a cart or a My Lists page. It works offline from the file alone, with no stock or price lookup. Test: `python3 test_dk_cart_check.py`.
 
 ## Approving from the dashboard
 
