@@ -309,6 +309,12 @@ class ListPage(unittest.TestCase):
         self.assertEqual(self.page(rows[0], _row(2, "ABC-1", "15 In Stock", 5))[1], [])
         self.assertIn("want 30 together", self.page(rows[0], _row(2, "ABC-1", "15 In Stock", 20))[1][-1][1])
 
+    def test_one_part_written_two_ways_is_added_up(self):
+        for other in ("abc-1", "ABC 1", "ABC1", "ABC\u20111"):
+            rows = _row(1, "ABC-1", "15 In Stock", 10), _row(2, other, "15 In Stock", 10)
+            self.assertEqual(self.page(*rows)[1], [("ABC-1", f"15 in stock, its 2 rows want 20 together (also written {other})")])
+        self.assertEqual(self.page(_row(1, "ABC-1.5", "15 In Stock", 10), _row(2, "ABC-15", "15 In Stock", 10))[1], [])
+
     def test_assemblies_other_than_one_is_never_a_pass(self):
         row = _row(1, "ABC-1", "15 In Stock", 10)
         for old, new in (("1\n\n", "1,000\n\n"), ("1\n\n", "\n\n"), ("ASSEMBLIES", "")):
