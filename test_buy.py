@@ -79,6 +79,11 @@ status("pending_approval"); out = run(*ASK); bid2 = re.search(r"(lsrq_\w+)\s+pen
 status("denied"); run("wait", bid2)
 assert not (state / "buy-cards" / f"{bid2}.json").exists() and json.loads(run("show", bid2))["status"] == "denied"
 assert "Declined" in posts.read_text().split("--8<--")[-2]
+# a prompt that lapsed unanswered issued no card: done must refuse it, or a buy never approved could be posted as bought
+status("pending_approval"); out = run(*ASK); bid2x = re.search(r"(lsrq_\w+)\s+pending_approval", out).group(1)
+status("expired"); run("wait", bid2x); assert json.loads(run("show", bid2x))["status"] == "expired"
+assert "without an approval" in run("done", bid2x, "--recording", str(rec), "--receipt", str(rcpt), "--charged", "37.63", ok=False)
+assert not any(json.loads(l).get("id") == bid2x and json.loads(l).get("ev") == "done" for l in (state / "buys.jsonl").read_text().splitlines() if l.strip())
 
 # --- expiry sweeps an unused card; cancel removes one too ---
 status("pending_approval"); out = run(*ASK); bid3 = re.search(r"(lsrq_\w+)\s+pending_approval", out).group(1)

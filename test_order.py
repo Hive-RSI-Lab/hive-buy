@@ -20,7 +20,8 @@ def view(): return json.loads(run("view", "--json"))
 BASE = {"--shop": "Parts Shop", "--item": "USB-C cable", "--total": "37.6", "--url": "https://shop.example.com/cart/abc", "--why": "The cable is worn through."}
 def new(ok=True, **change):
     a = {**BASE, **{"--" + k: v for k, v in change.items()}}
-    return run("new", *[x for kv in a.items() for x in kv], ok=ok)
+    out = run("new", *[x for kv in a.items() for x in kv], ok=ok)
+    return out.split()[0] if ok else out   # the id; what follows it says whether hive buy could take the order
 
 assert view() == {"orders": [], "more": 0}
 for bad in (dict(url="http://shop.example.com/"), dict(url="javascript:alert(1)"), dict(url="https://u:p@example.com/"), dict(url="https://localhost/"),
@@ -74,21 +75,29 @@ assert "lsrq_canc" not in run("list") and "lsrq_done" in run("list") and json.lo
 assert "hive buy" in run("move", "lsrq_done", "arrived", ok=False)
 with BUYS.open("a") as f: f.write("".join(json.dumps(e) + "\n" for e in [ask("lsrq_test", 3763, test=True), at("lsrq_test", "done")]))
 before = BUYS.read_bytes(); tc = {c["id"]: c for c in view()["orders"]}["lsrq_test"]
-assert tc["test"] is True and tc["state"] == "ordered" and "no real money" in tc["note"], tc   # a Link test-mode buy: shown as finished, never as an open order
+assert tc["test"] is True and tc["state"] == "ordered" and tc["state_words"] == "test run" and "no real money" in tc["note"], tc   # a Link test-mode buy: shown as finished, never as an open order
 assert "lsrq_test" not in run("list") and "lsrq_test" in run("list", "--all") and got["lsrq_done"]["test"] is False
 assert not LEDGER.exists() and BUYS.read_bytes() == before, "a buy was copied or changed"
 with BUYS.open("a") as f: f.write("".join(json.dumps(e) + "\n" for e in [at("lsrq_asked", "expired", renewed_by="lsrq_new"), ask("lsrq_new", 1250), at("lsrq_ghost", "approved"),
                                    ask("lsrq_bad", 100, approval_url="https://evil.example.com/x", url="javascript:alert(1)")]))
 got = {c["id"]: c for c in view()["orders"]}
 assert "lsrq_asked" not in got and "lsrq_ghost" not in got and got["lsrq_new"]["state"] == "waiting" and got["lsrq_bad"]["url"] == "", got
-oid = new(); assert len(view()["orders"]) == 7 and view()["orders"][0]["source"] == "order"
+# buy.py's own states: an ask on its way, answered (its own line goes), refused; a checkout running, pressed, and in doubt
+n = len(got)
+with BUYS.open("a") as f: f.write("".join(json.dumps(e) + "\n" for e in [ask("ask_1", 100, status="asking", approval_url=None), ask("ask_2", 100, status="asking"), ask("lsrq_2", 100, asked_from="ask_2"),
+                                   ask("ask_3", 100, status="asking"), at("ask_3", "failed", refused=True)] + [e for i, s in enumerate(("checkout started", "ordered, not confirmed", "check the order"))
+                                   for e in (ask(f"lsrq_s{i}", 100), at(f"lsrq_s{i}", "approved"), at(f"lsrq_s{i}", s))]))
+got = {c["id"]: c for c in view()["orders"]}
+assert [got[k]["state"] for k in ("ask_1", "lsrq_2", "lsrq_s0", "lsrq_s1", "lsrq_s2")] == ["waiting", "waiting", "approved", "ordered", "waiting"] and len(got) == n + 5, got
+assert "buy checked lsrq_s2 --ordered" in got["lsrq_s2"]["note"] and got["lsrq_s2"]["host"] == "shop.example.com" and "running" in got["lsrq_s0"]["note"], got["lsrq_s2"]
+oid = new(); assert len(view()["orders"]) == n + 6 and view()["orders"][0]["source"] == "order"
 # a card with a parts list is received into stock when it arrives; a failed receipt leaves it arrived
 fake = state / "receive.py"; flag = state / "fail"
 fake.write_text(f"import sys, os\nif os.path.exists({str(flag)!r}): sys.exit('InvenTree is down')\nprint('PO-0001:', open(sys.argv[2]).read().count('C'), 'seen')\n")
 ENV["HIVE_ORDER_RECEIVE"] = str(fake)
 parts = state / "buy.csv"; parts.write_text("LCSC Part Number,Quantity\nC14663,12\n")
 run("new", *[x for kv in BASE.items() for x in kv], "--parts", str(state / "none.csv"), ok=False)
-oid = run("new", *[x for kv in BASE.items() for x in kv], "--parts", str(parts))
+oid = run("new", *[x for kv in BASE.items() for x in kv], "--parts", str(parts)).split()[0]
 parts.unlink(); flag.touch()
 assert "not stocked" in run("move", oid, "arrived", ok=False) and json.loads(run("show", oid))["state"] == "arrived"
 flag.unlink(); run("move", oid, "arrived")
@@ -137,8 +146,83 @@ lw = run("new", *sum(([k, v] for k, v in {**BASE, "--url": "https://www.amazon.c
 lid = re.findall(r"ord_\w+", lw)[-1]
 assert "B000000002 earliest 2026-12-10" in lw and "B000000001 earliest" not in lw and "no delivery date read for B000000003" in lw, lw
 assert json.loads(run("show", lid))["need_by"] == "2026-12-03", "the card is written despite the warning"
+# the late check's fetch runs outside an agent's sandbox: a card's words pick a real Amazon shop or nothing, and a redirect can't leave it
+import importlib.util, urllib.request
+_s = importlib.util.spec_from_file_location("order_mod", Path(__file__).resolve().parent / "order.py"); om = importlib.util.module_from_spec(_s); _s.loader.exec_module(om)
+for text, host in (("https://www.amazon.ca/dp/B000000001", "www.amazon.ca"), ("https://www.amazon.co.uk/dp/B000000001", "www.amazon.co.uk"), ("Bought on Amazon.com.", "www.amazon.com"),
+                   ("B000000001", "www.amazon.ca"), ("https://amazon.evil.com/dp/B000000001", None), ("https://www.amazon.ca.evil.com/x", None), ("amazon.ca then amazon.localhost/x", None), ("amazon.co", None)):
+    assert om.amazon_host(text) == host, (text, om.amazon_host(text))
+_q = urllib.request.Request("https://www.amazon.ca/dp/B000000001")
+assert om.SameHost().redirect_request(_q, None, 302, "", {}, "https://www.amazon.ca/x").full_url == "https://www.amazon.ca/x"
+for u in ("http://127.0.0.1/x", "http://www.amazon.ca/x", "https://evil.com/x", "https://www.amazon.ca:8443/x"): assert om.SameHost().redirect_request(_q, None, 302, "", {}, u) is None, u
 mw = run("move", lid, "waiting", "--need-by", "2026-12-12")   # Dec 10 now fits
 assert "earliest" not in mw and "B000000003" in mw, mw
 assert "earliest" not in run("move", lid, "ordered", "--need-by", "2026-12-03"), "an ordered card isn't warned"
 assert "earliest" not in run("new", *sum(([k, v] for k, v in {**BASE, "--need-by": "2026-12-03"}.items()), [])), "a non-Amazon card isn't checked"
+# a card ends by itself: nobody ordered it for 10 days, or its need-by day is 2 days gone, or it arrived a week ago with nothing to stock
+def at(day, i):
+    ENV["HIVE_ORDER_TODAY"] = day
+    c = json.loads(run("show", i)); assert c["over"] == (i not in run("list")), "the list and the page agree"
+    return c["over"], c["state_words"]
+def put(i, state, day, **kw):
+    with LEDGER.open("a") as f: f.write(json.dumps({"at": day + "T17:00:00+00:00", "id": i, "shop": "S", "items": ["x"], "amount": 100, "currency": "usd", "state": state, **kw}) + "\n")
+put("ord_0000000001", "waiting", "2026-11-01")
+assert at("2026-11-11", "ord_0000000001") == (False, "waiting for you") and at("2026-11-12", "ord_0000000001") == (True, "not ordered")
+put("ord_0000000001", "waiting", "2026-11-12"); assert at("2026-11-13", "ord_0000000001") == (False, "waiting for you"), "a move brings it back"
+put("ord_0000000002", "drafted", "2026-11-01", need_by="2026-11-03")
+assert at("2026-11-05", "ord_0000000002")[0] is False and at("2026-11-06", "ord_0000000002") == (True, "not ordered")
+put("ord_0000000003", "ordered", "2026-11-01", need_by="2026-11-03"); assert at("2027-02-01", "ord_0000000003") == (False, "ordered"), "money spent: it stays until it arrives"
+for i in ("ord_0000000004", "ord_0000000005"): put(i, "arrived", "2026-11-01")
+(state / "order-parts").mkdir(exist_ok=True); (state / "order-parts" / "ord_0000000005.csv").write_text("x")
+assert at("2026-11-08", "ord_0000000004")[0] is False and at("2026-11-09", "ord_0000000004") == (True, "arrived")
+assert at("2026-12-01", "ord_0000000005") == (False, "arrived"), "parts that never went into stock are still to do"
+put("ord_0000000006", "waiting", "someday"); assert at("2026-12-01", "ord_0000000006")[0] is False, "a date nobody can read ends nothing"
+oid = run("new", "--shop", "Stale", "--item", "x", "--total", "5", "--url", "https://example.com/", "--why", "parts about 213 more", "--state", "waiting").split()[0]
+run("move", oid, "waiting", "--why", "parts about 274 more")
+stale = json.loads(run("show", oid)); assert stale["why"] == "parts about 274 more" and stale["state"] == "waiting" and stale["total"] == "$5.00", stale   # a note that went stale is put right without moving the card
+# a price the order's own words call short says so beside the number, and an all-in one reads plain ("CA$20.00" on a cart that costs CA$34.50)
+b4 = [*[x for kv in {**BASE, "--total": "20.00", "--currency": "cad", "--why": "20.00 CAD before tax and shipping, checked live."}.items() for x in kv], "--state", "waiting"]
+out = run("new", *b4); oid = out.split()[0]; assert "will charge more" in out, out
+assert json.loads(run("show", oid))["total"] == "CA$20.00 before tax and shipping" and "before tax and shipping" in run("list")
+out = run("move", oid, "waiting", "--total", "34.50", "--why", "Parts 20.00, shipping 10.00, tax 4.50."); assert "will charge more" not in out, out
+assert json.loads(run("show", oid))["total"] == "CA$34.50"
+for why, says in (("Not picked yet. Before shipping and tax; more words.", "before shipping and tax"), ("$9 plus shipping", "plus shipping"), ("Shipping and tax are in.", ""),
+                  ("Order before Tuesday", ""), ("excluding HST/shipping", "excluding HST/shipping")):
+    got = json.loads(run("show", new(why=why)))["total"]; assert got == ("$37.60 " + says).strip(), (why, got)
+# new says whether hive buy could take the order: it fits, or every reason it doesn't
+def fits(**kw): return run("new", *[x for kv in {**BASE, **{"--" + k: v for k, v in kw.items()}}.items() for x in kv]).split("\n", 1)[1]
+good, wall = "https://www.pishop.example/cart", "https://www.digikey.example/cart"
+assert "nobody has tried www.pishop.example" in fits(url=good), "an untried shop doesn't fit"
+run("shop", "www.pishop.example", "reached", "product page with its price"); run("shop", "digikey.example", "refused", "a bot check")
+known = json.loads((state / "buy-shops.json").read_text())
+assert known["pishop.example"] == {"reached": True, "said": "product page with its price", "at": ENV["HIVE_ORDER_TODAY"]} and len(known) == 2, known
+for bad in (("localhost", "reached", "x"), ("https://a.example/", "reached", "x"), ("a.example", "maybe", "x"), ("a.example", "refused", " ")): run("shop", *bad, ok=False)
+assert fits(url=good) == "hive buy: fits: ask for it with hive buy ask instead of a hand-paid cart"
+for kw, says in ((dict(url=good, total="200.01"), "over the $200.00 cap a purchase"), (dict(url=wall), "the shop refuses the browser (a bot check, "),
+                 (dict(url="https://www.digikey.other/x"), "the shop refuses the browser"), (dict(url="https://pishop.other/x"), "nobody has tried pishop.other"),
+                 (dict(url="https://notpishop.example/x"), "nobody has tried"), (dict(url=good, why="Parts, before shipping and tax"), "its price is before shipping and tax, not all in"),
+                 (dict(url=good, total="unknown"), "no total on it")):
+    out = fits(**kw); assert f"can't take it: {says}" in out.splitlines()[-1] and "fits" not in out, (kw, out)
+out = fits(url=wall, total="300", why="x plus tax"); assert all(w in out for w in ("over the", "plus tax, not all in", "refuses the browser")), out
+assert "hive buy:" not in run("new", *[x for kv in {**BASE, "--state": "ordered"}.items() for x in kv]), "an order already placed isn't asked about"
+(state / "buy.json").write_text('{"max": 20, "month_max": 30}'); assert "over the $20.00 cap" in fits(url=good), "the person's own cap counts"
+(state / "buy.json").write_text('{"max": 100, "month_max": 30}'); assert "this month's $30.00 cap" in fits(url=good); (state / "buy.json").unlink()
+a, b, c = new(url=good, state="waiting"), new(url=wall, state="waiting"), new(url=good, state="ordered")
+size = LEDGER.stat().st_size; out = run("fit")
+assert re.search(rf"{a} .*\n +hive buy: fits", out) and re.search(rf"{b} .*\n +hive buy: can't", out) and c not in out, out
+one = run("fit", a); assert a in one and b not in one and LEDGER.stat().st_size == size, "fit only reads"
+# what the person's card was charged sits beside the card's total, with the difference
+def paid(*a, **kw): i = new(**kw); return i, run("move", i, "ordered", *a), json.loads(run("show", i))["total"]
+i, out, total = paid(); assert "really charged" in out and f"move {i} ordered --charged X" in out and total == "$37.60", (out, total)
+for args, says in ((("--charged", "37.60"), "$37.60, charged the same"), (("--charged", "39.10"), "$37.60, charged $39.10 ($1.50 more)"),
+                   (("--charged", "30"), "$37.60, charged $30.00 ($7.60 less)"), (("--charged", "52.10", "--charged-currency", "cad"), "$37.60, charged CA$52.10")):
+    i, out, total = paid(*args); assert total == says and "really charged" not in out, (args, out, total)
+assert "really charged" not in run("move", i, "ordered", "--note", "seen on the statement"), "asked once, not again"
+run("move", i, "shipped"); assert json.loads(run("show", i))["total"] == "$37.60, charged CA$52.10", "later moves keep it"
+assert paid("--charged", "12", total="unknown")[2] == "charged $12.00", "a card with no total"
+i = new(); run("move", i, "waiting", "--charged", "5", ok=False); run("move", i, "ordered", "--charged-currency", "cad", ok=False); run("move", i, "ordered", "--charged", "4242 4242 4242 4242", ok=False)
+assert json.loads(run("show", i))["state"] != "ordered", "a refused move writes nothing"
+alone = state.parent / "order.py"; alone.write_text((CORE / "order.py").read_text())   # an install without buy.py still makes the card
+r = subprocess.run([sys.executable, "-I", str(alone), "new", *[x for kv in BASE.items() for x in kv]], env=ENV, capture_output=True, text=True)
+assert r.returncode == 0 and r.stdout.startswith("ord_") and "hive buy isn't installed here" in r.stderr, r
 print("all passed")

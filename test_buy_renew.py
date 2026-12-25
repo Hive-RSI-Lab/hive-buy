@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """hive buy's watcher and renew: ask starts a detached watcher so the agent can end its
 turn, the watcher's answer post @-names the agent, and an ask Link let lapse can be sent again with the same cart for 24 h, never changed."""
-import json, os, re, subprocess, sys, tempfile, time, datetime as dt
+import itertools, json, os, re, subprocess, sys, tempfile, time, datetime as dt
 from pathlib import Path
 
 CORE = Path(__file__).resolve().parent
@@ -32,7 +32,10 @@ ASK = ["ask", "--thread", "t1", "--merchant", "Test Shop", "--url", "https://sho
        "--amount", "12.34", "--shipping", "2.00", "--tax", "0.34", "--line", "part;2;5.00", "--why", "A test purchase so the watcher path is exercised end to end.", "--test"]
 
 # --- ask: the card carries renew_until, 24 h out; with no watcher the agent is told to wait itself ---
-out = run(*ASK); bid = re.search(r"(lsrq_\w+)\s+pending_approval", out).group(1)
+def own(n=itertools.count(1)):
+    """The ask for a thing of its own: a renew is refused beside another open or bought request for the same thing."""
+    a = list(ASK); a[a.index("--item") + 1] += f" {next(n)}"; return a
+out = run(*own()); bid = re.search(r"(lsrq_\w+)\s+pending_approval", out).group(1)
 assert "hive buy wait" in out
 c = card(last_post()); ru = dt.datetime.fromisoformat(c["renew_until"])
 assert abs((ru - dt.datetime.now(dt.timezone.utc)).total_seconds() - 24 * 3600) < 120, c["renew_until"]
@@ -60,27 +63,27 @@ assert last_post().startswith("@tester Declined"), last_post()[:80]
 assert "only an unanswered" in run("renew", nid, ok=False)
 
 # --- past 24 h: no renew ---
-status("pending_approval"); out = run(*ASK); old = re.search(r"(lsrq_\w+)\s+pending_approval", out).group(1)
+status("pending_approval"); out = run(*own()); old = re.search(r"(lsrq_\w+)\s+pending_approval", out).group(1)
 ledger_add(id=old, status="expired", approve_by=ago(hours=25), renew_until=ago(hours=1))
 assert "past its 24 h" in run("renew", old, ok=False)
 
 # --- the watcher, in wake mode: approved posts @agent with the card command; a lapse posts the renew note without waking ---
-status("pending_approval"); out = run(*ASK); w = re.search(r"(lsrq_\w+)\s+pending_approval", out).group(1)
+status("pending_approval"); out = run(*own()); w = re.search(r"(lsrq_\w+)\s+pending_approval", out).group(1)
 status("approved"); run("wait", w, "--wake")
 assert "ARGS post --thread t1 --as buy" in posts.read_text().split("--8<--")[-2]
 p = last_post(); assert p.startswith("@tester Approved") and f"hive buy card {w}" in p and "4242424242424242" not in posts.read_text()
-status("pending_approval"); out = run(*ASK); x = re.search(r"(lsrq_\w+)\s+pending_approval", out).group(1)
+status("pending_approval"); out = run(*own()); x = re.search(r"(lsrq_\w+)\s+pending_approval", out).group(1)
 status("expired"); run("wait", x, "--wake")
 p = last_post(); assert "Ask Link again" in p and "@tester" not in p.replace("`tester`", ""), p[:200]
 # a renewed request's old watcher stays quiet
-status("pending_approval"); out = run(*ASK); y = re.search(r"(lsrq_\w+)\s+pending_approval", out).group(1)
+status("pending_approval"); out = run(*own()); y = re.search(r"(lsrq_\w+)\s+pending_approval", out).group(1)
 ledger_add(id=y, renewed_by="pending"); k = len(posts.read_text()); status("canceled"); run("wait", y, "--wake")
 assert len(posts.read_text()) == k, "the old watcher posted after a renew"
 ledger_add(id=y, renewed_by=None)
 
 # --- ask starts a real detached watcher; a plain wait then follows the ledger instead of polling Link twice ---
 status("pending_approval"); env = {**ENV}; env.pop("HIVE_BUY_NOWATCH"); env.pop("H2_BUY_NOWATCH", None)
-out = run(*ASK, env=env); z = re.search(r"(lsrq_\w+)\s+pending_approval", out).group(1)
+out = run(*own(), env=env); z = re.search(r"(lsrq_\w+)\s+pending_approval", out).group(1)
 assert "end your turn" in out and "@tester" in out
 pid = json.loads(run("show", z)).get("pid") or [json.loads(l) for l in (state / "buys.jsonl").read_text().splitlines() if '"watch"' in l][-1]["pid"]
 assert z in Path(f"/proc/{pid}/cmdline").read_bytes().decode()
@@ -94,4 +97,79 @@ for _ in range(100):
 assert last_post().startswith("@tester Declined")
 retrieves = [a for a in argvs() if a[:2] == ["spend-request", "retrieve"] and a[2] == z]
 assert retrieves, "the watcher never asked Link"
+
+# --- a lapsed ask from the sandbox gives its room in the owner's sandbox month back, so renew checks that month again (box_month_max) ---
+state = tmp / "h2box"; state.mkdir(mode=0o700); ENV = {**ENV, "HIVE_BUY_HOME": str(state)}; status("pending_approval")
+def conf(**k): (state / "buy.json").write_text(json.dumps(k))
+def boxed(amount, **ev):   # an ask of that many dollars as core/buybox.py leaves it, each from an agent of its own
+    a = own(); a[a.index("--amount") + 1] = f"{amount}.00"; a[a.index("--line") + 1] = f"part;1;{amount - 2.34:.2f}"
+    i = re.search(r"(lsrq_\w+)\s+pending_approval", run(*a)).group(1); ledger_add(id=i, **{"boxed": True, "quote": "q" + i[-6:], "agent": "a" + i[-6:], **ev}); return i
+LAPSED = {"status": "expired", "approve_by": ago(minutes=1)}
+conf(box_month_max=60)
+a1 = boxed(40, **LAPSED); b1 = boxed(40); n = len(creates())
+out = run("renew", a1, ok=False); assert "agents in the sandbox" in out and "$80.00" in out and "$60.00" in out, out
+assert len(creates()) == n and json.loads(run("show", a1)).get("renewed_by") is None, "nothing went to Link, and it can be tried again"
+ledger_add(id=b1, status="canceled")
+nid = re.search(r"(lsrq_\w+)\s+pending_approval", run("renew", a1)).group(1)
+nb = [r for l in (state / "buys.jsonl").read_text().splitlines() if (r := json.loads(l)).get("id") == nid][0]; assert nb.get("boxed") is True and nb["amount"] == 4000, nb   # so it counts in the sandbox's month too
+c1 = boxed(30, **LAPSED); assert "agents in the sandbox" in run("renew", c1, ok=False), "the renewed one counts"
+d1 = boxed(20, **LAPSED); run("renew", d1)   # 40 + 20 is the limit itself
+ledger_add(id=nid, status="expired", was_approved=True); e1 = boxed(10, **LAPSED)
+assert "agents in the sandbox" in run("renew", e1, ok=False), "one Link ever approved stays on the month"
+for v in ({}, {"box_month_max": 0}, {"box_month_max": "100"}, {"box_month_max": True}):
+    conf(**v); assert "agents in the sandbox" in run("renew", e1, ok=False), v
+out = run(*own()); o = re.search(r"(lsrq_\w+)\s+pending_approval", out).group(1); ledger_add(id=o, **LAPSED); run("renew", o)   # an ask from outside the sandbox has no such limit
+# no ask from the sandbox fits in between: renew holds the lock core/buybox.py takes for one
+conf(box_month_max=100); (state / "buy-locks").mkdir(exist_ok=True)
+with (state / "buy-locks" / "box-ask.lock").open("w") as f:
+    import fcntl; fcntl.flock(f, fcntl.LOCK_EX); t0 = time.time()
+    assert "right now" in run("renew", e1, ok=False) and time.time() - t0 < 30
+with_open = boxed(5, agent="a" + e1[-6:]); n = len(creates())   # its agent has asked for something else since: never two open for one agent
+assert "one at a time" in run("renew", e1, ok=False) and len(creates()) == n and json.loads(run("show", e1)).get("renewed_by") is None
+# Link won't cancel the lapsed request: no second one while the first can still be approved, and it can be tried again
+out = run(*own()); w = re.search(r"(lsrq_\w+)\s+pending_approval", out).group(1); ledger_add(id=w, approve_by=ago(minutes=1)); n = len(creates())
+status("pending_approval"); (fake / "cancel_fail").touch()
+out = run("renew", w, ok=False); assert "would not cancel" in out and "pending_approval" in out and len(creates()) == n, out
+assert json.loads(run("show", w)).get("renewed_by") is None
+status("denied"); assert "declined" in run("renew", w, ok=False) and len(creates()) == n
+status("expired"); run("renew", w); assert len(creates()) == n + 1   # it had ended by itself: refusing to cancel it is no obstacle
+status("pending_approval"); (fake / "cancel_fail").unlink()
+# Link refuses a cancel: its words stay off the board for a buy from the sandbox, and are posted for any other
+(fake / "cancel_fail").touch()
+run("cancel", with_open, ok=False); p = last_post(); assert "but Link refused (its reason is kept" in p and "cannot cancel" not in p, p
+out = run(*own()); o = re.search(r"(lsrq_\w+)\s+pending_approval", out).group(1); run("cancel", o, ok=False); assert "cannot cancel" in last_post(), last_post()
+(fake / "cancel_fail").unlink(); run("cancel", with_open); run("renew", e1)
+# --- one buy, one open request: a renew that Link never answered, one that died halfway, and an ask for the same thing since ---
+state = tmp / "h2once"; state.mkdir(mode=0o700); ENV = {**ENV, "HIVE_BUY_HOME": str(state)}; status("pending_approval")
+def lapsed(item):
+    a = list(ASK); a[a.index("--item") + 1] = item; i = re.search(r"(lsrq_\w+)\s+pending_approval", run(*a)).group(1); ledger_add(id=i, **LAPSED); return i, a
+def shown(i): return json.loads(run("show", i))
+g, _ = lapsed("Thing g"); (fake / "no_answer").touch(); assert "may have the request" in run("renew", g, ok=False); (fake / "no_answer").unlink(); n = len(creates())
+assert shown(g)["renewed_by"] == "pending" and "may have that request" in run("renew", g, ok=False) and len(creates()) == n, "Link may have it: no second one beside it"
+kid = [json.loads(l)["id"] for l in (state / "buys.jsonl").read_text().splitlines() if f'"renews": "{g}"' in l][-1]; assert kid.startswith("ask_"), kid
+ledger_add(id=kid, approve_by=ago(minutes=11)); run("sweep"); run("renew", g); assert len(creates()) == n + 1   # its prompt has lapsed: nothing is left to approve
+assert shown(g)["renewed_by"].startswith("lsrq_") and "already" in run("renew", g, ok=False)
+g, _ = lapsed("Thing h"); (fake / "refuse").touch(); assert "refused" in run("renew", g, ok=False); (fake / "refuse").unlink(); assert shown(g).get("renewed_by") is None; run("renew", g)
+# a renew that died: just after its mark (busy at first, free 10 min on), and with its new ask at Link but not yet noted on the old one
+g, _ = lapsed("Thing i"); ledger_add(id=g, renewed_by="pending", renewing_at=ago(minutes=1)); assert "being asked again" in run("renew", g, ok=False)
+ledger_add(id=g, renewing_at=ago(minutes=11)); run("renew", g); k = shown(g)["renewed_by"]
+ledger_add(id=g, renewed_by="pending", renewing_at=ago(hours=1)); n = len(creates()); assert f"already asked again as {k}" in run("renew", g, ok=False) and len(creates()) == n
+# its agent asked for the same thing since: no second request while that one is open, or once it was approved; a declined one is no obstacle
+for ev, stops in (({"status": "pending_approval"}, True), ({"status": "done", "was_approved": True}, True), ({"status": "denied"}, False)):
+    g, a = lapsed(f"Thing {ev['status']}"); ledger_add(id=g, first_asked=ago(minutes=40)); o = re.search(r"(lsrq_\w+)\s+pending_approval", run(*a)).group(1); ledger_add(id=o, **ev); n = len(creates())
+    out = run("renew", g, ok=not stops); assert (f"{o} asks for the same thing" in out) == stops and len(creates()) == n + (not stops), out
+# two of them lapsed: only one is asked again, whichever was first, and not both at once (one case and spacing aside, it is the same thing)
+def pair(item, other):
+    g, _ = lapsed(item); ledger_add(id=g, first_asked=ago(minutes=40)); h, _ = lapsed(other); return g, h
+g, h = pair("Thing two", "thing  Two"); run("renew", g); k = shown(g)["renewed_by"]; n = len(creates())
+assert f"{k} asks for the same thing" in run("renew", h, ok=False) and len(creates()) == n
+ledger_add(id=k, status="done", was_approved=True); assert f"{k} asks for the same thing" in run("renew", h, ok=False) and len(creates()) == n, "bought already, though first asked before"
+g, h = pair("Thing three", "Thing three"); n = len(creates()); ledger_add(id=g, renewed_by="pending", renewing_at=ago(minutes=1)); assert f"{g} asks for the same thing" in run("renew", h, ok=False)
+ledger_add(id=g, renewing_at=ago(minutes=11)); run("renew", h); assert len(creates()) == n + 1   # that renew died before it asked
+g, h = pair("Thing four", "Thing four"); n = len(creates())
+ps = [subprocess.Popen([sys.executable, "-I", str(CORE / "buy.py"), "renew", x], env=ENV, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) for x in (g, h)]
+outs = [p.communicate(timeout=60)[0] for p in ps]; assert sorted(p.returncode == 0 for p in ps) == [False, True] and len(creates()) == n + 1, outs
+# the watcher can't start: Link has the request, so the ask still ends well and its card is on the board
+state = tmp / "h2nowatch"; state.mkdir(mode=0o700); (state / "buy-watch").write_text("in the way"); env = {**ENV, "HIVE_BUY_HOME": str(state)}; env.pop("HIVE_BUY_NOWATCH"); env.pop("H2_BUY_NOWATCH", None)
+out = run(*own(), env=env); i = re.search(r"(lsrq_\w+)\s+pending_approval", out).group(1); assert card(last_post())["id"] == i and f"hive buy wait {i}" in out, out
 print("ok")

@@ -21,8 +21,8 @@ The rules, enforced here where code can (the hive's reviewer ruled them; `hive b
                                     SHOPS: the 2-4 best shops compared, best first (total, stock, arrival, how each pays, the day
                                     quoted: a real ask refuses a quote over 7 days old: re-quote with record --dry). If the
                                     best can't take a Link card, nothing is asked: the card offers the next Link shop, a quote by
-                                    email, or the person paying it themselves, and exits 7; only the person's post (--chosen) lets
-                                    the Link shop go ahead
+                                    email, or the person paying it themselves, and exits 7; only the person's post (--chosen) that
+                                    answers 1 there, or names the shop, lets the Link shop go ahead
              [--no-watch]           ask starts a detached watcher (buy.py wait ID --wake) that posts the answer and wakes the
                                     asking agent with an @mention, so the agent ends its turn instead of blocking
   hive buy wait ID [--timeout 1800]   wait for the person's answer in Link; on approval the card goes to its 0600 file
@@ -39,15 +39,28 @@ The rules, enforced here where code can (the hive's reviewer ruled them; `hive b
                                     address) the contact file is required (~/.hive/buy-contact.json by default) and masked whole.
                                     Exit 6 (either run): a 3-D Secure check, the person's step
   hive buy done ID --recording PATH --receipt PATH [--charged 37.63]
+  hive buy quote --shop NAME --item ID:QTY [--item ID:QTY]... [--to-button] [--json]   what a shop with a shop file (shops.d/NAME.json,
+                                    shopfile.py) asks for exactly these products, delivered to the person's area: a clean browser fills
+                                    the cart, reads the total and stops before the card. --to-button walks on to the order button with
+                                    no card, to try out a new shop file
+  hive buy ask --quote QUOTE --thread T --why TEXT   asks for a quoted cart. Link hears only the shop file's and the shop page's words;
+                                    the why goes on the post, marked as the agent's. `record ID` then needs no steps file: it reads the
+                                    cart again, closes the buy itself when the shop's page names the approved total, and has one try
   hive buy cancel ID [--why TEXT]
+  hive buy checked ID --ordered [--charged N] | --not-ordered   the owner's own, from their terminal: closes a buy in "check the order"
   hive buy list [--all] [--json] | show ID | setup | sweep
   hive buy view --json | contact [--clear] < FORM.json   for the dashboard's Settings › Buying (read only, and the person's form)
   hive buy audit [--scan] [--json]    every finished buy against the six rules, and the measure; exit 1 on a breach
 
+A buy's states: asking (written before Link is asked) > pending_approval > approved > checkout started > ordered, not confirmed
+(written just before the order button is pressed) > done. From checkout started on, only the checkout itself, the owner, or the sweep
+once the checkout's process is gone moves it. Pressed but not ended clean is "check the order": the owner looks at the shop and runs
+checked; until then no agent asks at that shop. Nothing Link ever approved can be renewed.
+
 Ledger: ~/.hive/buys.jsonl, one event per line; a buy's state is its events merged in order. HIVE_LINK_CLI, HIVE_BUY_HOME and HIVE_BIN
 override the link-cli binary, the state dir and the hive command used to post (the tests use stubs; H2_ names work too).
 The state dir is ~/.hive (~/.h2 on a hive that has only that)."""
-import argparse, datetime as dt, hashlib, json, math, os, re, secrets, shutil, subprocess, sys, tempfile, time, urllib.parse
+import argparse, contextlib, datetime as dt, fcntl, hashlib, json, math, os, re, secrets, shutil, subprocess, sys, tempfile, threading, time, unicodedata, urllib.parse
 from pathlib import Path
 
 HOME = Path.home()
@@ -76,8 +89,16 @@ def forbidden(a):
     n = flag(a)
     return a.startswith("-") and (n in FORBIDDEN_N or n == "y" or (n != "requestapproval" and ("approv" in n or "polic" in n or "recurr" in n)))
 OPEN = {"created", "pending_approval", "requires_action"}
-LIVE = OPEN | {"approved"}
+# The states this file adds to Link's own. ASKING: written before Link is asked, so an ask that reached it always has a line here.
+# STARTED: the checkout is running (it holds the buy's lock). ORDERED: written just before the order button is pressed. CHECK: the
+# button was pressed and nobody knows how it ended; only the owner closes that (buy checked).
+ASKING, STARTED, ORDERED, CHECK = "asking", "checkout started", "ordered, not confirmed", "check the order"
+APPROVED_ONCE = {"approved", STARTED, ORDERED, CHECK}
+LIVE = OPEN | APPROVED_ONCE | {ASKING}
 ENDED = {"denied", "expired", "failed", "canceled", "succeeded", "done"}
+ASK_GRACE = dt.timedelta(minutes=10)   # an open ask this far past its prompt, with no watcher left, is asked about at Link
+RUN_MAX = 45 * 60                      # a checkout still going after this is stopped: a hung browser would hold its buy for ever
+DONE_WITHIN = dt.timedelta(hours=6)    # a clean checkout nobody closed with its receipt goes to the owner after this
 
 def now(): return dt.datetime.now(dt.timezone.utc)
 def iso(t=None): return (t or now()).isoformat(timespec="seconds")
@@ -115,13 +136,13 @@ def month_cap_usd():
 def month_set():
     try: return json.loads(CONF.read_text()).get("month_max") is not None
     except (OSError, ValueError, TypeError, AttributeError): return False
-def month_spent(skip=None):
+def month_spent(skip=None, boxed=False):
     """Minor units asked for this calendar month (UTC, by first ask) by every buy still open or done, and by every buy Link ever approved:
-    once a card is handed out it may have been charged, so a later cancel, sweep or expiry doesn't take it off the month."""
+    once a card is handed out it may have been charged, so a later cancel, sweep or expiry doesn't take it off the month.
+    boxed: only what agents in the sandbox asked for."""
     ym = now().strftime("%Y-%m")
-    approved = {e.get("id") for e in events() if e.get("ev") == "status" and e.get("status") == "approved"}
-    return sum(int(b.get("amount") or 0) for bid, b in buys().items() if bid != skip
-               and (bid in approved or b.get("status") not in {"denied", "expired", "failed", "canceled"})
+    return sum(int(b.get("amount") or 0) for bid, b in buys().items() if bid != skip and (b.get("boxed") or not boxed)
+               and (b.get("was_approved") or b.get("status") not in {"denied", "expired", "failed", "canceled"})
                and str(b.get("first_asked") or b.get("updated") or "")[:7] == ym)
 def month_check(amount, cur, skip=None):
     m = month_cap_usd()
@@ -129,6 +150,14 @@ def month_check(amount, cur, skip=None):
     if spent + amount > round(m * 100):
         die(f"{fmt(amount, cur)} would bring this month's buying to {fmt(spent + amount, cur)}, over the {"person's" if month_set() else "default"} monthly cap of {fmt(round(m * 100), cur)}:"
             " wait for next month or ask the person; only they raise it")
+def box_month_check(amount, cur, skip=None):
+    """The owner's monthly limit for the sandbox ("box_month_max" in buy.json; none set, no buying from there), as core/buybox.py reads it at the ask."""
+    try: v = json.loads(CONF.read_text()).get("box_month_max")
+    except (OSError, ValueError, AttributeError): v = None
+    most = round(v * 100) if type(v) in (int, float) and 0 < v < 1e6 else 0
+    spent = month_spent(skip, boxed=True)
+    if spent + amount > most:
+        die(f"{fmt(amount, cur)} would bring what agents in the sandbox asked for this month to {fmt(spent + amount, cur)}, over the {fmt(most, cur)} set for them")
 def budget_usd(s):
     """The number in an intake budget ("CAD 80 all-in", "$1,200", "about 150 dollars"): the first amount, in its own currency."""
     m = re.search(r"(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d{1,2}))?", str(s or ""))
@@ -166,19 +195,28 @@ def events():
     except OSError: return []
     out = []
     for l in lines:
-        try: out.append(json.loads(l))
-        except ValueError: pass
+        try: e = json.loads(l)
+        except ValueError: continue
+        if isinstance(e, dict): out.append(e)
     return out
+LONG = re.compile(r"\b\d{13,19}\b")   # as long as a card number: never written down here, whatever it is
 def record(ev):
     STATE.mkdir(parents=True, exist_ok=True)
     ev = {"at": iso(), **ev}
-    assert not re.search(r"\b\d{13,19}\b", json.dumps(ev)), "a card number must never reach the ledger"
-    with LEDGER.open("a") as f: f.write(json.dumps(ev) + "\n")
+    assert not LONG.search(json.dumps(ev)), "a card number must never reach the ledger"
+    with LEDGER.open("ab+") as f:   # on the disk before anything acts on it; a line a crash cut short gets its own end first
+        end = f.seek(0, os.SEEK_END); torn = bool(end) and (f.seek(end - 1), f.read(1))[1] != b"\n"
+        f.write(b"\n" * torn + json.dumps(ev).encode() + b"\n"); f.flush(); os.fsync(f.fileno())
 def buys():
-    st = {}
+    """Every buy, its events merged in order. was_approved stays once Link approved it. An ask's own line (ASKING) goes when Link's
+    answer names it (asked_from) or Link refused it."""
+    st, answered = {}, set()
     for e in events():
-        if e.get("id"): st.setdefault(e["id"], {}).update({k: v for k, v in e.items() if k not in ("at", "ev")}, updated=e.get("at"))
-    return st
+        if not e.get("id"): continue
+        b = st.setdefault(e["id"], {}); b.update({k: v for k, v in e.items() if k not in ("at", "ev")}, updated=e.get("at"))
+        if e.get("status") in APPROVED_ONCE or e.get("unfetched"): b["was_approved"] = True
+        if e.get("asked_from"): answered.add(e["asked_from"])
+    return {k: b for k, b in st.items() if k not in answered and not b.get("refused")}
 def get(bid, exact=False):
     st = buys(); b = st.get(bid)
     if not b and not exact:
@@ -186,7 +224,26 @@ def get(bid, exact=False):
         if len(hits) == 1: b = st[hits[0]]
     return b or die(f"no buy {bid!r} ({CMD} buy list --all" + (": done, cancel and card want the whole id)" if exact else ")"))
 
+def safe(bid): return re.sub(r"[^A-Za-z0-9_-]", "_", bid)
+@contextlib.contextmanager
+def held(bid, wait=10.0):
+    """This buy's lock, or None when someone else still has it after `wait` seconds. A checkout holds it from start to end, and so does
+    its node process (cmd_record hands the descriptor on), so it is free only when both are gone. Whoever takes it reads the buy's
+    state again before changing it. Never take it twice in one process."""
+    d = STATE / "buy-locks"; d.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(d / f"{safe(bid)}.lock", os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        end, got = time.time() + wait, False
+        while not got:
+            try: fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB); got = True
+            except BlockingIOError:
+                if time.time() >= end: break
+                time.sleep(0.2)
+        yield fd if got else None
+    finally: os.close(fd)
+
 # ---- link-cli ----
+TIMED_OUT = "link-cli timed out"
 def link(*args, timeout=120):
     if tuple(args[:2]) not in ALLOWED: raise SystemExit(f"{CMD} buy: refusing link-cli {' '.join(args[:2])}: only {sorted(ALLOWED)} (rules 1 and 3)")
     bad = [a for a in args if forbidden(str(a))]
@@ -194,7 +251,7 @@ def link(*args, timeout=120):
     argv = [LINK, *args, "--format", "json"]
     try: p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
     except FileNotFoundError: die(f"link-cli not found at {LINK}: npm i -g --prefix ~/.local @stripe/link-cli")
-    except subprocess.TimeoutExpired: return None, "link-cli timed out"
+    except subprocess.TimeoutExpired: return None, TIMED_OUT
     out = (p.stdout or "").strip()
     try: j = json.loads(out) if out else None
     except ValueError: j = None
@@ -206,7 +263,8 @@ def link(*args, timeout=120):
             return None, f"[{code}]" if isinstance(code, str) and re.fullmatch(r"[\w.-]{1,60}", code) else f"exit {p.returncode}"
         return None, (f"[{code}] " if code else "") + scrub(msg or (p.stderr or out or f"exit {p.returncode}").strip())[:600]
     return j, None
-def scrub(s): return re.sub(r"\b(\d[ -]?){13,19}\b", "[card]", s or "")
+CARDLIKE = re.compile(r"\b\d(?:[ -]?\d){12,18}\b")   # the same run, typed with spaces or dashes too
+def scrub(s): return CARDLIKE.sub("[card]", s or "")
 
 def last4(j):
     c = (j or {}).get("card") or (j if isinstance(j, dict) else {}) or {}
@@ -222,7 +280,7 @@ def last4_file(p):
 def short_url(u): return re.sub(r"^https?://(www\.)?", "", u or "").rstrip("/")
 
 # ---- the card file ----
-def card_path(bid): return CARDS / f"{re.sub(r'[^A-Za-z0-9_-]', '_', bid)}.json"
+def card_path(bid): return CARDS / f"{safe(bid)}.json"
 def card_dir():
     CARDS.mkdir(parents=True, exist_ok=True); os.chmod(CARDS, 0o700); return CARDS
 def shred(bid):
@@ -239,30 +297,190 @@ def revoke(bid):
     """Cancel the spend request at Link, which revokes its card: done, cancel and sweep all call this, so a card can't be fetched again."""
     j, err = link("spend-request", "cancel", bid)
     return err
-def sweep():
-    """Card files go once their buy has ended, once Link's expiry has passed, or once they are older than CARD_MAX_AGE."""
-    if not CARDS.exists(): return []
-    gone, st, t = [], buys(), time.time()
-    for p in CARDS.glob("*.json"):
-        b = next((v for k, v in st.items() if card_path(k) == p), None)
-        exp = parse_t((b or {}).get("expires_at"))
-        if (b is None or b.get("status") in ENDED or (exp and exp < now()) or t - p.lstat().st_mtime > CARD_MAX_AGE):
-            bid = (b or {}).get("id") or p.stem
-            shred(bid) if b else p.unlink(missing_ok=True); gone.append(bid)
-            if b and not b.get("revoked"):
-                err = revoke(bid)
-                record({"ev": "sweep", "id": bid, "card_file": None, **({"revoked": True} if not err else {"revoke_error": err}),
-                        **({"status": "expired"} if b.get("status") not in ENDED else {})})
+def link_no(b, err):
+    """Link's own error for a post. A buy from a quote was asked for in the sandbox, which can read the board: there the words stay in the ledger."""
+    return "its reason is kept in this machine's buying ledger" if b.get("quote") else err
+def revoked(err): return {"revoked": True} if not err else {"revoke_error": err}
+def pressed(bid):
+    """The recorder's own note (card-used.json, written just before each press) says the order may be in: it pressed the order button, or
+    pressed anything else once the card was typed and never saw the order button waiting after that (at_button). In a buy from a quote the
+    card number's first digit counts as such a press, and the button proves nothing: a shop's page can order by itself."""
+    try: u = json.loads((RECS / safe(bid) / "card-used.json").read_text()); return bool(u.get("placed") or u.get("after") and not u.get("at_button"))
+    except FileNotFoundError: return False
+    except (OSError, ValueError, AttributeError): return True   # a note that can't be read: the card was typed, and nobody knows what came after
+
+def sweep(ask_link=False):
+    """Card files go once their buy has ended, once Link's expiry has passed, or once they are older than CARD_MAX_AGE. An ask nobody
+    is waiting on any more ends, and a checkout whose process is gone gets its right state. A buy someone is working on (its lock is
+    taken) is left alone. Prints nothing to stdout: list --json and show call it first. ask_link: also ask Link about open asks nobody
+    waits on; only the timer does, because a slow Link would hold up every list."""
+    gone, st = [], buys()
+    for p in CARDS.glob("*.json") if CARDS.exists() else ():
+        if any(card_path(k) == p for k in st): continue
+        try: p.unlink(missing_ok=True); gone.append(p.stem)
+        except OSError as e: print(f"{CMD} buy: {p.name} in the card folder won't go: {e.strerror}", file=sys.stderr)
+    for bid, b in st.items():
+        had = os.path.lexists(card_path(bid))
+        try:
+            if not sweep_due(b, ask_link): continue
+            with held(bid, 0) as lock, contextlib.redirect_stdout(sys.stderr):
+                b = buys().get(bid) if lock is not None else None
+                if b and sweep_due(b, ask_link): sweep_one(b)
+        except SystemExit: pass   # link-cli is gone, say: it printed why, and the other buys still get their turn
+        except Exception as e: print(f"{CMD} buy: the sweep couldn't settle {bid}: {type(e).__name__}: {scrub(str(e))[:200]}", file=sys.stderr)
+        if had and not os.path.lexists(card_path(bid)): gone.append(bid)
     return gone
+def ran_out(b):
+    exp = parse_t(b.get("expires_at")); return bool(exp and exp < now())
+def old_card(p):
+    try: return time.time() - p.lstat().st_mtime > CARD_MAX_AGE
+    except OSError: return False
+def sweep_due(b, ask_link=False):
+    s, p = b.get("status"), card_path(b["id"]); by = parse_t(b.get("approve_by"))
+    if s == ASKING: return not by or by < now()
+    if s == STARTED: return True
+    if s == ORDERED: return b.get("checkout_exit") != 0 or (parse_t(b.get("updated")) or now()) + DONE_WITHIN < now()
+    file = os.path.lexists(p)
+    if s == CHECK: return file or not b.get("told")
+    if s in ENDED: return file or unposted(b)
+    return ran_out(b) or old_card(p) or ask_link and s in OPEN and bool(by) and by + ASK_GRACE < now() and not watcher_alive(b)
+def sweep_one(b):
+    """One buy the sweep is due on, with its lock held."""
+    bid, s = b["id"], b.get("status")
+    if unposted(b):
+        post_closed(b)
+        if not os.path.lexists(card_path(bid)): return
+    if s == ASKING:
+        record({"ev": "sweep", "id": bid, "status": "expired"})
+        post(get(bid, exact=True), f"Link never answered when `{b.get('agent')}` asked to buy {b.get('item')} at {b.get('merchant')}: nothing was bought."
+             " If a request for it shows in your Link app, decline it.", as_="buy")
+    elif s in (STARTED, ORDERED): settle(b)
+    elif s == CHECK:
+        if shred(bid): record({"ev": "sweep", "id": bid, "card_file": None})
+        if not b.get("told"): ask_owner(b)
+    elif s == "approved" and pressed(bid): to_check(b, "its checkout stopped after the order button")
+    elif s in OPEN and not ran_out(b) and not old_card(card_path(bid)): lapse(b)
+    else:   # over, or out of time: the card goes, here and at Link
+        # a card file on an open ask: Link approved it and its watcher died before it could write that down
+        lost = shred(bid) and s in OPEN; unsaid = False
+        if s in OPEN and not lost and not b.get("was_approved"):   # Link's word before the cancel hides it: once approved, never asked again
+            j, err = link("spend-request", "retrieve", bid, timeout=30)
+            lost, unsaid = (j or {}).get("status") in APPROVED_ONCE, bool(err or not (j or {}).get("status"))
+        if not b.get("revoked"):
+            record({"ev": "sweep", "id": bid, "card_file": None, **revoked(revoke(bid)), **({"status": "expired"} if s not in ENDED else {}),
+                    **({"was_approved": True} if lost else {}), **({"unsaid": True} if unsaid else {})})
+        if lost and not b.get("unfetched"):
+            post(get(bid, exact=True), f"{wake_name(b)}Approved in Link, but the card was never used and has run out: nothing was bought.", as_="buy")
+def lapse(b):
+    """An open ask past its time that nothing waits on any more: Link says how it stands."""
+    bid = b["id"]; j, err = link("spend-request", "retrieve", bid, timeout=30)
+    st = (j or {}).get("status")
+    if err or not st: return   # asked again at the next sweep, until the ask runs out
+    if st == "approved":
+        if not b.get("unfetched"):
+            record({"ev": "note", "id": bid, "unfetched": True})
+            post(b, f"{wake_name(b)}Approved in Link, but nothing here was waiting for the answer. `{CMD} buy wait {bid}` fetches the card.", as_="buy")
+        return
+    over = st in ENDED; shred(bid)
+    record({"ev": "sweep", "id": bid, "status": st if over else "expired", "card_file": None, **({} if over else revoked(revoke(bid)))})
+    b = get(bid, exact=True)
+    if not b.get("renewed_by"): post(b, answer_text(b), as_="buy")
+
+# ---- a checkout's end ----
+def stages(bid): return [*(RECS / safe(bid)).glob(".stage-*"), *(RECS / safe(bid)).glob(".video-*")]
+def settle(b, rc=None):
+    """The checkout of a buy in STARTED or ORDERED is over: it ended with rc, or its process is gone (None). Call with the lock held.
+    Pressed and clean: stays ORDERED until done brings the receipt, or closes at once for a buy from a quote. Pressed and not clean: the owner looks. Not pressed: nothing was
+    bought, so the card is good for another try, unless the checkout ran for a boxed agent, which gets one."""
+    bid = b["id"]
+    for d in stages(bid): shutil.rmtree(d, ignore_errors=True)   # a killed recorder's unscanned files
+    if b.get("status") == ORDERED or pressed(bid):
+        if rc == 0 and b.get("quote"): close_quoted(b)
+        elif rc == 0: record({"ev": "checkout", "id": bid, "status": ORDERED, "checkout_exit": 0})
+        else: to_check(b, "nobody closed it with the receipt" if rc is None and b.get("checkout_exit") == 0 else
+                       "its checkout " + ("died" if rc is None else "stopped") + (" after the order button" if b.get("status") == ORDERED or not b.get("quote") else " once the card number was being typed, before the order button"))
+    elif b.get("boxed"):
+        shred(bid); err = revoke(bid)
+        record({"ev": "checkout", "id": bid, "status": "canceled", "checkout_exit": rc, "card_file": None, "why_cancel": "the checkout stopped before the order button", **revoked(err)})
+        post(get(bid, exact=True), f"{wake_name(b)}The checkout for {b.get('item')} at {b.get('merchant')} stopped before the order button: nothing was bought. "
+             + ("The card is canceled at Link." if not err else f"Link refused to cancel the card ({link_no(b, err)}): cancel it in the Link app."), as_="buy")
+    else: record({"ev": "checkout", "id": bid, "status": "approved", "checkout_exit": rc})
+    return get(bid, exact=True)["status"]
+def close_quoted(b):
+    """A checkout from a shop file ended clean: the recorder's own result closes it, and only at exactly the approved total."""
+    bid, ch, cur = b["id"], b.get("charged"), b.get("currency") or "usd"
+    kept = all(b.get(k) and Path(b[k]).is_file() for k in ("recording", "receipt"))
+    why = ("the shop's page after the order wasn't kept" if not kept else "the shop's page after the order doesn't say what it charged" if ch is None else
+           f"the shop's page says {fmt(ch, cur)}, not the approved {fmt(b['amount'], cur)}" if ch != b["amount"] else "")
+    if why: return to_check(b, why)
+    shred(bid); err = revoke(bid)
+    record({"ev": "done", "id": bid, "status": "done", "checkout_exit": 0, "card_file": None, "receipt": b["receipt"], "recording": b["recording"], "charged": ch, **revoked(err)})
+    post_closed(get(bid, exact=True))
+def unposted(b): return bool(b.get("quote") and b.get("status") == "done" and not b.get("checked") and not b.get("done_post"))
+def post_closed(b):
+    """The recording and the receipt stay out of the thread: a boxed agent can read the board's files. The sweep tries again until it is out."""
+    ok = post(b, f"{wake_name(b)}Bought: {b['item']} at {b['merchant']}, charged {fmt(b['charged'], b['currency'])}, exactly what was approved. "
+              + ("The card is canceled at Link." if b.get("revoked") else f"Link refused to cancel the card ({link_no(b, b.get('revoke_error'))}): cancel it in the Link app.")
+              + " The recording and the receipt are kept outside the thread.", as_="buy")
+    record({"ev": "posted", "id": b["id"], "done_post": ok is not False})
+def to_check(b, why):
+    """The order button was pressed and nobody knows how it ended. The card file goes; the card stays at Link until the owner has looked,
+    because a cancel could stop a payment the shop is still taking."""
+    bid = b["id"]; shred(bid)
+    record({"ev": "check", "id": bid, "status": CHECK, "why_check": why, "card_file": None})
+    ask_owner(get(bid, exact=True))
+def ask_owner(b):
+    """Posted again by every sweep until a post has gone out."""
+    bid = b["id"]
+    r = post(b, ("" if b.get("test") else "@person ") + f"Did this order go through? {b.get('item')} at {b.get('merchant')}, {fmt(b.get('amount') or 0, b.get('currency') or 'usd')}:"
+         f" {b.get('why_check') or 'its checkout stopped'}. Look in your email or your account at the shop, then run one of these in your own terminal:\n"
+         f"- It is there: `{CMD} buy checked {bid} --ordered`\n- It isn't: `{CMD} buy checked {bid} --not-ordered`\n"
+         "Until then no agent tries it again or asks to buy anything else from this shop.", as_="buy")
+    if r is not False: record({"ev": "note", "id": bid, "told": True})
+def closed_to_agents(b):
+    """Why nothing but the checkout or the owner may move this buy now, or ""."""
+    return {ASKING: f"is still being asked: Link hasn't given it an id. It ends by itself after {hm(b['approve_by'])}" if b.get("approve_by") else "is still being asked",
+            STARTED: "has a checkout running",
+            ORDERED: "had its order button pressed, so the order may be placed: never cancel it or run it again",
+            CHECK: f"waits for the owner to look at the shop: only they close it ({CMD} buy checked {b['id']} --ordered or --not-ordered)"}.get(b.get("status"), "")
+def take_back(b):
+    """With the lock held: a checkout that died, or an older recorder's note that the button was pressed, gets its right state first."""
+    if b["status"] == STARTED or b["status"] == ORDERED and b.get("checkout_exit") != 0: settle(b)
+    elif b["status"] == "approved" and pressed(b["id"]): to_check(b, "its checkout stopped after the order button")
+    else: return b
+    return get(b["id"], exact=True)
+def busy(bid): die(f"{bid} is busy: a checkout, a done or a cancel is running on it")
+def shop_open(url, merchant, test, quoted=False, skip=None):
+    """No agent asks or orders at a shop where an order still waits for the owner's look. From or beside a quote, also not while another
+    checkout there runs or has pressed its button: how it ended isn't known yet. skip: the buy that asks."""
+    def host(u): return (urllib.parse.urlsplit(u or "").hostname or "").lower().removeprefix("www.")
+    def name(m): return " ".join(str(m or "").casefold().split())
+    h = host(url)
+    for b in buys().values():
+        o = host(b.get("url")); st = b.get("status"); going = st in (STARTED, ORDERED) and bool(quoted or b.get("quote"))
+        if b["id"] != skip and (st == CHECK or going) and bool(b.get("test")) == bool(test) and (
+                name(b.get("merchant")) == name(merchant) or h and o and (h == o or h.endswith("." + o) or o.endswith("." + h))):
+            if going: die(f"another order at {b.get('merchant')} ({b['id']}) {'has its checkout running' if st == STARTED else 'was placed and is not confirmed yet'}: nothing else at this shop until that one is closed")
+            die(f"an order at {b.get('merchant')} ({b['id']}) still waits for the owner to look whether it went through: nothing else at this shop until they close it")
+@contextlib.contextmanager
+def starting(b):
+    """One checkout starts at a time: around the look at the shop and the line that says this one runs, so of two started together the
+    second sees the first."""
+    with held("checkout-start") as lock:
+        if lock is None: die("another checkout is just starting: try again in a minute")
+        shop_open(b.get("url"), b.get("merchant"), b.get("test"), b.get("quote"), b["id"]); yield
 def parse_t(s):
     try: t = dt.datetime.fromisoformat(str(s).replace("Z", "+00:00")) if s else None
     except ValueError: return None
     return t.replace(tzinfo=dt.timezone.utc) if t and t.tzinfo is None else t
 
 # ---- the post: a sentence and the ```buy card the dash draws ----
+PRIVATE = ("receipt", "recording", "contact", "card_file")   # where a quoted buy's files are is the outside's business
 def card_json(b):
     keys = ("id", "status", "merchant", "url", "item", "detail", "amount", "currency", "shipping", "tax", "lines", "last4", "expires_at",
             "approve_by", "approval_url", "agent", "thread", "test", "receipt", "recording", "charged", "why_cancel", "renew_until", "renews", "renewed_by", "shops", "shops_why", "chosen")
+    if b.get("quote"): keys = tuple(k for k in keys if k not in PRIVATE)
+    if b.get("was_approved"): keys = tuple(k for k in keys if k != "renew_until")   # never asked again, so no Ask Link again
     return json.dumps({k: b[k] for k in keys if b.get(k) not in (None, "", [])}, ensure_ascii=False, indent=1)
 def post(b, lead, files=(), as_=None):
     if env("BUY_NOPOST"): print(lead); return None
@@ -276,7 +494,9 @@ def post(b, lead, files=(), as_=None):
         for f in files:
             src = Path(f).expanduser(); dst = stage / f"{b['id']}-{src.name}"; shutil.copyfile(src, dst); os.chmod(dst, 0o600)
             cmd += ["--file", str(dst)]
-        p = subprocess.run(cmd, input=body, text=True, capture_output=True)
+        p = subprocess.run(cmd, input=body, text=True, capture_output=True, timeout=180)
+    except subprocess.TimeoutExpired: print(f"{CMD} buy: posting took over 3 min: given up", file=sys.stderr); return False
+    except OSError as e: print(f"{CMD} buy: posting failed: {e.strerror or type(e).__name__}", file=sys.stderr); return False
     finally:
         if stage: shutil.rmtree(stage, ignore_errors=True)
     if p.returncode: print(f"{CMD} buy: posting failed: {p.stderr.strip()[:300]}", file=sys.stderr)
@@ -361,17 +581,92 @@ def walk_check(path, name):
     if str(x.get("quoted") or "")[:10] != str(w.get("date") or ""):
         die(f"--shops: {name} says quoted {x.get('quoted')} but its walk was on {w.get('date')}: {fix}")
 def person_post(pid):
-    """True if pid is a post by the person on the board: the only thing that lets a Link shop stand in for a best shop without Link."""
-    if not re.fullmatch(r"[0-9a-f]{12}", pid or ""): return False
+    """(the person's own post pid from the board, every post that came from their seat in its thread since then), or (None, []): not one from a
+    limited sign-in or a door (`via`), and not a copy an agent passed on."""
+    got, after = None, []
+    if not re.fullmatch(r"[0-9a-f]{12}", pid or ""): return None, []
     try:
         with BOARD.open(errors="replace") as f:
             for l in f:
-                if pid not in l: continue
+                if not (pid in l or got and '"person"' in l): continue
                 try: j = json.loads(l)
                 except ValueError: continue
-                if j.get("id") == pid: return j.get("from") == "person"
-    except OSError: return False
-    return False
+                if not isinstance(j, dict): continue
+                if got: after += [j] if j.get("from") == "person" and j.get("thread") == got.get("thread") else []
+                elif j.get("id") == pid:
+                    if j.get("from") != "person" or j.get("via") not in (None, "word-shell") or j.get("relay_of"): return None, []
+                    got = j
+    except OSError: return None, []
+    return got, after
+# What the web app puts before the person's words: mentions, "reply to message ID:", "(edited message ID: ...)", "(from X, web app)" or
+# "(web app, simple mode: ...)". Any other bracket is the person's own words.
+SAID_HEAD = re.compile(r"^\s*(?:@[\w-]+\s+)*(?:reply to message (?P<re>[0-9a-f]+):\s*)?(?:(?:\(edited message [0-9a-f]+:[^\n()]*\)|\((?:from [^,()\n]{1,80}, )?web app(?:, simple mode:[^()\n]*)?\))\s*){0,2}(?:@[\w-]+\s+)*")
+# A pick is a post with nothing else in it: 1, "Link" or a shop's name, and these words around it. One word more and the agent asks again.
+PICK_WORDS = frozenset("ok okay yes yep yeah sure please pls thanks thank you hi let s lets us i ll d would will like want go ahead going with for take use pick choose do"
+                       " buy order get pay it the from by via at option way number choice now".split())
+COUNT = re.compile(r"\b(?:(?:buy|order|get|pay|want|like) (?:1|one)|(?:take|use|for|it|the) one)\b")
+def pick_words(t):
+    """Words to compare: one case, punctuation and dashes as spaces. Any other sign (an emoji, a strike-through) stays, so it is no pick."""
+    t = "".join(" " if unicodedata.category(c)[0] in "PCZ" and c != "?" else c for c in unicodedata.normalize("NFKC", str(t or "")))
+    return " ".join(t.casefold().replace("?", " ? ").split())
+def picked(said, names):
+    """What a post picks: ("way", None) for 1 or Link, ("shop", its name in pick_words), or None when it says anything more."""
+    t, shops, way = f" {pick_words(said)} ", set(), False
+    if COUNT.search(t): return None   # "buy one", "get 1": how many, not which way
+    for n in sorted({pick_words(x) for x in names} - {""}, key=len, reverse=True):   # the longest first: Amazon Business is not Amazon
+        if f" {n} " in t: shops.add(n); t = t.replace(f" {n} ", "  ").replace(f" {n} ", "  ")
+    rest = t.split(); one = "1" in rest; way = one or "link" in rest or "one" in rest
+    if len(shops) > 1 or not (shops or way) or set(rest) - PICK_WORDS - {"1", "one", "link"}: return None
+    return ("both" if one else "shop", shops.pop()) if shops else ("way", None)
+PICK_DAYS = dt.timedelta(days=7)   # as old as a shop's quoted total may be
+def not_picked(pid, spec, shops, mine):
+    """Why the person's post pid does not pick the shop `mine` for this item, or None when it does. It picks when it answers this item's own shop
+    choice with way 1 (the Link shop that card named), or names the shop, says nothing else, and is the last thing they said there. The shop must
+    still ask no more than that card showed, on the same page. It only lets the ask go to Link: the person still approves the total there."""
+    j, after = person_post(pid)
+    if not j: return "not a post by the person on the board (only their pick lets another shop stand in)"
+    if j.get("thread") != spec["thread"]: return f"that post is in thread {j.get('thread')}, not {spec['thread']}"
+    at = parse_t(j.get("at"))
+    if not at or now() - at > PICK_DAYS: return f"that post is over {PICK_DAYS.days} days old, or has no date: ask them again"
+    same = lambda x: " ".join(str(x or "").split()).casefold()
+    rows = []
+    try:
+        for l in (STATE / "buy-shops.jsonl").read_text(errors="replace").splitlines():
+            try: r = json.loads(l)
+            except ValueError: continue
+            if isinstance(r, dict) and r.get("ev") == "choose" and r.get("post") and r.get("thread") == spec["thread"] and parse_t(r.get("at")): rows.append(r)
+    except OSError: pass
+    ours = [r for r in rows if same(r.get("item")) == same(spec["item"])]
+    before = [r for r in ours if parse_t(r["at"]) <= at]
+    if len(ours) > len(before): return f"a newer shop choice for this item was posted after it ({ours[-1]['post']}): they answer that one"
+    if shops[0]["pays"] != "link" and not before: return "no shop choice for this item was posted in this thread before it: run the ask without --chosen first"
+    card, others = before[-1] if before else None, {str(r["post"]): r for r in rows if r not in ours}
+    said = lambda p: (lambda t, h: (str(p.get("reply_to") or h["re"] or ""), t[h.end():].strip()))(str(p.get("text") or ""), SAID_HEAD.match(str(p.get("text") or "")))
+    compared = lambda r: [x for x in r["shops"] if isinstance(x, dict)] if isinstance(r.get("shops"), list) else []
+    def elsewhere(p):   # a pick of another item's choice changes nothing here; anything more in it ("no, cancel both") may
+        to, words = said(p); r = others.get(to)
+        return bool(r and picked(words, [x.get("name") for x in compared(r)] + [r.get("next_link")]))
+    later = [p for p in after if not elsewhere(p)]
+    if later: return f"they wrote again in this thread after it ({later[-1].get('id')}), so it may not stand: go by their last word, or ask again"
+    for b in buys().values():
+        if b.get("chosen") == pid and (same(b.get("item")) != same(spec["item"]) or b.get("was_approved") or b.get("status") in LIVE):
+            return f"that pick was already used for {b['id']} ({b.get('item')}): one pick, one purchase"
+    to, words = said(j); got = picked(words, [x["name"] for x in shops] + ([card["next_link"]] if card and card.get("next_link") else []))
+    if not got: return f"that post isn't a clear pick of {mine['name']} (a pick is 1 or the shop's name, and nothing else): ask them to answer 1, or to name the shop"
+    if to in others: return f"that post answers {to}, the shop choice for something else"
+    if got[1] and got[1] != pick_words(mine["name"]): return f"that post names another shop, not {mine['name']}"
+    if got[0] != "shop":   # way 1 on the card
+        if not card: return f"that post doesn't name {mine['name']}, and no shop choice was posted that a 1 could answer: ask them to name the shop"
+        last = [r for r in rows if parse_t(r["at"]) <= at][-1]
+        if to and to != card["post"]: return f"that post answers {to}, not the shop choice {card['post']}: ask them to name the shop"
+        if not to and last is not card: return f"another shop choice ({last['post']}) came between, so it isn't clear which one they answered"
+        if same(card.get("next_link")) != same(mine["name"]): return f"way 1 on that card was {card.get('next_link') or 'no shop yet'}, not {mine['name']}"
+    if card:   # they picked what the card showed
+        saw = next((x for x in compared(card) if same(x.get("name")) == same(mine["name"]) and isinstance(x.get("total"), int)), None)
+        if not saw: return f"{mine['name']} was not on the shop choice {card['post']}: run the ask without --chosen, so they see it"
+        if mine["total"] > saw["total"] or mine["url"] != saw.get("url") or spec["currency"] != card.get("currency"):
+            return f"{mine['name']} costs more now, or is another page, than on the shop choice {card['post']} they answered: run the ask without --chosen, so they see it"
+    return None
 def next_link(shops):
     return next((x for x in shops[1:] if x["pays"] == "link"), None)
 def choose(a, spec, shops, why):
@@ -396,15 +691,133 @@ def choose(a, spec, shops, why):
     STATE.mkdir(parents=True, exist_ok=True)
     with (STATE / "buy-shops.jsonl").open("a") as f:
         f.write(json.dumps({"at": iso(), "ev": "choose", "post": pid, "agent": spec["agent"], "thread": spec["thread"], "item": spec["item"],
-                            "best": best["name"], "pays": best["pays"], "next_link": alt and alt["name"]}) + "\n")
+                            "best": best["name"], "pays": best["pays"], "next_link": alt and alt["name"], "currency": cur,
+                            "shops": [{k: x[k] for k in ("name", "url", "total")} for x in shops]}) + "\n")
     print(f"choose  {best['name']} is the best shop but {PAYS[best['pays']]}: nothing asked in Link. The person picks a way"
           f" in thread {spec['thread']}" + (f" (post {pid})" if pid else "") + "; end your turn."
           + (f" If they pick Link: the same {CMD} buy ask for {alt['name']} with --chosen THEIR_POST_ID." if alt else ""))
     sys.exit(CHOOSE_EXIT)
 
+# ---- a buy from a quote: the agent names a shop, products and quantities, and the shop file does the rest (shopfile.py) ----
+QUOTES, QUOTE_HOURS, QUOTE_KEEP = STATE / "buy-quotes", 24, dt.timedelta(days=7)
+QUOTED = ("boxed", "quote", "shop", "shop_sha", "cart")   # what an ask from a quote carries on its ledger line
+def shop_of(name):
+    """(the shopfile module, the checked shop file, its hash)."""
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path: sys.path.insert(0, here)
+    import shopfile
+    try: s = shopfile.load(name, env("BUY_SHOPS"))
+    except shopfile.ShopError as e: die(str(e))
+    return shopfile, s, hashlib.sha256(json.dumps(s, sort_keys=True).encode()).hexdigest()[:16]
+def plain(s, most):
+    """A page's or an agent's words as one short line: no links, no names that would wake someone, nothing that could end a code block."""
+    s = "".join(" " if unicodedata.category(c)[0] in "CZ" else c for c in unicodedata.normalize("NFKC", str(s or "")))
+    s = re.sub(r"[\u3002\uff61\u2024]", ".", s)   # dots a browser reads as one
+    # a word with ":/" in it, one with a dot and then two letters of any alphabet, or a bare address: 3.5mm and 0.1 stay
+    s = " ".join(w for w in s.split() if not re.search(r":/|[^\s.]\.[^\W\d_](?:[^\W\d_]|[^\x00-\x7f]|-)|(?<!\d)\d{1,3}(?:\.\d{1,3}){3}(?!\d)|\[[0-9a-fA-F:]*::?[0-9a-fA-F:]*\]", w))
+    s = " ".join(re.sub(r"[`@<>\[\]{}|\\*#~]", " ", s).split())
+    return s if len(s) <= most else s[:most - 1].rstrip() + "…"
+def said(s, most=300):
+    """A page's title or an agent's reason, to stand between quote marks: nothing in it closes them, or looks as if it did."""
+    return "".join("'" if c == '"' or unicodedata.category(c) in ("Pi", "Pf") or re.search("QUOTATION|DOUBLE PRIME|DOUBLE ACUTE|GERSHAYIM|DITTO", unicodedata.name(c, "")) else c for c in re.sub("['\u2019\u2032]{2,}", "'", plain(s, most)))
+def shop_run(sf, shop, its, part, out, *more, dry=True, **kw):
+    """The recorder over the shop file's own steps, held to its rules: (exit code, its result or {})."""
+    for f, x in ((out / "steps.json", sf.steps(shop, its, part)), (out / "rules.json", sf.rules(shop, its))):
+        f.unlink(missing_ok=True); f.write_text(json.dumps(x)); os.chmod(f, 0o600)
+    rc, lines = run_node(["node", str(Path(__file__).resolve().parent / "buy_record.mjs"), "run", *(["--dry"] if dry else []), "--steps", str(out / "steps.json"),
+                          "--shop", str(out / "rules.json"), "--out", str(out), "--allow-host", urllib.parse.urlsplit(shop["url"]).hostname.removeprefix("www."),
+                          "--currency", shop["currency"], *more], capture=True, **kw)
+    for l in reversed(lines):
+        try: j = json.loads(l) if l.startswith("{") else None
+        except ValueError: j = None
+        if isinstance(j, dict): return rc, j
+    return rc, {}
+def cap_no(total, cur, most=None):
+    cap = min(LINK_MAX_MINOR, round(cap_usd() * 100))
+    if total > cap: return f"{fmt(total, cur)} is over the hive's cap of {fmt(cap, cur)} a purchase"
+    return f"{fmt(total, cur)} is over the {fmt(round(most * 100), cur)} its shop file allows" if most and total > round(most * 100) else ""
+def cmd_quote(a):
+    sf, shop, sha = shop_of(a.shop)
+    try: its = sf.items(shop, a.item)
+    except sf.ShopError as e: die(str(e))
+    cf = contact_file(a)
+    if not cf: die("a quote needs the area it is delivered to, and the person hasn't filled in the delivery details yet (Settings › Buying)")
+    qid = f"q_{secrets.token_hex(6)}"; out = RECS / qid; out.mkdir(parents=True, mode=0o700); limit = float(env("BUY_RUN_MAX") or RUN_MAX); kw = {"limit": limit}
+    more = ["--contact", str(cf), "--limit", f"{limit + 30:.0f}"]
+    rc, res = shop_run(sf, shop, its, "quote", out, *more, **kw)
+    q = res.get("quote")
+    if rc or not q: die(f"no quote from {shop['name']}: " + (plain(res.get("stopped"), 300) or f"the run ended with exit {rc}"), rc or 1)
+    total, cur = money(q["total"], "the total"), shop["currency"]
+    lines = [{"id": l["id"], "qty": l["qty"], "title": said(l["title"], 80) or l["id"], "amount": money(l["amount"], "a line")} for l in q["lines"]]
+    no = cap_no(total, cur, shop.get("max_total"))
+    if no: die(f"{shop['name']} asks {no}: ask for less")
+    inc = q["tax"] == "included"
+    rec = {"id": qid, "at": iso(), "shop": a.shop, "shop_sha": sha, "merchant": shop["name"], "url": shop["url"], "currency": cur, "lines": lines, "shipping": money(q["shipping"], "shipping"),
+           "tax": 0 if inc else money(q["tax"], "the tax"), "tax_included": inc, "total": total, "agent": env("NAME") or "agent"}
+    no_card(rec)
+    if a.to_button:
+        rc, res = shop_run(sf, shop, its, "button", out, *more, "--max-total", f"{total / 100:.2f}", **kw)
+        pc = res.get("place_check") or {}; bare = [f["selector"] for f in res.get("card_fields") or [] if not f.get("masked")]
+        if rc or not pc.get("would_press") or bare or not res.get("card_fields"):
+            die(f"quoted {fmt(total, cur)}, but the walk to the order button failed: " + plain(res.get("stopped") or pc.get("why") or (f"{bare[0]} isn't masked" if bare else "no card field was reached"), 300) + f"; see {out}")
+        rec["walked"] = True
+    QUOTES.mkdir(mode=0o700, parents=True, exist_ok=True)
+    f = QUOTES / f"{qid}.json"; f.touch(0o600); f.write_text(json.dumps(rec))
+    if a.json: print(json.dumps(rec)); return
+    for l in lines: print(f"{l['qty']:4} x {l['title']} ({l['id']})  {fmt(l['amount'], cur)}")
+    print(f"shipping {fmt(rec['shipping'], cur)}, tax {'included' if inc else fmt(rec['tax'], cur)}, total {fmt(total, cur)} at {shop['name']}"
+          + (" (walked to the order button: nothing pressed)" if a.to_button else "") + f"\nquote {qid}, good for {QUOTE_HOURS} h: {CMD} buy ask --quote {qid} --thread T --why TEXT")
+def quote_spec(a):
+    """An ask's whole spec from a quote: nothing in it but the thread and the why comes from the agent."""
+    if not re.fullmatch(r"q_[0-9a-f]{12}", a.quote): die("--quote: the id quote printed (q_...)")
+    try: q = json.loads((QUOTES / f"{a.quote}.json").read_text())
+    except (OSError, ValueError): die(f"no quote {a.quote}")
+    if now() - parse_t(q["at"]) > dt.timedelta(hours=QUOTE_HOURS): die(f"{a.quote} is over {QUOTE_HOURS} h old: quote again")
+    used = next((b for b in buys().values() if b.get("quote") == a.quote), None)
+    if used: die(f"{a.quote} was already asked as {used['id']} ({used.get('status')}): quote again")
+    if shop_of(q["shop"])[2] != q["shop_sha"]: die(f"{q['merchant']}'s shop file changed since {a.quote}: quote again")
+    cur, ls = q["currency"], q["lines"]
+    lines = [{"name": f"{l['title']} ({l['id']})", "quantity": l["qty"], "unit_amount": l["amount"] // l["qty"]} if l["amount"] % l["qty"] == 0 else
+             {"name": f"{l['qty']} x {l['title']} ({l['id']})", "quantity": 1, "unit_amount": l["amount"]} for l in ls]
+    return {"merchant": q["merchant"], "url": q["url"], "item": f"{ls[0]['qty']} x \"{ls[0]['title']}\"" + (f" and {len(ls) - 1} more" if len(ls) > 1 else ""),
+            "detail": "; ".join(f"{l['qty']} x \"{l['title']}\" ({l['id']}), {fmt(l['amount'], cur)}" for l in ls)[:400], "amount": q["total"], "currency": cur, "shipping": q["shipping"],
+            "tax": q["tax"], "lines": lines, "why": said(a.why), "thread": a.thread, "test": bool(a.test) or None, "agent": env("NAME") or "agent",
+            "boxed": True, "quote": a.quote, "shop": q["shop"], "shop_sha": q["shop_sha"], "cart": [f"{l['id']}:{l['qty']}" for l in ls]}
+def ask_quoted(a):
+    for k in ("merchant", "url", "item", "detail", "amount", "shipping", "tax", "line", "shops", "chosen"):
+        if getattr(a, k): die(f"--{k} doesn't go with --quote: the quote says it")
+    with held(a.quote if re.fullmatch(r"q_[0-9a-f]{12}", a.quote) else "q_bad") as lock:   # two asks at once from one quote: the second finds it used
+        if lock is None: busy(a.quote)
+        spec = quote_spec(a); cur, total = spec["currency"], spec["amount"]; no = cap_no(total, cur)
+        if no: die(no)
+        month_check(total, cur); no_card(spec); shop_open(spec["url"], spec["merchant"], a.test, True)
+        if a.check: print(f"check: it would ask Link for {fmt(total, cur)} at {spec['merchant']}: {spec['detail']}. Nothing was asked, posted or recorded."); return
+        return create(spec)
+def drop_quotes():
+    """Old quotes and their recordings go, and what a quote that failed left (the sweep's timer)."""
+    for d in RECS.glob("q_*") if RECS.is_dir() else ():
+        with contextlib.suppress(OSError):
+            if not (QUOTES / f"{d.name}.json").exists() and now().timestamp() - d.stat().st_mtime > QUOTE_KEEP.total_seconds():
+                shutil.rmtree(d, ignore_errors=True); (STATE / "buy-locks" / f"{d.name}.lock").unlink(missing_ok=True)
+    for f in QUOTES.glob("q_*.json") if QUOTES.is_dir() else ():
+        with contextlib.suppress(OSError):
+            if now().timestamp() - f.stat().st_mtime > QUOTE_KEEP.total_seconds(): shutil.rmtree(RECS / f.stem, ignore_errors=True); (STATE / "buy-locks" / f"{f.stem}.lock").unlink(missing_ok=True); f.unlink()
+
 # ---- commands ----
+def no_card(x):
+    """Before anything is posted, written down or sent to Link."""
+    n = CARDLIKE.search(json.dumps(x))
+    if n: die(f"a number of {len(re.sub(r'[ -]', '', n.group()))} digits in the ask looks like a card number, which must never be written down: leave it out (in a link, use the page's address without it)")
+
 def cmd_ask(a):
     if not a.check: sweep()   # --check changes nothing: no sweep (it may revoke in Link), no post, no Link call
+    if len(a.why.strip()) < 20: die("--why: a sentence the person reads on why this part and this merchant")
+    if a.no_watch: os.environ["HIVE_BUY_NOWATCH"] = "1"
+    if a.quote:
+        b = ask_quoted(a)
+        return asked(b) if b else None
+    gone = [f"--{k}" for k in ("merchant", "url", "item", "amount", "shipping", "tax") if getattr(a, k) is None]
+    if gone: die(f"ask: required without --quote: {', '.join(gone)}")
     cur = a.currency.lower()
     if cur not in CURRENCIES: die(f"currency {cur!r}: one of {', '.join(sorted(CURRENCIES))}")
     amount, ship, tax = money(a.amount, "--amount"), money(a.shipping, "--shipping"), money(a.tax, "--tax")
@@ -414,7 +827,6 @@ def cmd_ask(a):
     month_check(amount, cur)
     if ship + tax >= amount: die("--shipping plus --tax leave nothing for the goods: --amount is the whole checkout total")
     if not re.fullmatch(r"https://[^\s,/]+\.[^\s,]+", a.url): die("--url must be the merchant's https:// page for the item (no commas or spaces)")
-    if len(a.why.strip()) < 20: die("--why: a sentence the person reads in Link on why this part and this merchant")
     lines = []
     for raw in a.line or []:
         parts = [x.strip() for x in raw.split(";")]
@@ -429,15 +841,17 @@ def cmd_ask(a):
         die(f"the lines add up to {fmt(have, cur)} but --amount minus shipping and tax is {fmt(goods, cur)}: the request must be the exact checkout total")
     spec = {"merchant": a.merchant, "url": a.url, "item": a.item, "detail": a.detail, "amount": amount, "currency": cur, "shipping": ship, "tax": tax,
             "lines": lines or None, "why": a.why, "thread": a.thread, "test": bool(a.test) or None, "agent": env("NAME") or "agent"}
+    no_card(spec)
     if not a.shops and not a.test:
         die("--shops FILE: a real ask names the 2 or 3 best shops you compared (price, stock, shipping, arrival, how each takes payment),"
             f" best first, whether or not they take Link: see {CMD} help buy")
     if a.shops:
-        shops, why = load_shops(a.shops, cur, real=not a.test)
+        shops, why = load_shops(a.shops, cur, real=not a.test); no_card([shops, why])
         mine = next((x for x in shops if x["name"].lower() == a.merchant.strip().lower()), None)
         if not mine: die(f"--merchant {a.merchant!r} is not one of the shops in --shops: ask for a shop you compared")
         if mine["total"] != amount: die(f"--shops gives {mine['name']} {fmt(mine['total'], cur)} but --amount is {fmt(amount, cur)}: one quote, one total")
-        if a.chosen and not person_post(a.chosen): die(f"--chosen {a.chosen}: not a post by the person on the board (only their pick lets another shop stand in)")
+        no = a.chosen and mine["pays"] == "link" and not_picked(a.chosen, spec, shops, mine)   # another shop is refused below, picked or not
+        if no: die(f"--chosen {a.chosen}: {no}")
         if shops[0]["pays"] != "link" and not a.chosen:   # whichever shop --merchant names: the person picks
             if a.check:
                 print(f"check: the best shop, {shops[0]['name']}, {PAYS[shops[0]['pays']]}: this ask would post the shop choice for the person"
@@ -448,12 +862,13 @@ def cmd_ask(a):
             die(f"the best shop in --shops is {shops[0]['name']}, which takes Link: ask for it, or put {mine['name']} first and say why it is best")
         if not a.test: walk_check(a.shops, mine["name"])   # its steps walked, unchanged, at this total and day
         spec.update(shops=shops, shops_why=why, chosen=a.chosen or None)
+    shop_open(spec["url"], spec["merchant"], a.test)
     if a.check:
         print(f"check: passes every refusal a{' test' if a.test else ' real'} ask makes; it would ask Link for {fmt(amount, cur)} at {a.merchant.strip()[:120]}"
               f" ({fmt(goods, cur)} goods, {fmt(ship, cur)} shipping, {fmt(tax, cur)} tax). Nothing was asked, posted or recorded.")
         return
-    if a.no_watch: os.environ["HIVE_BUY_NOWATCH"] = "1"
-    b = create(spec)
+    asked(create(spec))
+def asked(b):
     print(f"{b['id']}  {b['status']}  " + (f"a watcher wakes you (@{b['agent']}) in thread {b['thread']} when the person answers: end your turn"
                                            if b.get("watch") else f"next: {CMD} buy wait {b['id']}"))
 
@@ -470,7 +885,7 @@ def callback_url(thread):
         sites = [str(x).strip().lower().rstrip(".") for x in sites if isinstance(x, str)]
         base = next((x for x in sites if x.startswith(CMD + ".")), sites[0] if sites else "")
     if not re.fullmatch(r"[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+", base or ""): return None
-    return f"https://{base}/?" + urllib.parse.urlencode({"linkback": "1", "t": str(thread or "")[:40]})
+    return f"https://{base}/?" + urllib.parse.urlencode({"linkback": "1", **({"t": str(thread)[:40]} if thread else {})})
 
 def create(spec, renews=None, first=None):
     """One Link spend request for spec (the cart, its totals and why), posted as a card, with a watcher that wakes the agent on an answer."""
@@ -481,27 +896,39 @@ def create(spec, renews=None, first=None):
     ctx = (f"Checkout total {fmt(amount, cur)} incl. shipping {fmt(ship, cur)} and tax {fmt(tax, cur)}, one time, at {spec['merchant'][:120]}."
            f" Asked by agent {agent[:40]} (thread {spec['thread'][:40]}); the card is used once for this cart only and deleted after."
            f" Item: {spec['item'].strip()[:300]}" + (f" ({detail.strip()[:400]})" if detail else "") + f". Why: {spec['why'].strip()[:500]}")
+    if spec.get("quote"):   # the shop's words only: the agent's why, its name and its thread's name never reach the page the owner approves on
+        ctx = (f"Checkout total {fmt(amount, cur)} incl. shipping {fmt(ship, cur)} and tax {fmt(tax, cur)}, one time, at {spec['merchant'][:120]}. Items: {detail}."
+               " One shop's own prices, not compared with others. The card is used once for this cart only and deleted after.")
     exp = now() + dt.timedelta(hours=VALID_HOURS, minutes=10)
     argv = ["spend-request", "create", "--merchant-name", kv(spec["merchant"])[:120], "--merchant-url", spec["url"], "--context", ctx[:1500],
             "--amount", str(amount), "--currency", cur, "--request-approval", "--expires-at", exp.strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "--metadata", f"h2_agent:{kv(agent)[:80]}", "--metadata", f"h2_thread:{kv(spec['thread'])[:80]}"]
+            *([] if spec.get("quote") else ["--metadata", f"h2_agent:{kv(agent)[:80]}", "--metadata", f"h2_thread:{kv(spec['thread'])[:80]}"])]
     for l in lines:
         argv += ["--line-item", f"name:{kv(l['name'])},quantity:{l['quantity']},unit_amount:{l['unit_amount']}"
                  + (f",description:{kv(detail)[:300]}" if detail and len(lines) == 1 else "") + f",product_url:{spec['url']}"]
     argv += ["--total", f"type:subtotal,display_text:Items,amount:{goods}", "--total", f"type:shipping,display_text:Shipping,amount:{ship}",
              "--total", f"type:tax,display_text:Tax,amount:{tax}", "--total", f"type:total,display_text:Total,amount:{amount}"]
-    cb = callback_url(spec["thread"])
+    cb = callback_url("" if spec.get("quote") else spec["thread"])   # a quoted ask sends Link the shop's words only
     if cb: argv += ["--completion-callback-url", cb, "--nonce", secrets.token_hex(32)]   # the nonce isn't kept: the callback is never trusted
     if spec.get("test"): argv.append("--test")
-    j, err = link(*argv)
-    if err: die(f"Link refused the request: {err}\n({CMD} buy setup shows whether Link is signed in)")
-    bid = j.get("id") or die(f"link-cli gave no id: {str(j)[:300]}")
-    first = first or iso()
-    b = {"id": bid, "status": j.get("status", "created"), **{k: spec.get(k) for k in ("merchant", "url", "item", "detail", "amount", "currency", "shipping", "tax", "lines", "why", "thread", "test", "agent", "shops", "shops_why", "chosen")},
-         "expires_at": j.get("expires_at") or iso(exp), "approve_by": iso(now() + dt.timedelta(minutes=30)),
-         "renew_until": iso(parse_t(first) + dt.timedelta(hours=RENEW_HOURS)), "first_asked": first, **({"renews": renews} if renews else {}),
-         "approval_url": j.get("approval_url") or (((j.get("status_details") or {}).get("requires_action") or {}).get("next_action") or {}).get("action_url")}
-    record({"ev": "ask", **b})
+    first = first or iso(); local = f"ask_{secrets.token_hex(6)}"
+    base = {**{k: spec.get(k) for k in ("merchant", "url", "item", "detail", "amount", "currency", "shipping", "tax", "lines", "why", "thread", "test", "agent", "shops", "shops_why", "chosen")},
+            **{k: spec[k] for k in QUOTED if spec.get(k)}, "expires_at": iso(exp), "approve_by": iso(now() + dt.timedelta(minutes=30)), "first_asked": first, **({"renews": renews} if renews else {})}
+    with held(local):   # on the books before Link hears of it: if this dies halfway, the sweep ends it
+        record({"ev": "ask", "id": local, **base, "status": ASKING})
+        try: j, err = link(*argv)
+        except SystemExit: record({"ev": "refused", "id": local, "status": "failed", "refused": True}); raise   # it never reached Link
+        if err and err != TIMED_OUT:
+            record({"ev": "refused", "id": local, "status": "failed", "refused": True})
+            die(f"Link refused the request: {err}\n({CMD} buy setup shows whether Link is signed in)")
+        bid = (j or {}).get("id")
+        if not bid: die(f"Link gave no answer to keep ({err or 'link-cli gave no id'}), but it may have the request: don't ask again before {hm(base['approve_by'])}."
+                        f" Tell the person: decline it if it shows in the Link app. {CMD} buy list shows it as {ASKING}")
+        url = j.get("approval_url") or (((j.get("status_details") or {}).get("requires_action") or {}).get("next_action") or {}).get("action_url")
+        b = {"id": bid, "status": j.get("status", "created"), **base, "expires_at": j.get("expires_at") or iso(exp),
+             "renew_until": iso(parse_t(first) + dt.timedelta(hours=RENEW_HOURS)), "approval_url": None if LONG.search(str(url)) else url}
+        record({"ev": "ask", **b, "asked_from": local})
+        (STATE / "buy-locks" / f"{local}.lock").unlink(missing_ok=True)   # the local id is gone with that line
     b["watch"] = watch(bid)
     if b["watch"]: record({"ev": "watch", "id": bid, "pid": b["watch"]})
     item, merchant = spec["item"], spec["merchant"]
@@ -509,6 +936,7 @@ def create(spec, renews=None, first=None):
             f"to buy {item} at {merchant} for {fmt(amount, cur)} (shipping and tax included). Approve or decline it in your Link app;"
             f" Link's prompt lapses in 30 min, and the card here can send a fresh one until {hm(b['renew_until'])}. Nothing is spent unless you approve in Link." +
             (" (Link test mode: no real money.)" if spec.get("test") else ""))
+    if spec.get("quote"): lead += f"\n\nThis is one shop's price, not compared with others. The products and prices are the shop's own words. `{agent}` gives this reason: \"{spec['why']}\""
     if b["status"] == "requires_action": lead = f"Link wants a step first (open the link in the card), then the approval. {lead}"
     post(b, lead, as_="buy" if renews else None)
     return b
@@ -521,33 +949,85 @@ def hm(t):
 def watch(bid):
     """Start a detached `wait --wake` for this buy, so the asking agent can end its turn; the watcher's post @-names it. Returns the pid."""
     if env("BUY_NOWATCH"): return None
-    d = STATE / "buy-watch"; d.mkdir(mode=0o700, exist_ok=True)
-    with open(d / f"{re.sub(r'[^A-Za-z0-9_-]', '_', bid)}.log", "ab") as log:
-        p = subprocess.Popen([sys.executable, "-I", str(Path(__file__).resolve()), "wait", bid, "--wake", "--timeout", str(RENEW_HOURS * 3600)],
-                             stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True, env=os.environ.copy())
+    try:
+        d = STATE / "buy-watch"; d.mkdir(mode=0o700, exist_ok=True)
+        with open(d / f"{re.sub(r'[^A-Za-z0-9_-]', '_', bid)}.log", "ab") as log:
+            p = subprocess.Popen([sys.executable, "-I", str(Path(__file__).resolve()), "wait", bid, "--wake", "--timeout", str(RENEW_HOURS * 3600)],
+                                 stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True, env=os.environ.copy())
+    except OSError as e:   # Link has the request by now: its card must still go out, and the timer's sweep asks Link in the watcher's place
+        print(f"{CMD} buy: no watcher for {bid}: {e.strerror or type(e).__name__}", file=sys.stderr); return None
     return p.pid
+
+RENEW_PENDING = dt.timedelta(minutes=10)   # longer than a renew takes from its mark to its new ask
+def asked_again(b):
+    """What this buy was asked again as: the new request's id, "pending" while a renew runs or Link may still have its request, None when
+    nothing of it is left and it can be asked again. A renew that died halfway leaves "pending" on the books; its new ask tells how far it got."""
+    by = b.get("renewed_by")
+    if by != "pending": return by
+    kids = [o for o in buys().values() if o.get("renews") == b["id"]]
+    for o in reversed(kids):
+        if not o["id"].startswith("ask_"): return o["id"]
+    if any(o.get("status") == ASKING for o in kids): return by   # the sweep ends it once Link's prompt has lapsed
+    t = parse_t(b.get("renewing_at"))
+    return by if not kids and t and now() - t < RENEW_PENDING else None
 
 def cmd_renew(a):
     """A fresh Link prompt for a buy whose prompt lapsed unanswered: the same merchant, cart, total and why, until renew_until (24 h from
     the first ask). It asks; it approves nothing. Run by the person's dash (the card's Ask Link again) or by the agent."""
     sweep()
-    b = get(a.id, exact=True)
-    if b.get("renewed_by"): die(f"{b['id']} was already asked again as {b['renewed_by']}")
-    if b["status"] in OPEN and parse_t(b.get("approve_by")) and parse_t(b["approve_by"]) > now() and not a.force:
-        die(f"{b['id']} is still waiting in Link (until {hm(b['approve_by'])}): approve it there")
-    if b["status"] not in OPEN | {"expired"}: die(f"{b['id']} is {b['status']}: only an unanswered request can be asked again")
-    until = parse_t(b.get("renew_until")) or (parse_t(b.get("first_asked") or b.get("at")) or now()) + dt.timedelta(hours=RENEW_HOURS)
-    if now() > until: die(f"{b['id']} is past its {RENEW_HOURS} h: ask again with {CMD} buy ask, from the agent")
-    if b["amount"] > min(LINK_MAX_MINOR, round(cap_usd() * 100)): die(f"{fmt(b['amount'], b['currency'])} is now over the hive's cap")
-    month_check(b["amount"], b["currency"], skip=b["id"])
-    record({"ev": "renewing", "id": b["id"], "renewed_by": "pending"})
+    if not get(a.id, exact=True).get("boxed"): return renew(a)
+    with held("box-ask") as lock:   # core/buybox.py's own lock for an ask: from the month's check to the new ledger line, no other ask fits under the same limit
+        if lock is None: die("an agent in the sandbox is asking for something right now: try again in a minute")
+        b = get(a.id, exact=True); other = next((o for o in buys().values() if o.get("boxed") and o.get("agent") == b.get("agent") and o["id"] != b["id"] and o.get("status") in LIVE), None)
+        if other: die(f"`{b.get('agent')}` has {other['id']} open ({other['status']}): one at a time for an agent in the sandbox. End that one first")
+        renew(a)
+
+def renew(a):
+    b = get(a.id, exact=True); thing = lambda x: json.dumps([" ".join(str(x.get(k) or "").split()).casefold() for k in ("item", "thread", "agent")])
+    # so no answer lands, and no second renew of this buy or of one for the same thing starts, between these checks and the line below
+    with held(b["id"]) as lock, held("renew-" + hashlib.sha256(thing(b).encode()).hexdigest()[:16]) as alone:
+        if lock is None: busy(b["id"])
+        if alone is None: die(f"another buy of the same thing is being asked again right now: {b['id']} is not asked beside it")
+        b = get(b["id"], exact=True)
+        again = asked_again(b)
+        if again == "pending": die(f"{b['id']} is being asked again, or Link never answered and may have that request: wait up to 40 minutes, and tell the person to decline it if it shows in the Link app")
+        if again: die(f"{b['id']} was already asked again as {again}")
+        if b["status"] in OPEN and parse_t(b.get("approve_by")) and parse_t(b["approve_by"]) > now() and not a.force:
+            die(f"{b['id']} is still waiting in Link (until {hm(b['approve_by'])}): approve it there")
+        if b.get("was_approved"): die(f"Link approved {b['id']} once, and only an unanswered request can be asked again: start a new one with {CMD} buy ask")
+        if b["id"].startswith("ask_"): die(f"{b['id']} never got an answer from Link: ask again with {CMD} buy ask")
+        if b["status"] not in OPEN | {"expired"}: die(f"{b['id']} is {b['status']}: only an unanswered request can be asked again")
+        for o in buys().values():   # its agent has the same thing open, on its way or bought: two requests could both be paid
+            if o["id"] != b["id"] and thing(o) == thing(b) and (o.get("status") in OPEN | {ASKING} or o.get("was_approved") or asked_again(o) == "pending"):
+                die(f"{o['id']} asks for the same thing ({o.get('status')}): {b['id']} is not asked again beside it. To buy it once more, start a new one with {CMD} buy ask")
+        until = parse_t(b.get("renew_until")) or (parse_t(b.get("first_asked") or b.get("at")) or now()) + dt.timedelta(hours=RENEW_HOURS)
+        if now() > until: die(f"{b['id']} is past its {RENEW_HOURS} h: ask again with {CMD} buy ask, from the agent")
+        if b["amount"] > min(LINK_MAX_MINOR, round(cap_usd() * 100)): die(f"{fmt(b['amount'], b['currency'])} is now over the hive's cap")
+        shop_open(b.get("url"), b.get("merchant"), b.get("test"), b.get("quote"), b["id"])
+        month_check(b["amount"], b["currency"], skip=b["id"])
+        if b.get("boxed"): box_month_check(b["amount"], b["currency"], skip=b["id"])
+        if b.get("unsaid"): die(f"{b['id']} ran out while Link gave no answer on whether it was approved: start a new one with {CMD} buy ask")
+        j, err = link("spend-request", "retrieve", b["id"], timeout=30)   # it may have been approved with nothing here waiting for the answer
+        if err or not (j or {}).get("status"): die(f"Link doesn't say how {b['id']} stands ({err or 'no status'}), and an approved one is never asked again: try again in a few minutes")
+        if j["status"] in APPROVED_ONCE:
+            record({"ev": "note", "id": b["id"], "unfetched": True})
+            die(f"Link approved {b['id']}, and only an unanswered request can be asked again: " + (f"{CMD} buy wait {b['id']} fetches the card" if b["status"] in OPEN and not ran_out(b) else f"start a new one with {CMD} buy ask"))
+        if j["status"] == "denied": die(f"{b['id']} was declined in Link: only an unanswered request can be asked again")
+        record({"ev": "renewing", "id": b["id"], "renewed_by": "pending", "renewing_at": iso()})
     if b["status"] in OPEN | {"expired"}:  # a locally expired request may still be open at Link: never two prompts for one buy
         _, err = link("spend-request", "cancel", b["id"])
-        if err and "already" not in err.lower(): print(f"{CMD} buy: canceling the lapsed {b['id']} at Link: {err}", file=sys.stderr)
-    spec = {k: b.get(k) for k in ("merchant", "url", "item", "detail", "amount", "currency", "shipping", "tax", "lines", "why", "thread", "test", "agent", "shops", "shops_why", "chosen")}
+        if err:   # not canceled: it ended by itself, or it can still be approved (or just was), and then a second one could be paid too
+            j, bad = link("spend-request", "retrieve", b["id"], timeout=30); st = (j or {}).get("status")
+            if bad or st not in ("expired", "canceled", "failed"):
+                record({"ev": "renewing", "id": b["id"], "renewed_by": None})
+                if st in APPROVED_ONCE: record({"ev": "note", "id": b["id"], "unfetched": True})
+                die(f"Link would not cancel {b['id']}, which it says is {st or 'of unknown status'}: not asking a second time while the first may still be approved."
+                    f" Try again in a few minutes ({link_no(b, err)})")
+    spec = {k: b.get(k) for k in ("merchant", "url", "item", "detail", "amount", "currency", "shipping", "tax", "lines", "why", "thread", "test", "agent", "shops", "shops_why", "chosen", *QUOTED)}
     try: nb = create(spec, renews=b["id"], first=b.get("first_asked") or iso(until - dt.timedelta(hours=RENEW_HOURS)))
-    except SystemExit:
-        record({"ev": "renewing", "id": b["id"], "renewed_by": None}); raise
+    except SystemExit:   # Link refused it, or never heard of it. With no answer at all Link may have it: the mark stays until that prompt has lapsed
+        if not any(o.get("renews") == b["id"] and o.get("status") == ASKING for o in buys().values()): record({"ev": "renewing", "id": b["id"], "renewed_by": None})
+        raise
     record({"ev": "status", "id": b["id"], "status": "expired" if b["status"] in OPEN | {"expired"} else b["status"], "renewed_by": nb["id"]})
     print(f"{nb['id']}  {nb['status']}  (asks again for {b['id']})")
     au = nb.get("approval_url") or ""   # the card's one-tap Ask Link again opens this new prompt's page
@@ -574,7 +1054,7 @@ def cmd_wait(a):
     b = get(a.id)
     if b["status"] not in OPEN: print(f"{b['id']} is {b['status']}"); return show(b)
     if not a.wake and watcher_alive(b): return wait_ledger(b, a.timeout)
-    wake = f"@{b['agent']} " if a.wake and re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,39}", str(b.get("agent", ""))) else ""
+    wake = wake_name(b) if a.wake else ""
     approve_by = parse_t(b.get("approve_by")); by = "buy" if a.wake else None
     card_dir(); out = card_path(b["id"])
     if os.path.lexists(out): shred(b["id"])  # a leftover from an earlier wait: link-cli won't overwrite it, and it must not be a symlink
@@ -598,36 +1078,50 @@ def cmd_wait(a):
             print(f"{b['id']} still {(j or {}).get('status', b['status'])} after {a.timeout}s" + (f" ({err})" if err else "")); return
         time.sleep(3)
     st = j["status"]
-    ev = {"ev": "status", "id": b["id"], "status": st}
-    if st == "approved":
-        if out.is_file() and not out.is_symlink(): os.chmod(out, 0o600); ev.update(card_file=str(out), last4=last4_file(out) or last4(j))
-        else: ev.update(card_file=None, note="approved but link-cli wrote no card file")
-    elif os.path.lexists(out): shred(b["id"])
-    if get(b["id"], exact=True).get("renewed_by"):  # the person asked Link again: the new request has its own watcher and card
-        if os.path.lexists(out): shred(b["id"])
-        print(f"{b['id']} was asked again as {get(b['id'], exact=True)['renewed_by']}"); return
-    record(ev); b = get(b["id"])
-    if st == "approved":
+    with held(b["id"], 150) as lock:
+        if lock is None: busy(b["id"])
+        cur = get(b["id"], exact=True)
+        if cur.get("renewed_by"):  # the person asked Link again: the new request has its own watcher and card
+            shred(b["id"]); print(f"{b['id']} was asked again as {cur['renewed_by']}"); return
+        if cur["status"] not in OPEN:  # someone wrote the answer first, and the buy may be further on by now: never write over that
+            if cur["status"] in ENDED: shred(b["id"])
+            print(f"{b['id']} is {cur['status']}"); return show(cur)
+        ev = {"ev": "status", "id": b["id"], "status": st}
+        if st == "approved":
+            if out.is_file() and not out.is_symlink(): os.chmod(out, 0o600); ev.update(card_file=str(out), last4=last4_file(out) or last4(j))
+            else: ev.update(card_file=None, note="approved but link-cli wrote no card file")
+        else: shred(b["id"])
+        record(ev); b = get(b["id"], exact=True)
+    if st == "approved" and b.get("quote"):
+        post(b, f"{wake}Approved in Link: a one-time card for {b['merchant']}, up to {fmt(b['amount'], b['currency'])}. `{CMD} buy record {b['id']}` starts the checkout.", as_=by)
+        print(f"{b['id']} is approved: {CMD} buy record {b['id']}")
+    elif st == "approved":
         post(b, f"{wake}Approved in Link: a one-time card ending {b.get('last4') or '????'} for {b['merchant']}, up to {fmt(b['amount'], b['currency'])}."
                 f" {b['agent']} checks out now, on screen record, and posts the receipt here."
                 + (f" (Card file: {CMD} buy card {b['id']}; then {CMD} buy done {b['id']} --recording PATH --receipt PATH.)" if wake else ""), as_=by)
         print(f"card file: {out} (0600; use it for this one checkout, never print it)\nthen: {CMD} buy done {b['id']} --recording PATH --receipt PATH")
-    elif st == "expired" and renewable(b):
-        post(b, f"Link's prompt lapsed without an answer: nothing bought. Ask Link again on this card sends a fresh prompt for the same cart"
-                f" until {hm(b['renew_until'])}." + (f" (`{b['agent']}` is woken when you answer.)" if a.wake else ""), as_=by)
-    else:
-        post(b, (wake if st == "denied" else "") +
-             {"denied": "Declined in Link: nothing bought.", "expired": "The request expired in Link without an answer: nothing bought.",
-              "canceled": "Canceled: nothing bought."}.get(st, f"Link says {st}: nothing bought."), as_=by)
+    else: post(b, (wake if st == "denied" else "") + answer_text(b) + (f" (`{b['agent']}` is woken when you answer.)" if a.wake and st == "expired" and renewable(b) else ""), as_=by)
+
+def wake_name(b):
+    """@agent, for a post that should wake the one who asked; "" when its name isn't one."""
+    return f"@{b['agent']} " if re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,39}", str(b.get("agent", ""))) else ""
+def answer_text(b):
+    """What Link's answer, other than an approval, says in the thread."""
+    st = b["status"]
+    if st == "expired" and renewable(b):
+        return f"Link's prompt lapsed without an answer: nothing bought. Ask Link again on this card sends a fresh prompt for the same cart until {hm(b['renew_until'])}."
+    return {"denied": "Declined in Link: nothing bought.", "expired": "The request expired in Link without an answer: nothing bought.",
+            "canceled": "Canceled: nothing bought."}.get(st, f"Link says {st}: nothing bought.")
 
 def renewable(b):
     """An unanswered ask that hive buy renew (the card's Ask Link again) may still send again."""
     t = parse_t(b.get("renew_until"))
-    return bool(t and t > now() and not b.get("renewed_by") and b.get("status") in OPEN | {"expired"})
+    return bool(t and t > now() and not asked_again(b) and not b.get("was_approved") and b.get("status") in OPEN | {"expired"})
 
 def cmd_card(a):
     sweep()
     b = get(a.id, exact=True); p = card_path(b["id"])
+    if b.get("quote"): die(f"{b['id']} came from a quote: {CMD} buy record {b['id']} types its card, nobody else does")
     if b["status"] != "approved" or not p.exists(): die(f"{b['id']} has no live card (status {b['status']})")
     print(f"{p}\nonly at {b['merchant']} ({short_url(b['url'])}), only this cart, at most {fmt(b['amount'], b['currency'])} with shipping and tax;"
           f" a higher total or another cart: {CMD} buy cancel {b['id']} and ask again. Never print, paste or screenshot the number.")
@@ -689,47 +1183,105 @@ def cmd_record(a):
     """The checkout on screen record (buy_record.mjs): only this merchant's host, the place-order button only when the page's total is
     exactly the approved total (a cent off either way stops it, exit 4), every text field masked in every frame, and every frame OCR'd
     for a card number before anything is kept."""
+    if a.dry and not a.steps: die("--dry needs --steps")
     if a.dry: return record_dry(a)
     if not a.id: die("record needs the buy id (or --dry --url URL for a practice run with no card)")
     sweep()
-    b = get(a.id, exact=True); p = card_path(b["id"])
+    bid = get(a.id, exact=True)["id"]
+    with held(bid, 2) as lock:   # held until the checkout is over and its state written; node holds it too, should this process be killed
+        if lock is None: busy(bid)
+        checkout(a, take_back(get(bid, exact=True)), lock)
+
+def checkout(a, b, lock):
+    p = card_path(b["id"])
+    if b["status"] in (ORDERED, CHECK): die(f"{b['id']} {closed_to_agents(b)} (one card, one purchase)", 2)
     if b["status"] != "approved" or not p.is_file(): die(f"{b['id']} has no live card (status {b['status']})")
+    if b.get("quote"): return checkout_quoted(a, b, lock, p)
+    if not a.steps: die("record needs --steps STEPS.json")
     host = (urllib.parse.urlsplit(b.get("url") or "").hostname or "").lower()
     if not host: die(f"{b['id']} has no merchant url")
     host = host.removeprefix("www.")  # the approved merchant and its subdomains (www., checkout., ...)
-    out = RECS / re.sub(r"[^A-Za-z0-9_-]", "_", b["id"]); out.mkdir(parents=True, exist_ok=True, mode=0o700); os.chmod(out, 0o700)
-    for d in list(out.glob(".stage-*")) + list(out.glob(".video-*")): shutil.rmtree(d, ignore_errors=True)  # a killed run's unscanned files
-    total = f"{b['amount'] / 100:.2f}"; cf = contact_file(a)
-    rc = run_node(["node", str(Path(__file__).resolve().parent / "buy_record.mjs"), "run", "--steps", a.steps, "--card", str(p),
-                   *(["--contact", str(cf)] if cf else []), *session_args(a), "--out", str(out), "--allow-host", host, "--max-total", total,
-                   "--currency", (b.get("currency") or "usd").lower()])
-    kept = rc in (0, 4, 5, 6) and (out / "checkout.webm").is_file()
-    record({"ev": "record", "id": b["id"], "recording_exit": rc, **({"recording": str(out / "checkout.webm")} if kept else {}),
-            **({"contact": str(cf)} if cf else {})})
-    if rc == 3: die("a card number or the person's contact details showed in the recording; it is deleted. Post that in the thread (never the image), and finish by hand.", 3)
-    if rc == 5: die(f"the page showed a total above the approved {fmt(b['amount'], b.get('currency', 'usd'))} after the order button: check the order,"
-                    f" post the recording ({out / 'checkout.webm'}) and say so in the thread", 5)
-    if rc == 6: die(f"3-D Secure: the bank asked to verify the payment, which is the person's step. Stop and ask the person in the thread;"
-                    f" do not answer it, cancel or run again. The recording is {out / 'checkout.webm'}", 6)
-    if rc == 4: print(f"the checkout stopped. Unless it says the order button WAS pressed (then never cancel): if the total differs from the approved {fmt(b['amount'], b.get('currency', 'usd'))} by even a cent"
-                      f" or the cart changed, {CMD} buy cancel {b['id']} and ask again with the new total", file=sys.stderr)
+    out = RECS / safe(b["id"]); out.mkdir(parents=True, exist_ok=True, mode=0o700); os.chmod(out, 0o700)
+    for d in stages(b["id"]): shutil.rmtree(d, ignore_errors=True)
+    total = f"{b['amount'] / 100:.2f}"; cf = contact_file(a); session = session_args(a)
+    try: todo = json.loads(Path(a.steps).read_text()); todo = todo.get("steps") if isinstance(todo, dict) else todo; todo = todo if isinstance(todo, list) else []   # the recorder names what is wrong with a bad file
+    except (OSError, ValueError): todo = []
+    if any("$card." in str(x.get("value")) for x in todo if isinstance(x, dict)) and not any("place" in x for x in todo if isinstance(x, dict)):
+        die("the steps type the card but have no place step: the order button is pressed by a place step only, which checks the total and writes the press down first")
+    if cf and LONG.search(str(cf)): die("--contact: that path holds a number as long as a card number: rename the file")
+    with starting(b): record({"ev": "checkout", "id": b["id"], "status": STARTED, "checkout_exit": None})
+    rc = 1; limit = float(env("BUY_RUN_MAX") or RUN_MAX)   # the recorder keeps a limit of its own a little later, for when this process is killed
+    try:
+        rc = run_node(["node", str(Path(__file__).resolve().parent / "buy_record.mjs"), "run", "--steps", a.steps, "--card", str(p),
+                       *(["--contact", str(cf)] if cf else []), *session, "--out", str(out), "--allow-host", host, "--max-total", total,
+                       "--currency", (b.get("currency") or "usd").lower(), "--ledger", str(LEDGER), "--buy-id", b["id"], "--limit", f"{limit + 30:.0f}"], keep=(lock,), limit=limit)
+        kept = rc in (0, 4, 5, 6) and (out / "checkout.webm").is_file()
+        record({"ev": "record", "id": b["id"], "recording_exit": rc, **({"recording": str(out / "checkout.webm")} if kept else {}),
+                **({"contact": str(cf)} if cf else {})})
+    finally: state = settle(get(b["id"], exact=True), rc)
+    asked = state == CHECK   # the button was pressed: the owner has been asked to look, and it is theirs to close
+    hands_off = " The owner has been asked to look at the shop: don't cancel it, run it again or close it with done." if asked else ""
+    if rc == 3: die("a card number or the person's contact details showed in the recording; it is deleted. Post that in the thread (never the image)"
+                    + ("." + hands_off if asked else ", and finish by hand."), 3)
+    if rc == 5: die(f"the page showed a total above the approved {fmt(b['amount'], b.get('currency', 'usd'))} after the order button:"
+                    f" post the recording ({out / 'checkout.webm'}) and say so in the thread.{hands_off}", 5)
+    if rc == 6: die(f"3-D Secure: the bank asked to verify the payment, which is the person's step. "
+                    + (hands_off.strip() if asked else "Stop and ask the person in the thread; do not answer it, cancel or run again.") + f" The recording is {out / 'checkout.webm'}", 6)
+    if rc == 4 and not asked: print(f"the checkout stopped before the order button: if the total differs from the approved {fmt(b['amount'], b.get('currency', 'usd'))} by even a cent"
+                      f" or the cart changed, {CMD} buy cancel {b['id']} and ask again with the new total. If the shop refused this browser, cancel it too and pick another shop", file=sys.stderr)
+    elif asked: print(f"the checkout stopped after the order button.{hands_off}", file=sys.stderr)
     if rc == 0: print(f"then: {CMD} buy done {b['id']} --recording {out / 'checkout.webm'} --receipt {out}/<the receipt shot>.png --charged AMOUNT")
     sys.exit(rc)
 
-def run_node(cmd, capture=False):
+def checkout_quoted(a, b, lock, p):
+    """The checkout of a buy from a quote: the shop file's own steps, a clean browser, the cart read again. It has one try."""
+    if a.steps or a.session or a.contact: die(f"{b['id']} came from a quote: its shop file says the steps, so record takes only the id")
+    sf, shop, sha = shop_of(b["shop"]); cf = contact_file(a); bid = b["id"]
+    if sha != b["shop_sha"]: die(f"{b['merchant']}'s shop file changed since the quote: {CMD} buy cancel {bid}, then quote again")
+    if not cf: die("the person hasn't filled in the delivery details (Settings › Buying)")
+    try: its = sf.items(shop, b["cart"])
+    except sf.ShopError as e: die(str(e))
+    out = RECS / safe(bid); out.mkdir(parents=True, exist_ok=True, mode=0o700); os.chmod(out, 0o700)
+    for d in stages(bid): shutil.rmtree(d, ignore_errors=True)
+    with starting(b): record({"ev": "checkout", "id": bid, "status": STARTED, "checkout_exit": None})   # two approved buys at one shop: the second waits until the first is closed
+    rc = 1; limit = float(env("BUY_RUN_MAX") or RUN_MAX)
+    try:
+        rc, res = shop_run(sf, shop, its, "order", out, "--card", str(p), "--contact", str(cf), "--max-total", f"{b['amount'] / 100:.2f}", "--ledger", str(LEDGER), "--buy-id", bid,
+                           "--limit", f"{limit + 30:.0f}", dry=False, keep=(lock,), limit=limit)
+        ch = re.fullmatch(r"(\d{1,6})\.(\d\d)", str(res.get("charged") or "")); got = res.get("receipt")
+        got = str(out / Path(got).name) if rc == 0 and got and (out / Path(got).name).is_file() else None
+        record({"ev": "record", "id": bid, "recording_exit": rc, "contact": str(cf), "receipt": got, "charged": int(ch[1] + ch[2]) if ch else None,
+                "recording": str(out / "checkout.webm") if rc in (0, 4, 5, 6) and (out / "checkout.webm").is_file() else None})
+    finally: state = settle(get(bid, exact=True), rc)
+    print(f"{bid} {state}"); sys.exit(0 if state == "done" else rc or 4)
+
+def run_node(cmd, capture=False, keep=(), limit=None):
     """Run the recorder and pass a kill on to it: killed alone, node would be orphaned with its unscanned staging dir; told, it
-    deletes the staging dir itself before it exits. capture: its stdout goes to stderr line by line and comes back with the exit code."""
+    deletes the staging dir itself before it exits. keep: descriptors node holds too (the buy's lock). limit: seconds
+    before it is told to stop, and killed 15 s later (exit 1). capture: its stdout goes to stderr line by line and comes back with the exit code."""
     import signal
-    p = subprocess.Popen(cmd, **({"stdout": subprocess.PIPE, "text": True} if capture else {})); old = {}; lines = []
+    p = subprocess.Popen(cmd, pass_fds=keep, **({"stdout": subprocess.PIPE, "text": True} if capture else {})); old = {}; lines = []
     def fwd(sig, _f):
         try: p.send_signal(sig)
         except OSError: pass
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP): old[sig] = signal.signal(sig, fwd)
     try:
-        if capture:
-            for l in p.stdout: print(l, end="", file=sys.stderr, flush=True); lines.append(l.rstrip("\n"))
+        def read():
+            for l in p.stdout:
+                lines.append(l.rstrip("\n"))   # first: whoever reads our output may be gone, and the result still counts
+                if l.startswith("{"): continue   # the result names files: the caller says what of it is anyone's business
+                with contextlib.suppress(OSError, ValueError): print(l, end="", file=sys.stderr, flush=True)
+        if capture: t = threading.Thread(target=read, daemon=True); t.start()   # beside the wait, so the limit holds here too
+        def over(rc):
+            if capture: t.join(10)
+            return (rc, lines) if capture else rc
         while True:
-            try: rc = p.wait(); return (rc, lines) if capture else rc
+            try: return over(p.wait(limit))
+            except subprocess.TimeoutExpired:
+                print(f"{CMD} buy: the checkout was still going after {limit / 60:.0f} min: stopped", file=sys.stderr); p.terminate()
+                try: p.wait(15)
+                except subprocess.TimeoutExpired: p.kill(); p.wait()
+                return over(1)
             except InterruptedError: continue
     finally:
         for sig, h in old.items(): signal.signal(sig, h)
@@ -862,20 +1414,28 @@ def cmd_requote(a):
 
 def cmd_done(a):
     b = get(a.id, exact=True)
+    if b.get("quote"): die(f"{b['id']} came from a quote, and its checkout closes it by itself: it is {b['status']}")
     if b["status"] == "done" and next((e.get("done_post") for e in reversed(events()) if e.get("id") == b["id"] and e.get("ev") == "posted"), None) is False:
         return repost_done(b, a)
-    if b["status"] not in ("approved", "expired"): die(f"{b['id']} is {b['status']}: done is for an approved buy")
     if not a.recording or not a.receipt: die("--recording PATH (the screen recording of the checkout) and --receipt PATH are both required (rule 5)")
     for f in (a.recording, a.receipt):
         if not Path(f).expanduser().is_file(): die(f"no file {f}")
+        if LONG.search(str(f)): die(f"{Path(f).name}: that path holds a number as long as a card number, which is never written down here: rename the file")
     charged = money(a.charged, "--charged") if a.charged else None
-    shred(b["id"]); err = None if b.get("revoked") else revoke(b["id"])
-    record({"ev": "done", "id": b["id"], "status": "done", "card_file": None, "receipt": a.receipt, "recording": a.recording,
-            "charged": charged, **({"revoked": True} if not err else {"revoke_error": err})})
+    with held(b["id"]) as lock:
+        if lock is None: busy(b["id"])
+        b = take_back(get(b["id"], exact=True))
+        if b["status"] in (ASKING, CHECK): die(f"{b['id']} {closed_to_agents(b)}")
+        if b["status"] not in ("approved", "expired", ORDERED): die(f"{b['id']} is {b['status']}: done is for an approved buy")
+        if b["status"] == "expired" and not b.get("was_approved"):
+            die(f"{b['id']} expired in Link without an approval: no card was issued, so nothing was bought and there is nothing to close")
+        shred(b["id"]); err = None if b.get("revoked") else revoke(b["id"])
+        record({"ev": "done", "id": b["id"], "status": "done", "card_file": None, "receipt": a.receipt, "recording": a.recording,
+                "charged": charged, **revoked(err)})
     b = get(b["id"])
     over = charged is not None and charged > b["amount"]
     lead = (f"Bought: {b['item']} at {b['merchant']}" + (f", charged {fmt(charged, b['currency'])}" if charged is not None else "") +
-            ". The card file is deleted" + (" and the card is canceled at Link." if not err else f"; canceling the card at Link FAILED ({err}): {CMD} buy sweep retries.") +
+            ". The card file is deleted" + (" and the card is canceled at Link." if not err else f"; canceling the card at Link FAILED ({link_no(b, err)}): {CMD} buy sweep retries.") +
             " Recording and receipt attached." + (" CHARGED MORE THAN APPROVED: this is a breach of the rule, say why." if over else ""))
     ok = post(b, lead, files=[a.recording, a.receipt])
     record({"ev": "posted", "id": b["id"], "done_post": ok is not False})
@@ -887,26 +1447,49 @@ def repost_done(b, a):
     if not all(f and Path(f).expanduser().is_file() for f in files): die(f"the recording or receipt of {b['id']} is gone: {files}")
     ch = done.get("charged")
     lead = (f"Bought: {b['item']} at {b['merchant']}" + (f", charged {fmt(ch, b['currency'])}" if ch is not None else "") +
-            ". The card file is deleted" + (" and the card is canceled at Link." if b.get("revoked") else f"; the card is not yet canceled at Link ({b.get('revoke_error')}).") +
+            ". The card file is deleted" + (" and the card is canceled at Link." if b.get("revoked") else f"; the card is not yet canceled at Link ({link_no(b, b.get('revoke_error'))}).") +
             " Recording and receipt attached (posted again: the first post failed).")
     ok = post(b, lead, files=files)
     record({"ev": "posted", "id": b["id"], "done_post": ok is not False})
 
 def cmd_cancel(a):
-    b = get(a.id, exact=True)
-    shred(b["id"])
-    if b["status"] in ENDED:
-        if b.get("revoked"): print(f"{b['id']} already {b['status']}, card canceled at Link"); return
-        err = revoke(b["id"]); record({"ev": "revoke", "id": b["id"], "card_file": None, **({"revoked": True} if not err else {"revoke_error": err})})
-        print(f"{b['id']} already {b['status']}; " + ("card canceled at Link" if not err else f"Link refused the cancel: {err}")); return
-    err = revoke(b["id"])
+    why = scrub(a.why); bid = get(a.id, exact=True)["id"]
+    with held(bid) as lock:
+        if lock is None: busy(bid)
+        b = take_back(get(bid, exact=True))
+        no = closed_to_agents(b)
+        if no: die(f"{bid} {no}")
+        if b.get("quote"): why = said(why)
+        shred(bid)
+        if b["status"] in ENDED:
+            if b.get("revoked"): print(f"{bid} already {b['status']}, card canceled at Link"); return
+            err = revoke(bid); record({"ev": "revoke", "id": bid, "card_file": None, **revoked(err)})
+            print(f"{bid} already {b['status']}; " + ("card canceled at Link" if not err else f"Link refused the cancel: {err}")); return
+        err = revoke(bid)
+        record({"ev": "cancel_failed" if err else "cancel", "id": bid, "card_file": None, "why_cancel": why, **revoked(err), **({} if err else {"status": "canceled"})})
+    b = get(bid, exact=True)
     if err:
-        record({"ev": "cancel_failed", "id": b["id"], "card_file": None, "why_cancel": a.why, "revoke_error": err})
-        post(get(b["id"]), f"Tried to cancel the request for {b['item']} at {b['merchant']}, but Link refused ({err}). The card file here is deleted,"
-             f" but the request is still live at Link: decline or cancel it in the Link app. Retry: {CMD} buy cancel {b['id']}")
+        post(b, f"Tried to cancel the request for {b['item']} at {b['merchant']}, but Link refused ({link_no(b, err)}). The card file here is deleted,"
+             f" but the request is still live at Link: decline or cancel it in the Link app. Retry: {CMD} buy cancel {bid}")
         die(f"Link refused the cancel: {err}")
-    record({"ev": "cancel", "id": b["id"], "status": "canceled", "card_file": None, "why_cancel": a.why, "revoked": True})
-    post(get(b["id"]), f"Canceled the request for {b['item']} at {b['merchant']}" + (f": {a.why}" if a.why else "") + ". Nothing bought; the card is canceled at Link.")
+    post(b, f"Canceled the request for {b['item']} at {b['merchant']}" + ((f". `{b.get('agent')}` gives this reason: \"{why}\"" if b.get("quote") else f": {why}") if why else "") + ". Nothing bought; the card is canceled at Link.")
+
+def cmd_checked(a):
+    """The owner looked at the shop after a checkout that ended in doubt (CHECK), and says whether the order is there."""
+    bid = get(a.id, exact=True)["id"]
+    if env("NAME") and not get(bid, exact=True).get("test"): die("only the owner says whether an order went through, from their own terminal: an agent never runs this")
+    charged = money(a.charged, "--charged") if a.charged else None
+    if charged is not None and not a.ordered: die("--charged goes with --ordered")
+    with held(bid) as lock:
+        if lock is None: busy(bid)
+        b = get(bid, exact=True)
+        if b["status"] != CHECK: die(f"{bid} is {b['status']}: checked is for a buy that says {CHECK!r}")
+        shred(bid); err = revoke(bid)
+        record({"ev": "done", "id": bid, "status": "done", "checked": "ordered", "charged": charged, "recording": b.get("recording"), "card_file": None, **revoked(err)} if a.ordered else
+               {"ev": "cancel", "id": bid, "status": "canceled", "checked": "not ordered", "why_cancel": "the owner looked: no order at the shop", "card_file": None, **revoked(err)})
+    b = get(bid, exact=True); card = " The card is canceled at Link." if not err else f" Link refused to cancel the card ({link_no(b, err)}): cancel it in the Link app."
+    post(b, (f"The owner looked: {b['item']} was ordered at {b['merchant']}" + (f", charged {fmt(charged, b['currency'])}" if charged is not None else "") + "." if a.ordered else
+             f"The owner looked: there is no order for {b['item']} at {b['merchant']}. Nothing was bought.") + card, as_="buy")
 
 def show(b):
     print(card_json(b))
@@ -915,10 +1498,10 @@ def cmd_list(a):
     sweep()
     rows = sorted(buys().values(), key=lambda b: b.get("updated") or "", reverse=True)
     if not a.all: rows = [b for b in rows if b.get("status") in LIVE]
-    if a.json: print(json.dumps(rows, indent=1)); return
+    if a.json: print(json.dumps([{k: v for k, v in b.items() if not (b.get("quote") and k in PRIVATE)} for b in rows], indent=1)); return
     if not rows: print("no live buys" + ("" if a.all else " (--all for the finished ones)")); return
     for b in rows:
-        print(f"{b['id'][-12:]:12}  {b.get('status', '?'):16} {fmt(b.get('amount', 0), b.get('currency', 'usd')):>10}  {b.get('merchant', '')[:20]:20}"
+        print(f"{b['id'][-12:]:12}  {b.get('status', '?'):22} {fmt(b.get('amount', 0), b.get('currency', 'usd')):>10}  {b.get('merchant', '')[:20]:20}"
               f"  {b.get('item', '')[:40]:40}  {b.get('agent', '')}  {b.get('thread', '')}")
 # ---- audit: every finished buy scored against the six rules at the top; it only reads, and --scan OCRs ----
 CONDS = ("link_approved", "total", "card_gone", "recorded", "scanned", "no_leak")
@@ -1174,7 +1757,8 @@ def cmd_sweep(a):
     except Exception as e: signed = None; print(f"{CMD} buy: sign-in watch: {e}", file=sys.stderr)
     if signed is False: print("Link: not signed in (the sign-in watch posted it once)")
     raised = alarm()  # before the sweep, so a card file a done buy left behind is reported, not just quietly deleted
-    g = sweep(); print(f"deleted {len(g)} card file(s)" + (f": {', '.join(g)}" if g else "") + (f"; breach raised for {', '.join(raised)}" if raised else ""))
+    drop_quotes()
+    g = sweep(ask_link=True); print(f"deleted {len(g)} card file(s)" + (f": {', '.join(g)}" if g else "") + (f"; breach raised for {', '.join(raised)}" if raised else ""))
 def cmd_setup(a):
     j, err = link("auth", "status", timeout=30)
     signed = signed_in(j, err)
@@ -1243,20 +1827,25 @@ def main(argv=None):
     sp = ap.add_subparsers(dest="cmd", required=True)
     p = sp.add_parser("ask", help="ask the person, in their Link app, to approve one purchase")
     p.add_argument("--thread", default=env("THREAD"), help="where the card and its updates are posted (default: the thread that woke you)")
-    p.add_argument("--merchant", required=True); p.add_argument("--url", required=True, help="the merchant's page for the item")
-    p.add_argument("--item", required=True, help="what it is, as the person reads it: 'Leg tube for the Heavylift drone'")
+    p.add_argument("--quote", help=f"the id of a {CMD} buy quote: it says everything but --thread and --why")
+    p.add_argument("--merchant"); p.add_argument("--url", help="the merchant's page for the item")
+    p.add_argument("--item", help="what it is, as the person reads it: 'Leg tube for the Heavylift drone'")
     p.add_argument("--detail", default="", help="the spec line: '1 x aluminum tube, 1 in OD x 0.065 in wall, 6061-T6, 4 ft'")
-    p.add_argument("--amount", required=True, help="the WHOLE checkout total, shipping and tax included, in dollars")
-    p.add_argument("--shipping", required=True, help="shipping in that total (0 if free)"); p.add_argument("--tax", required=True, help="tax in that total (0 if none)")
+    p.add_argument("--amount", help="the WHOLE checkout total, shipping and tax included, in dollars")
+    p.add_argument("--shipping", help="shipping in that total (0 if free)"); p.add_argument("--tax", help="tax in that total (0 if none)")
     p.add_argument("--line", action="append", help="a cart line 'name;qty;unit price' (repeat); they must add up to amount - shipping - tax")
     p.add_argument("--currency", default="usd"); p.add_argument("--why", required=True, help="why this part from this merchant; the person reads it in Link")
     p.add_argument("--test", action="store_true", help="Link test mode: a test card, no real money")
     p.add_argument("--shops", help="JSON: the 2 to 4 best shops compared, best first, each with total, stock, arrival, how it takes payment (pays: link, invoice, bank, po, quote, no-one-time-card) and the day quoted (quoted: YYYY-MM-DD, at most 7 days old on a real ask; a shop with steps also needs requote's walked stamp for that file as it is, at that total and day); required unless --test. If the best can't take Link, nothing is asked: the person picks a way (exit 7)")
-    p.add_argument("--chosen", help="the person's post choosing to pay by Link at a shop that isn't the best one in --shops")
+    p.add_argument("--chosen", help="the person's post that picks this shop: in the ask's thread, their last word there, answering 1 to its shop choice or naming the shop, and nothing else")
     p.add_argument("--no-watch", action="store_true", help=f"no background watcher: you run {CMD} buy wait yourself")
     p.add_argument("--check", action="store_true", help="preflight: every refusal this ask would make (caps, month, shops, quote age, walked steps,"
                    " totals), then stop before Link: prints what it would ask, or the refusal (exit 1) or the shop choice (exit 7); nothing is asked, posted or recorded")
     p.set_defaults(f=cmd_ask)
+    p = sp.add_parser("quote", help="what a shop with a shop file asks for exactly these products, delivered: a clean browser, no card, nothing ordered")
+    p.add_argument("--shop", required=True, help="the shop file's name (shops.d/NAME.json)"); p.add_argument("--item", action="append", required=True, help="a product as ID:QTY (repeat)")
+    p.add_argument("--to-button", action="store_true", help="then walk on to the order button with no card, to try out a shop file")
+    p.add_argument("--contact", help=f"another delivery file than {CONTACT}; only its city, state, zip and country are used"); p.add_argument("--json", action="store_true"); p.set_defaults(f=cmd_quote)
     p = sp.add_parser("wait", help="wait for the answer in Link; on approval the card is written to its 0600 file")
     p.add_argument("id"); p.add_argument("--timeout", type=int, default=1800)
     p.add_argument("--wake", action="store_true", help="the watcher's mode (ask starts it): post the answer with an @ for the asking agent"); p.set_defaults(f=cmd_wait)
@@ -1264,7 +1853,7 @@ def main(argv=None):
     p.add_argument("id"); p.add_argument("--force", action="store_true", help="even while Link's 30 min are still running"); p.set_defaults(f=cmd_renew)
     p = sp.add_parser("card", help="the card file's path and what it may pay for"); p.add_argument("id"); p.set_defaults(f=cmd_card)
     p = sp.add_parser("record", help="check out on screen record from a steps file, card fields masked, every frame OCR'd (buy_record.mjs)")
-    p.add_argument("id", nargs="?"); p.add_argument("--steps", required=True, help="the checkout as JSON steps; card values only as $card.number etc.")
+    p.add_argument("id", nargs="?"); p.add_argument("--steps", help="the checkout as JSON steps; card values only as $card.number etc. (a buy from a quote takes none)")
     p.add_argument("--dry", action="store_true", help="practice run with no card and no buy: card fields only checked, nothing pressed at the order button")
     p.add_argument("--url", help="with --dry: the merchant's https page (its host is the one allowed)")
     p.add_argument("--max-total", help="with --dry: the total the place step checks against")
@@ -1285,6 +1874,9 @@ def main(argv=None):
     p.add_argument("id"); p.add_argument("--recording", required=True, help="the screen recording of the checkout, card number masked")
     p.add_argument("--receipt", required=True, help="the order confirmation or receipt"); p.add_argument("--charged", help="what the merchant charged, in dollars"); p.set_defaults(f=cmd_done)
     p = sp.add_parser("cancel", help="cancel a request or an unused card"); p.add_argument("id"); p.add_argument("--why", default=""); p.set_defaults(f=cmd_cancel)
+    p = sp.add_parser("checked", help="the owner's own: whether an order that ended in doubt is there at the shop"); p.add_argument("id")
+    g = p.add_mutually_exclusive_group(required=True); g.add_argument("--ordered", action="store_true"); g.add_argument("--not-ordered", action="store_true")
+    p.add_argument("--charged", help="what the shop charged, with --ordered"); p.set_defaults(f=cmd_checked)
     p = sp.add_parser("list", help="live buys (--all: every one)"); p.add_argument("--all", action="store_true"); p.add_argument("--json", action="store_true"); p.set_defaults(f=cmd_list)
     p = sp.add_parser("show", help="one buy as its card JSON"); p.add_argument("id"); p.set_defaults(f=cmd_show)
     p = sp.add_parser("audit", help="score every finished buy against the six rules and print the measure; exit 1 on a breach")

@@ -12,22 +12,35 @@ expired, failed or canceled is "cancelled". A request that was asked again shows
   hive order new --shop NAME --item TEXT [--item TEXT]... --total 12.50 --url https://... --why TEXT
                [--currency usd] [--thread T] [--state drafted] [--parts FILE] [--need-by DATE]
   hive order new --from-post POSTID [any field above to override] [--dry]
-  hive order move ID STATE [--total X] [--url U] [--tracking T] [--receipt FILE] [--note TEXT] [--parts FILE] [--need-by DATE]
+  hive order move ID STATE [--total X] [--charged X [--charged-currency cad]] [--url U] [--tracking T] [--receipt FILE] [--note TEXT] [--why TEXT] [--parts FILE] [--need-by DATE]
   hive order list [--all] [--json] | show ID | view --json
+  hive order fit [ID] [--all]                       could `hive buy` take the order? "fits", or every reason it can't
+  hive order shop HOST reached|refused WHAT-IT-SHOWED    what one dry load of the shop in `hive buy record --dry` met
 
 --from-post fills what you leave out from a board post that hands the person an order (what `hive post`'s "make it a card" hint
 points at): the shop and link from its first shop link (or a JLC/LCSC mention), the items from its CSV or table rows or its
 priced list lines, the total from a "Total" row or the price after "total"/"comes to" (else the sum of a table's Total
 column, else its only price), the currency from the shop's country or a CA$/€/£, the thread, and state waiting. It prints
 what it filled; --dry prints only that (and without --from-post, the card it would add). --total unknown leaves the total
-blank, for a price nobody posted. A guess is a guess: pass the field yourself where the post says it differently.
+blank, for a price nobody posted. Give the all-in total: when --why or --note says the amount is "before tax and shipping", the
+card's price says so too, so nobody presses expecting the smaller number. A guess is a guess: pass the field yourself where the post says it differently.
 
 A card with --parts (a CSV of what was ordered, "LCSC Part Number,Quantity") goes into stock when moved to arrived:
 modules/jlc-cart/receive.py makes and receives its InvenTree purchase order, then the card moves to stocked. If that fails the
 card stays arrived, and moving it to arrived again retries without adding stock twice.
 
+`new` also says whether `hive buy` could take the order, so one that fits is asked for there instead of paid by hand: under the caps in
+force, a shop its recording browser has reached, and a total that is all in. What the browser met at each shop is in
+~/.hive/buy-shops.json, written by `shop`; a refused shop is one for the person to pay at, never one to get past.
+
+Once the person has paid, `move ID ordered --charged X` keeps what their card was really charged, and the card shows it beside its
+total with the difference. Ask them or read the receipt; never copy the total. Without it `move ... ordered` says it is missing.
+
 States: drafted, quoted, waiting (for you), ordered, shipped, arrived, stocked, returned, cancelled. Any move is allowed (people
 correct mistakes) and each one is kept. Ledger: ~/.hive/orders.jsonl, one event per line; a card is its events merged in order.
+A card also ends by itself: one nobody ordered goes 10 days after its last move, or 2 days after its --need-by day, and an arrived
+one with no parts to stock goes after 7 days. It then says "not ordered" (or "arrived") and sits with the finished ones; nothing is
+written, and a move brings it back.
 HIVE_ORDER_HOME overrides the state dir (the tests use it); HIVE_BUY_HOME, buy's, as in buy.py (H2_ names work too)."""
 import argparse, contextlib, datetime as dt, gzip, io, json, os, re, secrets, subprocess, sys, urllib.parse, urllib.request
 from pathlib import Path
@@ -41,18 +54,23 @@ HIVE_DIR = HOME / ".hive" if (HOME / ".hive").exists() or not (HOME / ".h2").exi
 STATE = Path(env("ORDER_HOME") or HIVE_DIR)
 LEDGER = STATE / "orders.jsonl"
 BUYS = Path(env("BUY_HOME") or STATE) / "buys.jsonl"   # buy.py's ledger, read only here
+MET = BUYS.parent / "buy-shops.json"   # host -> {"reached", "said", "at"}: what `hive buy record`'s browser met there
 PARTS = STATE / "order-parts"   # one copy per card, named by its id
 RECEIVE = Path(env("ORDER_RECEIVE") or Path(__file__).resolve().parent.parent / "jlc-cart" / "receive.py")
 STATES = {"drafted": "drafted", "quoted": "quoted", "waiting": "waiting for you", "ordered": "ordered", "shipped": "shipped",
           "arrived": "arrived", "stocked": "stocked", "returned": "returned", "cancelled": "cancelled"}
 OVER = {"stocked", "returned", "cancelled"}   # nothing left to do: `list` leaves these out without --all
+UNPLACED = {"drafted", "quoted", "waiting"}
+LAPSE, LATE, SETTLED = 10, 2, 7   # days: an unplaced card since its last move, an unplaced one past its need-by day, an arrived one
 CURRENCIES = {"usd": "$", "cad": "CA$", "aud": "A$", "eur": "€", "gbp": "£"}   # two-decimal ones only
 SHOWN = 100
 WORDS = {**STATES, "approved": "approved, not ordered yet"}   # "approved" comes only from an hive buy record
-BUY_STATE = {"created": "waiting", "pending_approval": "waiting", "requires_action": "waiting", "approved": "approved", "done": "ordered",
+BUY_STATE = {"asking": "waiting", "checkout started": "approved", "ordered, not confirmed": "ordered", "check the order": "waiting", "created": "waiting", "pending_approval": "waiting", "requires_action": "waiting", "approved": "approved", "done": "ordered",
              "succeeded": "ordered", "denied": "cancelled", "expired": "cancelled", "failed": "cancelled", "canceled": "cancelled"}
 ENDINGS = {"denied": "Declined in Link: nothing bought.", "expired": "The request expired: nothing bought.",
-           "failed": "Link says it failed: nothing bought.", "canceled": "Canceled: nothing bought."}
+           "failed": "Link says it failed: nothing bought.", "canceled": "Canceled: nothing bought.",
+           "asking": "Link is being asked.", "checkout started": "The checkout is running.",
+           "ordered, not confirmed": "The order button was pressed; the agent still has to bring the receipt."}
 
 def die(msg): print(f"{CMD} order: {msg}", file=sys.stderr); sys.exit(1)
 
@@ -106,6 +124,21 @@ def arrival(body, today):
         best = d if best is None or d < best else best
     return best
 
+AMAZON = ("com", "ca", "co.uk", "de", "fr", "it", "es", "nl", "se", "pl", "ie", "com.be", "com.au", "com.mx", "com.br", "com.tr", "co.jp", "in", "sg", "ae", "sa", "eg")
+
+def amazon_host(text):
+    """The Amazon shop a card's text names, amazon.ca when it names none, or None for a name that only looks like one
+    (amazon.evil.com). The text is an agent's, and this fetch runs outside its sandbox, so the text never makes up the host."""
+    seen = [t.rstrip(".") for t in re.findall(r"(?i)(?<![\w-])amazon\.([a-z0-9.-]+)", text)]
+    return f"www.amazon.{seen[0].lower() if seen else 'ca'}" if all(t.lower() in AMAZON for t in seen) else None
+
+class SameHost(urllib.request.HTTPRedirectHandler):
+    """A shop page may send the reader on to another page of the same shop, and nowhere else."""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        n = urllib.parse.urlsplit(newurl)
+        if n.scheme != "https" or n.netloc.lower() != req.host.lower(): return None
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
 def late_warn(o):
     """A card not ordered yet with a need-by date and Amazon items gets a stderr line for each item
     whose earliest delivery falls after that date. A warning only: the card is written either way, and a page that
@@ -116,24 +149,25 @@ def late_warn(o):
         return
     text = " ".join([o.get("url") or ""] + [str(i) for i in o.get("items") or []])
     if o.get("state") not in ("drafted", "quoted", "waiting") or "amazon." not in text.lower(): return
-    tld = re.search(r"amazon\.([a-z.]+?)(?:/|$)", text)
-    today = dt.date.fromisoformat(env("ORDER_TODAY")) if env("ORDER_TODAY") else dt.date.today()
+    shop = amazon_host(text)
+    now = today()
     late, unread = [], []
     for asin in list(dict.fromkeys(re.findall(r"\b(B0[0-9A-Z]{8})\b", text)))[:12]:
         try:
             if env("ORDER_PAGES"):
                 body = (Path(env("ORDER_PAGES")) / f"{asin}.html").read_text(errors="replace")
             else:
-                req = urllib.request.Request(f"https://www.amazon.{tld.group(1) if tld else 'ca'}/dp/{asin}", headers={
+                if not shop: raise ValueError("not an Amazon shop")
+                req = urllib.request.Request(f"https://{shop}/dp/{asin}", headers={
                     "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130 Safari/537.36",
                     "Accept-Language": "en-CA,en;q=0.8"})
-                with urllib.request.urlopen(req, timeout=15) as r:
+                with urllib.request.build_opener(SameHost).open(req, timeout=15) as r:
                     raw = r.read(4_000_000)
                     if r.headers.get("Content-Encoding") == "gzip": raw = gzip.decompress(raw)
                     body = raw.decode("utf-8", "replace")
         except Exception:
             unread.append(asin); continue
-        e = arrival(body, today)
+        e = arrival(body, now)
         if e is None: unread.append(asin)
         elif e > nb: late.append(f"{asin} earliest {e.isoformat()}")
     if late:
@@ -145,7 +179,7 @@ def late_warn(o):
 def money(s):
     if str(s).strip().lower() == "unknown": return None   # a price nobody posted: the card shows no total, not $0.00
     m = re.fullmatch(r"\$?\s*(\d{1,7})(?:\.(\d{1,2}))?", str(s).strip())
-    if not m: die(f"--total must be an amount like 37.63, got {s!r}")
+    if not m: die(f"an amount like 37.63, got {s!r}")
     return int(m.group(1)) * 100 + int((m.group(2) or "0").ljust(2, "0"))
 
 def fmt(minor, cur): return f"{CURRENCIES.get(cur, cur.upper() + ' ')}{minor // 100:,}.{minor % 100:02d}"
@@ -211,8 +245,9 @@ def from_home(path):
 
 def buys():
     """id -> an hive buy record in a card's shape. While Link waits for an answer the button goes to Link's approve screen, else to the shop."""
-    st = {}
+    st, answered = {}, set()   # answered: an ask's own line (buy.py's "asking"), once Link gave the buy its id
     for e in events(BUYS):
+        if e.get("asked_from"): answered.add(e["asked_from"])
         b = st.setdefault(e["id"], {"f": {}, "history": [], "created": e.get("at")})
         b["f"].update({k: v for k, v in e.items() if k not in ("at", "ev")}); b["updated"] = e.get("at")
         s = BUY_STATE.get(str(e.get("status")))
@@ -220,16 +255,18 @@ def buys():
     out = {}
     for bid, b in st.items():
         f = b["f"]; status = str(f.get("status") or "")
-        if not f.get("merchant") or f.get("renewed_by") not in (None, "pending"): continue   # a stray event; or asked again: the new one shows
+        if bid in answered or f.get("refused") or not f.get("merchant") or f.get("renewed_by") not in (None, "pending"): continue   # a stray event; or asked again: the new one shows
         state = BUY_STATE.get(status, status)
         lines = f.get("lines") if isinstance(f.get("lines"), list) else []
         items = [str(l.get("name")) + (f" x{l['quantity']}" if str(l.get("quantity", 1)) != "1" else "") for l in lines if isinstance(l, dict) and l.get("name")]
         notes = [ENDINGS.get(status, "")]
+        if status == "check the order":
+            notes = [f"The order button was pressed, but nobody knows if the order went through. Look at the shop, then run {CMD} buy checked {bid} --ordered or --not-ordered in your terminal."]
         if f.get("charged") is not None and f.get("charged") != f.get("amount"):
             try: notes.append(f"Charged; {fmt(int(f.get('amount')), str(f.get('currency') or 'usd'))} was approved.")
             except (TypeError, ValueError): pass
         if f.get("test"): notes.append("Link test mode: no real money.")
-        via_link = state == "waiting" and on_link(f.get("approval_url"))
+        via_link = state == "waiting" and status != "check the order" and on_link(f.get("approval_url"))
         out[bid] = {"id": bid, "source": "buy", "shop": f.get("merchant"), "items": items or [f.get("item") or ""],
                     "amount": f.get("amount") if f.get("charged") is None else f.get("charged"), "currency": f.get("currency"), "why": f.get("why"),
                     "state": state, "url": f.get("approval_url") if via_link else f.get("url"), "receipt": from_home(f.get("receipt")),
@@ -250,20 +287,108 @@ def get(oid):
     if len(hits) == 1: return st[hits[0]]
     die(f"no order {oid!r} ({CMD} order list --all)")
 
+def today(): return dt.date.fromisoformat(env("ORDER_TODAY")) if env("ORDER_TODAY") else dt.date.today()
+
+def ended(o):
+    """Is there nothing left to do on this card? Its state says so, or its time has passed (LAPSE, LATE, SETTLED). An `hive buy` record
+    only ends by its state (Link expires a request itself), and an arrived card whose parts never went into stock stays open."""
+    state = o.get("state")
+    if state in OVER or o.get("test"): return True
+    if o.get("source") == "buy": return False
+    def days(day):
+        try: return (today() - day()).days
+        except (TypeError, ValueError): return 0
+    moved = days(lambda: dt.datetime.fromisoformat(str(o.get("updated"))).astimezone().date())
+    if state in UNPLACED: return moved > LAPSE or days(lambda: dt.date.fromisoformat(str(o.get("need_by")))) > LATE
+    if state == "arrived":
+        f = parts_file(o["id"])
+        return moved > SETTLED and not (f and f.is_file())
+    return False
+
+EXTRA = r"(?:sales )?(?:tax(?:es)?|shipping|delivery|duty|duties|hst|gst)"
+SHORT = re.compile(rf"\b(?:before|excluding|not including|without|plus) (?:any |the )?{EXTRA}\b(?:(?:, and |, or |, | and | or |/){EXTRA}\b)*", re.I)
+
+def short_of(o):
+    """What the order's own words say its amount leaves out ("before tax and shipping"), or "". A `hive buy` amount is what Link is asked for."""
+    if o.get("source") == "buy": return ""
+    m = SHORT.search(f"{o.get('why') or ''}\n{o.get('note') or ''}")
+    return m.group(0)[0].lower() + m.group(0)[1:] if m else ""
+
+def short_warn(o):
+    if o.get("amount") and short_of(o):
+        print(f'{o["id"]}: the card\'s price will read "{short_of(o)}": the shop will charge more than it. Better: pass the all-in --total, and a --why that no longer says so.', file=sys.stderr)
+
+def shops():
+    try: got = json.loads(MET.read_text())
+    except (OSError, ValueError): return {}
+    return {h: v for h, v in got.items() if isinstance(v, dict)} if isinstance(got, dict) else {}
+
+def shop_of(url):
+    """(host, what is known of it) for a card's link. A subdomain is its shop's; a refusal also counts at the shop's other countries
+    (digikey.ca for digikey.com), a "reached" doesn't: it was seen on that one site."""
+    try: host = (urllib.parse.urlsplit(str(url or "")).hostname or "").lower()
+    except ValueError: host = ""
+    known = shops()
+    for h in sorted(known, key=len, reverse=True):
+        if host == h or host.endswith("." + h): return host, known[h]
+    for h, v in known.items():
+        if not v.get("reached") and h.split(".")[0] in host.split(".")[:-1]: return host, v
+    return host, None
+
+def buy_module():
+    """buy.py beside this file, reading the same state dir: the caps and the month's spend are its to say."""
+    os.environ["HIVE_BUY_HOME"] = str(BUYS.parent)
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import buy
+    return buy
+
+def fit(o):
+    """Why `hive buy` can't take this order as it stands, every reason; [] when it fits. The same caps `hive buy ask` refuses on."""
+    why, amount, cur = [], o.get("amount"), str(o.get("currency") or "usd")
+    if not Path(__file__).resolve().with_name("buy.py").exists(): return [f"{CMD} buy isn't installed here"]
+    if not amount: why.append("no total on it")
+    else:
+        b = buy_module(); cap = min(b.LINK_MAX_MINOR, round(b.cap_usd() * 100)); month = round(b.month_cap_usd() * 100)
+        if amount > cap: why.append(f"over the {fmt(cap, cur)} cap a purchase")
+        elif b.month_spent() + amount > month: why.append(f"over what is left of this month's {fmt(month, cur)} cap")
+        if short_of(o): why.append(f"its price is {short_of(o)}, not all in")
+    host, seen = shop_of(o.get("url"))
+    if not seen: why.append(f"nobody has tried {host or 'the shop'} in the {CMD} buy record browser: load one page there with --dry, then {CMD} order shop")
+    elif not seen.get("reached"): why.append(f"the shop refuses the browser ({seen.get('said')}, {seen.get('at')}): the person pays there")
+    return why
+
+def fit_line(o):
+    why = fit(o)
+    return f"{CMD} buy: " + ("can't take it: " + "; ".join(why) if why else f"fits: ask for it with {CMD} buy ask instead of a hand-paid cart")
+
+def charged_of(o):
+    """What the person's card was charged against the card's total: "charged the same", "charged $39.10 ($1.50 more)"; "" when not known."""
+    try: paid = int(o["charged"])
+    except (KeyError, TypeError, ValueError): return ""
+    cur = str(o.get("currency") or "usd"); pcur = str(o.get("charged_currency") or cur)
+    try: gap = paid - int(o.get("amount")) if pcur == cur else None
+    except (TypeError, ValueError): gap = None
+    if gap == 0: return "charged the same"
+    return f"charged {fmt(paid, pcur)}" + ("" if gap is None else f" ({fmt(abs(gap), cur)} {'more' if gap > 0 else 'less'})")
+
 def card(o):
     """One card as the dashboard gets it. The link is checked again: the ledger is a file any agent can write."""
     cur = str(o.get("currency") or "usd")
     try: total = fmt(int(o.get("amount")), cur)
     except (TypeError, ValueError): total = ""
+    if total and short_of(o): total += " " + short_of(o)   # the price beside the shop's name must not read as what the card will be charged
+    if charged_of(o): total = ", ".join(x for x in (total, charged_of(o)) if x)
     url = str(o.get("url") or "")
     try:
         with contextlib.redirect_stderr(io.StringIO()): url = link(url) if url else ""   # a bad link is dropped quietly: `view`'s output is read by the page
     except SystemExit: url = ""
     items = o.get("items") if isinstance(o.get("items"), list) else []
-    state = str(o.get("state") or "")
+    state = str(o.get("state") or ""); over = ended(o)
+    words = "not ordered" if over and state in UNPLACED and not o.get("test") else WORDS.get(state, state or "unknown")
+    if o.get("test"): words = "test run"   # nothing was bought: "ordered" on a test reads as a purchase
     t = lambda k, n=200: str(o.get(k) or "")[:n]
     return {"id": o["id"], "shop": t("shop"), "items": [str(i)[:200] for i in items[:50]], "total": total, "why": t("why", 500),
-            "state": state, "state_words": WORDS.get(state, state or "unknown"), "url": url, "source": o.get("source") or "order",
+            "state": state, "state_words": words, "over": over, "url": url, "source": o.get("source") or "order",
             "host": (urllib.parse.urlsplit(url).hostname or "") if url else "", "tracking": t("tracking"), "receipt": t("receipt", 500), "need_by": t("need_by", 10),
             "note": t("note", 500), "thread": t("thread"), "agent": t("agent"), "created": o.get("created"), "updated": o.get("updated"),
             "history": [{"state": h["state"], "at": h["at"]} for h in o["history"][-20:]], "test": bool(o.get("test"))}
@@ -379,7 +504,8 @@ def cmd_new(a):
     if a.parts is not None:
         if a.state in ("arrived", "stocked"): die("--parts: add the card first, then move it to arrived")
         keep_parts(ev["id"], parts_text(a.parts))
-    record(ev); print(ev["id"])
+    record(ev); print(ev["id"]); short_warn(ev)
+    if ev["state"] in UNPLACED: print(fit_line(ev), file=sys.stderr)
     if ev.get("need_by"): late_warn(ev)
 
 def cmd_move(a):
@@ -387,21 +513,46 @@ def cmd_move(a):
     if o.get("source") == "buy": die(f"{o['id']} is an {CMD} buy record: its state follows {CMD} buy (done, cancel)")
     ev = {"id": o["id"], "state": a.state}
     if a.total is not None: ev["amount"] = money(a.total)
+    if a.charged is None and a.charged_currency: die("--charged-currency goes with --charged")
+    if a.charged is not None:
+        if a.state in UNPLACED: die(f"--charged: nothing is charged while a card is {a.state}; move it to ordered")
+        ev["charged"] = money(a.charged); ev["charged_currency"] = a.charged_currency or str(o.get("currency") or "usd")
     if a.url is not None: ev["url"] = link(a.url)
     if a.tracking is not None: ev["tracking"] = clean(a.tracking, "--tracking", 120)
     if a.receipt is not None: ev["receipt"] = receipt(a.receipt)
     if a.note is not None: ev["note"] = clean(a.note, "--note", 500)
+    if a.why is not None: ev["why"] = clean(a.why, "--why", 500)   # the card's own words went stale: same state, new text
     if a.need_by is not None: ev["need_by"] = need_by(a.need_by)
     if a.parts is not None: keep_parts(o["id"], parts_text(a.parts))
     record(ev)
     if a.state == "arrived": stock_it(o["id"])
     print(line(card(get(o["id"]))))
+    if a.total is not None or a.why is not None: short_warn(get(o["id"]))
     if a.need_by: late_warn(card(get(o["id"])))
+    if a.state == "ordered" and "charged" not in get(o["id"]):
+        print(f"{CMD} order: what was the card really charged? Read the receipt or ask the person, then: {CMD} order move {o['id']} ordered --charged X", file=sys.stderr)
 
 def cmd_list(a):
-    cs = [c for c in cards() if a.all or (c["state"] not in OVER and not c["test"])]   # a Link test-mode buy moved no money: finished, not open
+    cs = [c for c in cards() if a.all or not c["over"]]   # a Link test-mode buy moved no money: finished, not open
     if a.json: print(json.dumps(cs, ensure_ascii=False)); return
     print("\n".join(line(c) for c in cs) if cs else "no open orders" + ("" if a.all else " (--all shows finished ones)"))
+
+def cmd_fit(a):
+    """Read only: each order not placed yet (one with ID), and whether `hive buy` could take it."""
+    st = {a.id: get(a.id)} if a.id else orders()
+    todo = [o for o in st.values() if a.id or (o.get("state") in UNPLACED and (a.all or not ended(o)))]
+    if a.id and todo[0].get("source") == "buy": die(f"{todo[0]['id']} is an {CMD} buy record already")
+    for o in todo: print(f"{o['id']}  {card(o)['total'] or 'no total':>12}  {o.get('shop')}\n    {fit_line(o)}")
+    if not todo: print("no order is waiting")
+
+def cmd_shop(a):
+    host = clean(a.host, "HOST", 120).lower()
+    if not re.fullmatch(r"(?:[a-z0-9-]+\.)+[a-z]{2,}", host): die("HOST: the shop's own name, like digikey.ca")
+    host = host.removeprefix("www.")
+    known = {**shops(), host: {"reached": a.met == "reached", "said": clean(a.said, "WHAT-IT-SHOWED", 200), "at": today().isoformat()}}
+    MET.parent.mkdir(parents=True, exist_ok=True)
+    tmp = MET.with_name(f".{MET.name}.{os.getpid()}"); tmp.write_text(json.dumps(known, indent=1, ensure_ascii=False) + "\n"); os.replace(tmp, MET)
+    print(f"{host}: {a.met}, {today()}")
 
 def cmd_show(a): print(json.dumps(card(get(a.id)), indent=1, ensure_ascii=False))
 
@@ -421,9 +572,12 @@ def main(argv=None):
     n.add_argument("--state", choices=list(STATES)); n.set_defaults(fn=cmd_new)
     m = sp.add_parser("move")
     m.add_argument("id"); m.add_argument("state", choices=list(STATES))
-    for f in ("--total", "--url", "--tracking", "--receipt", "--note", "--parts", "--need-by"): m.add_argument(f)
+    for f in ("--total", "--charged", "--url", "--tracking", "--receipt", "--note", "--why", "--parts", "--need-by"): m.add_argument(f)
+    m.add_argument("--charged-currency", choices=list(CURRENCIES))
     m.set_defaults(fn=cmd_move)
     l = sp.add_parser("list"); l.add_argument("--all", action="store_true"); l.add_argument("--json", action="store_true"); l.set_defaults(fn=cmd_list)
+    f = sp.add_parser("fit"); f.add_argument("id", nargs="?"); f.add_argument("--all", action="store_true"); f.set_defaults(fn=cmd_fit)
+    k = sp.add_parser("shop"); k.add_argument("host"); k.add_argument("met", choices=["reached", "refused"]); k.add_argument("said"); k.set_defaults(fn=cmd_shop)
     s = sp.add_parser("show"); s.add_argument("id"); s.set_defaults(fn=cmd_show)
     v = sp.add_parser("view"); v.add_argument("--json", action="store_true"); v.set_defaults(fn=cmd_view)
     a = ap.parse_args(argv)

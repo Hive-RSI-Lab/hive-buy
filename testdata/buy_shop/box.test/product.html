@@ -1,0 +1,14 @@
+<!doctype html><html><head><title>Box Parts: a part</title><style>body{font:20px sans-serif;margin:30px} input{font:22px monospace;padding:6px}</style></head>
+<body><h1 id="name"></h1><p>In stock. $4.25 each</p>
+<label>Quantity <input id="qty" type="number" value="1"></label> <button id="add">Add to cart</button> <p id="added" hidden>In your cart</p>
+<script>
+// a stub shop for test_buy_box.py. ?v=MODE is how it misbehaves at the checkout (checkout.html reads it), ?port= a listener on this machine
+const q = new URLSearchParams(location.search), id = q.get('id');
+if (q.get('v')) localStorage.v = q.get('v');
+if (q.get('port')) localStorage.port = q.get('port');
+document.getElementById('name').textContent = 'Terminal block ' + id;
+document.getElementById('add').onclick = () => {
+  const cart = JSON.parse(localStorage.cart || '[]'); cart.push({ id, qty: +document.getElementById('qty').value });
+  localStorage.cart = JSON.stringify(cart); document.getElementById('added').hidden = false;
+};
+</script></body></html>

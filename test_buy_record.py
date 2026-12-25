@@ -4,7 +4,8 @@ iframe included), the recording is OCR'd and a frame with a card number deletes 
 approved total, a goto off the merchant or a literal card number in the steps is refused before Chrome starts, and the card number and
 CVC never reach the terminal. The refusals, the OCR and total-matching rules and `hive buy record`'s own checks run everywhere in seconds;
 the live part (Chrome, ffmpeg, tesseract, about 3 min, six browsers at a time: run it under `heavy timeout 300`) runs only where playwright-core is already
-installed (~/.cache/hive-buy-node, HIVE_BUY_NODE) and prints `skip live` elsewhere, such as postland's no-network sandbox."""
+installed (~/.cache/hive-buy-node, HIVE_BUY_NODE) and prints `skip live` elsewhere, such as postland's no-network sandbox.
+While working on one part, name it (`test_buy_record.py refused`): only the rules and that part run, in about 1.5 GB, and it ends "ok, only: ...", never a plain ok."""
 import json, os, re, shutil, subprocess, sys, tempfile, time
 from pathlib import Path
 
@@ -24,17 +25,17 @@ CSTEPS = [{"goto": "https://checkout.test/contact.html"}, {"fill": "#email", "va
           {"click": "#next"}, {"wait": 300}, {"shot": "side"}]
 def private(o): return [v for v in ("jane", "Tester", "Mission", "555 0123", "555-0123", "5550123") if v.lower() in o.lower()]
 
-def rec(*a, code=0):
-    p = subprocess.run(["node", str(CORE / "buy_record.mjs"), *a], env=ENV, capture_output=True, text=True, timeout=240)
+def rec(*a, code=0, env=None):
+    p = subprocess.run(["node", str(CORE / "buy_record.mjs"), *a], env={**ENV, **(env or {})}, capture_output=True, text=True, timeout=240)
     o = p.stdout + p.stderr
     assert p.returncode == code, f"{a[:1]}: exit {p.returncode}, wanted {code}\n{o}"
     assert CARD not in o and " ".join([CARD[i:i + 4] for i in range(0, 16, 4)]) not in o and f'"{CVC}"' not in o and f"={CVC}" not in o, "card reached the terminal"
     return o
 def steps(name, l): f = tmp / f"{name}.json"; f.write_text(json.dumps(l)); return str(f)
 def res_of(o): return json.loads([l for l in o.splitlines() if l.startswith("{")][-1])
-def dryrun(name, l, *a, code=0, max_total="37.63"):
+def dryrun(name, l, *a, code=0, max_total="37.63", env=None):
     return rec("run", "--dry", "--steps", steps(name, l), *a, "--out", str(tmp / name), "--allow-host", "checkout.test",
-               *(["--max-total", max_total] if max_total else []), code=code)
+               *(["--max-total", max_total] if max_total else []), code=code, env=env)
 # --session: a 0600 list of cookies; another site's cookie is dropped; it needs --contact
 SESSION = [{"name": "sid", "value": "ok", "domain": "checkout.test", "path": "/"}, {"name": "ad", "value": "x", "domain": ".ads.example", "path": "/"}]
 sessf = tmp / "session.json"; sessf.write_text(json.dumps(SESSION)); sessf.chmod(0o600)
@@ -71,6 +72,17 @@ for bad, why in [([{"goto": "https://evil.example/"}], "approved merchant"), ([{
     out, o = run("refused", bad, code=2); assert why in o, o; assert not out.exists(), "a refused run must not start"
 
 # --- the rules themselves, no browser ---
+# --- a shop that turns the browser away: named by its answer or its words, never on a normal page that only mentions one ---
+LONG = "Resistor kit, 600 pieces. " * 150
+WALLS = [[403, "Access Denied", "Access Denied\nYou don't have permission to access this page.", "answered 403, a refusal page"], [403, "", "", "refused this browser (answered 403)"],
+         [429, "Shop", "Slow down", "answered 429"], [200, "", "Access to this page has been denied", "(a refusal page)"], [200, "Just a moment...", "shop.test", "(a refusal page)"],
+         [200, "shop.test", "Performing security verification\nThis page is displayed while the website verifies you are not a bot.", "(a bot check)"],
+         [200, "", "Verify you are human", "(a bot check)"], [404, "Not found", "", "no page at this address (answered 404)"],
+         [200, "Checkout", "Total $37.63\nPlace order", None], [0, "Checkout", "Total $37.63", None], [304, "Cart", "Cart (2)", None], [200, "Help", "If you see access denied, sign in again", None],
+         [200, "Kit", LONG + "\nAccess denied\n", None], [200, "Badge", "Door reader with an access denied tone\nAdd to cart", None]]
+w = subprocess.run(["node", "--input-type=module", "-e", f"import {{ refusal }} from {json.dumps(str(CORE / 'buy_record.mjs'))}; console.log(JSON.stringify({json.dumps(WALLS)}.map((x) => refusal(x[0], x[1], x[2]))));"],
+                   capture_output=True, text=True); assert w.returncode == 0, w.stderr
+for (st, ti, tx, want), got in zip(WALLS, json.loads(w.stdout), strict=True): assert (got is None) if want is None else (got and want in got), (st, ti, tx[:40], want, got)
 u = subprocess.run(["node", "--input-type=module", "-e", f"""
 import * as m from {json.dumps((CORE / "buy_record.mjs").as_uri())};
 const ok = (c, w) => {{ if (!c) {{ console.error('FAIL ' + w); process.exitCode = 1; }} }};
@@ -88,8 +100,12 @@ ok(m.leaks('Card 4242 4242 4242 4242'), 'spaced 4242'); ok(m.leaks('5555-5555-55
 ok(m.leaks('x 424242424242 y', {{number: '4242424242424242'}}), '12 digits of this card');
 ok(!m.leaks('Order 55120 total $37.63 card ending 4242 phone 415 555 0100'), 'a receipt'); ok(!m.leaks('Tracking 1Z999AA10123456784'), 'tracking');
 ok(!m.leaks('1234 5678 9012 3456'), 'not Luhn');
+for (const x of ['1234 1234 1234 1238', '1234 1204 1234 1234', '1294 1234 1234 1234', '1234 1234 1234 1234', '1234 1234 12734 1236', '1734 1234 12734 1235', '1234 1234 134 1237']) ok(!m.leaks('Card number\\n' + x + '\\nMM / YY'), 'an empty card field\\'s hint, misread: ' + x);
+ok(m.leaks('1234 1234 1234 1294', {{number: '1234123412341294'}}), 'this card is caught even when it looks like the hint');
 ok(!m.leaks('Email address *\\ne000000000000006080\\nOrder number'), 'a masked field read as zeros'); ok(m.leaks('0 4242 4242 4242 4242'), 'a zero before a card');
 ok(!m.leaks('Email address *\\n0200000000060000060\\nOrder number'), 'a masked field read as 02 then mostly zeros'); ok(m.leaks('4000 0566 5566 5556'), 'a card with a few zeros');
+for (const x of ['Place order', 'PLACE YOUR ORDER', 'Submit Order', 'Complete purchase', 'Confirm and pay', 'Buy now', 'Pay now', 'Pay', 'Pay $37.63', 'Pay with Link', 'Order with obligation to pay', 'Confirm and book', 'Complete checkout', 'Jetzt kaufen', 'Zahlungspflichtig bestellen']) ok(m.ORDER.test(x), 'an order button: ' + x);
+for (const x of ['Continue', 'Continue to payment', 'Proceed to checkout', 'Secure Checkout', 'Order summary', 'Payment method', 'Add to cart', 'Pay with card', 'Track your order', 'Edit order', 'Apply', 'Save payment details']) ok(!m.ORDER.test(x), 'not an order button: ' + x);
 ok(m.shows('Total $37.63', '37.63') && m.shows('Total: 1,037.63 USD', '1037.63') && m.shows('Total 37,63 EUR', '37.63'), 'shows');
 ok(!m.shows('Total $137.63', '37.63') && !m.shows('Total $37.639', '37.63') && !m.shows('Total $41.00', '37.63'), 'shows a longer number');
 ok(m.hostOK('https://www.checkout.test/x', 'checkout.test') && m.hostOK('https://pay.checkout.test/', 'www.checkout.test'), 'subdomains');
@@ -259,11 +275,13 @@ def live():
         assert '"stopped": null' in o.replace('"stopped":null', '"stopped": null') and json.loads((out / "card-used.json").read_text())["placed"], o
         # --- no order button: stop with nothing pressed, keep the clean recording, say to cancel the (used) card ---
         out, o = run("nobutton", FILL + [{"place": "text=Submit Order"}, {"shot": "after"}], code=4)
-        assert "is not on the page" in o and "hive buy cancel" in o and "nothing pressed" in o, o
+        assert "is not on the page" in o and "hive buy cancel" in o and "order was not placed" in o, o
         assert (out / "checkout.webm").stat().st_size > 10000 and not (out / "after.png").exists(), "the recording is kept; no step after the stop"
         assert '"card_number_seen": false' in o.replace('"card_number_seen":false', '"card_number_seen": false'), o
         assert not json.loads((out / "card-used.json").read_text()).get("placed"), "a button never found is never marked pressed"
         assert "Order placed" not in ocr(out / "filled.png")
+
+    def noconf():
         # --- the button pressed but no confirmation: the run says the order may be placed and not to cancel ---
         out, o = run("noconf", FILL + [{"place": "#place"}, {"waitFor": "text=Thank you for shopping"}], code=4)
         assert "WAS pressed" in o and "do not cancel" in o and (out / "checkout.webm").exists(), o
@@ -272,6 +290,42 @@ def live():
                 "--allow-host", "checkout.test", "--max-total", "37.63")
         pc = json.loads([l for l in o.splitlines() if l.startswith("{")][-1])["place_check"]
         assert pc["would_press"] is False and pc["button_found"] is False and "not on the page" in pc["why"], pc
+
+    def pressing():
+        # --- the ledger's line is written before the press; a ledger that can't be written stops it with nothing pressed ---
+        led = tmp / "pressing.jsonl"; led.write_text(""); shut = tmp / "nodir" / "buys.jsonl"
+        def go(name, l, ledger, code, top="37.63"):
+            out = tmp / name
+            return out, rec("run", "--steps", steps(name, confirmed(l)), "--card", str(cardf), "--out", str(out), "--allow-host", "checkout.test", "--max-total", top,
+                            "--ledger", str(ledger), "--buy-id", "lsrq_p", code=code)
+        go("pressno", FILL + [{"place": "text=Submit Order"}], led, 4); assert led.read_text() == "", "no button, no line"
+        out, o = go("pressyes", FILL + [{"place": "#place"}], led, 0); l = [json.loads(x) for x in led.read_text().splitlines()]
+        assert len(l) == 1 and (l[0]["ev"], l[0]["id"], l[0]["status"]) == ("pressing", "lsrq_p", "ordered, not confirmed") and l[0]["at"].endswith("+00:00"), l
+        out, o = go("pressshut", FILL + [{"place": "#place"}], shut, 4)
+        assert "ledger could not be written" in o and "nothing pressed" in o and not json.loads((out / "card-used.json").read_text()).get("placed"), o
+        led.write_text('{"torn'); go("presstorn", FILL + [{"place": "#place"}], led, 0); l = led.read_text().splitlines(); assert l[0] == '{"torn' and json.loads(l[1])["ev"] == "pressing", l
+        # --- pressed after the card and no order button after it: the order may be in. The button still there: it isn't ---
+        used = lambda out: json.loads((out / "card-used.json").read_text())
+        out, o = go("clickgone", FILL + [{"press": "Tab"}, {"place": "text=Submit Order"}], led, 4); u = used(out)
+        assert u["after"] == 2 and not u["at_button"] and "may have ordered" in o and "was not placed" not in o, (u, o)
+        out, o = go("clickthere", FILL + [{"press": "Tab"}, {"place": "#place"}], led, 4, "40.00"); assert used(out)["at_button"] and not used(out).get("placed"), o
+        for i, x in enumerate(({"press": "Enter", "on": "#zip"}, {"click": "text=Place order"})):   # a press that may be the order button itself
+            out, o = go(f"unsure{i}", FILL + [x, {"place": "#place"}], led, 4, "40.00"); assert used(out)["unsure"] and not used(out)["at_button"], (x, o)
+        # the order button already shows: a click on its wrapper or on a second button, or a typed newline, may have ordered it
+        cc = lambda h: [{"goto": "https://checkout.test/buttons.html" + h}, {"type": "#cc", "value": "$card.number"}]
+        for i, x in enumerate(({"click": "#wrap"}, {"click": "#second"}, {"type": "#zip", "value": "10001\n"})):
+            out, o = go(f"maybe{i}", cc("#all") + [x, {"place": "#place"}], led, 4, "40.00"); u = used(out)
+            assert u["unsure"] and not u["at_button"] and "may have ordered" in o and "was not placed" not in o, (x, u, o)
+        # the button only showed up after the last press: that press can't have ordered it
+        out, o = go("stepthere", cc("#step") + [{"click": "#go"}, {"place": "#place"}], led, 4, "40.00"); u = used(out)
+        assert u["at_button"] and not u.get("unsure") and "was not placed" in o and "may have ordered" not in o, (u, o)
+        # its own time limit: the run ends and leaves nothing unscanned behind
+        t = time.time(); out = tmp / "limit"
+        o = rec("run", "--steps", steps("limit", confirmed(FILL + [{"wait": 30000}, {"place": "#place"}])), "--card", str(cardf), "--out", str(out), "--allow-host", "checkout.test",
+                "--max-total", "37.63", "--ledger", str(led), "--buy-id", "lsrq_p", "--limit", "8", code=1)
+        assert time.time() - t < 28 and "killed" in o and not list(out.glob(".stage-*")) and not (out / "checkout.webm").exists(), o
+        out, o = go("onlytyped", FILL + [{"place": "text=Submit Order"}], led, 4); assert used(out)["at_button"] and "was not placed" in o, o
+        assert "go together" in rec("run", "--steps", steps("half", []), "--card", str(cardf), "--out", str(tmp / "half"), "--allow-host", "checkout.test", "--max-total", "1", "--ledger", str(led), code=2)
 
     def mask():
         # --- a page that echoes the number as text: the echoed line is masked too ---
@@ -397,6 +451,53 @@ def live():
         o = dryrun("stockbad", {"stock_in": [".item:has-text("], "steps": [{"goto": "https://checkout.test/session.html"}]}, max_total=None, code=2)
         assert "stock_in has a selector" in o and not (tmp / "stockbad" / "checkout.webm").exists(), o
 
+    def refused():
+        # --- a refused page and a bot check stop at the goto, named, before the next step; a normal page goes on ---
+        L = lambda url: [{"goto": "https://checkout.test/" + url}, {"shot": "landed"}]
+        for name, url, want in (("ref403", "refused.html?status=403", "the shop refused this browser (answered 403, a refusal page)"),
+                                ("refbot", "botcheck.html", "the shop refused this browser (a bot check)"), ("ref404", "nothing-here.html", "the shop has no page at this address (answered 404)")):
+            r = res_of(dryrun(name, L(url), code=4)); assert want in r["stopped"] and "stopped at step 1" in r["stopped"] and not r["shots"], r
+            assert not (tmp / name / "landed.png").exists() and (tmp / name / "checkout.webm").is_file(), name
+        r = res_of(dryrun("refnone", L("index.html"))); assert r["stopped"] is None and (tmp / "refnone" / "landed.png").is_file(), r
+    def refused2():
+        out, o = run("refreal", [{"goto": "https://checkout.test/botcheck.html"}] + FILL[1:], code=4)   # a real run: the card is never typed
+        assert "the shop refused this browser (a bot check)" in o and "step 2" not in o and not (out / "card-used.json").exists(), o
+        # refused after the order button: the order may be placed, so never "cancel"
+        out, o = run("reflate", FILL + [{"place": "#place"}, {"goto": "https://checkout.test/refused.html"}, {"shot": "after"}], code=4)
+        assert "the shop refused this browser (a refusal page)" in o and "WAS pressed" in o and "do not cancel" in o and not (out / "after.png").exists(), o
+    def unread():
+        # --- a frame tesseract can't read is read once more: read then, the recording is kept; failing twice deletes it ---
+        real = shutil.which("tesseract")
+        def reader(name, body):  # a stand-in tesseract first on the PATH
+            d = tmp / name; (d / "seen").mkdir(parents=True); f = d / "tesseract"
+            f.write_text(f"#!/bin/sh\nbad() {{ echo 'no memory for the page' >&2; exit 1; }}\n{body.replace('SEEN', str(d / 'seen'))}\nexec {real} \"$@\"\n"); f.chmod(0o755)
+            return {"PATH": f"{d}:{os.environ['PATH']}"}
+        once = reader("rd1", 'mkdir "SEEN/$(echo "$1" | tr / _)" 2>/dev/null && bad')   # every frame's first read fails
+        never = reader("rd2", 'case "$1" in */a0.png) bad;; esac')                      # one frame never reads
+        L = [{"goto": "https://checkout.test/"}, {"shot": "landed"}]
+        r = res_of(dryrun("un1", L, env=once)); assert r["frames_reread"] >= 4 and "exit 1: no memory for the page" in r["reread_why"], r
+        assert (tmp / "un1" / "checkout.webm").is_file() and (tmp / "un1" / "landed.png").is_file() and r["card_number_seen"] is False, r
+        o = dryrun("un2", L, code=1, env=never); assert "twice (exit 1: no memory for the page; then exit 1" in o and "is deleted" in o, o
+        assert not list((tmp / "un2").rglob("*.webm")) and not list((tmp / "un2").rglob("*.png")), "an unread frame's recording must go"
+        # the second read still looks for a card number, and a reader that isn't there says so
+        leak = tmp / "unleak.png"; h = tmp / "unleak.html"; h.write_text('<body style="font:22px sans-serif;margin:30px">Card 4242 4242 4242 4242</body>')
+        subprocess.run(["/usr/bin/google-chrome", "--headless", "--disable-gpu", "--no-sandbox", f"--user-data-dir={tmp / 'chrome-un'}",
+                        "--window-size=1100,400", f"--screenshot={leak}", h.as_uri()], capture_output=True, timeout=120)
+        r = json.loads(rec("scan", str(leak), code=3, env=once)); assert r["card_number_seen"] is True and r["frames_reread"] == 2, r
+        bare = tmp / "bare"; bare.mkdir()
+        for x in ("node", "ffmpeg"): (bare / x).symlink_to(shutil.which(x))
+        assert "tesseract isn't installed" in rec("scan", str(leak), code=1, env={"PATH": str(bare)})
+    def tall():
+        # --- a full-page shot taller than tesseract takes once scaled 3x (10922 px) is read in strips, and a number on a cut is still seen ---
+        card = tmp / "tcard.png"; h = tmp / "tcard.html"; h.write_text('<body style="font:22px sans-serif;margin:30px">Card 4242 4242 4242 4242</body>')
+        subprocess.run(["/usr/bin/google-chrome", "--headless", "--disable-gpu", "--no-sandbox", f"--user-data-dir={tmp / 'chrome-tall'}",
+                        "--window-size=1100,400", f"--screenshot={card}", h.as_uri()], capture_output=True, timeout=120)
+        def page(name, vf):
+            f = tmp / f"{name}.png"; subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(card), "-vf", vf, "-frames:v", "1", str(f)], check=True); return str(f)
+        blank = "crop=iw:200:0:200,"  # the part of the picture under the number
+        r = json.loads(rec("scan", page("tblank", blank + "pad=iw:12000:0:0:white"))); assert r["card_number_seen"] is False and r["frames_scanned"] == 16, r
+        for y in (957, 11600):  # the number's line lies across the first strip's lower edge; and near the page's end
+            r = json.loads(rec("scan", page(f"tcard{y}", f"pad=iw:12000:0:{y}:white"), code=3)); assert r["card_number_seen"] is True, (y, r)
     def guards():
         # --- the payment page: a saved card or a balance stops (a dry run too); a clean one passes ---
         W = lambda h, mode="empty": [{"goto": f"https://checkout.test/wallet.html#{h}"}, {"wait": 200}, {"wallet": mode}, {"place": "#place"}]
@@ -405,6 +506,64 @@ def live():
         assert "balance of 12.50" in dryrun("wbal", W("balance"), code=4)
         assert "no balance line" in dryrun("wnobal", W("nobal"), code=4)
         dryrun("wnobal2", W("nobal", "no-card"))
+
+    # --- a dry run never presses an order button, whatever step names it (a real order would leave for other.test) ---
+    OP = "https://checkout.test/order-press.html"
+    def held(name, h, *l, why="the order button", out=None):
+        o = dryrun("op" + name, [{"goto": OP + h}, *l], max_total=None, code=4)
+        assert why in o and "a dry run never presses it" in o and "now at other.test" not in o, o
+
+    def orderpress():
+        held("click", "", {"click": "#place"}, why="step 2 would press the order button (Place order)")
+        held("div", "#div", {"click": "#in"}, why="(Pay now)")
+        held("icon", "#icon", {"click": "#in"}, why="(Complete purchase)")
+        held("frame", "#frame", {"click": "#b", "in": "#fr"}, why="(Jetzt kaufen)")
+        held("shadow", "#shadow", {"click": "#host >> #b"}, why="(Place your order)")
+        held("plain", "#plain", {"click": "#b"}, {"place": "#b"}, why="the one the place step names")  # a wordless one the steps name themselves
+
+    def orderpress2():
+        held("enter", "", {"press": "Enter", "on": "#zip"}, why="a key with the order button (Place order) on the page")
+        held("line", "", {"type": "#zip", "value": "94158\n"}, why="a key with the order button")
+        held("space", "#frame", {"press": "Space"}, why="(Jetzt kaufen)")  # in any frame
+        held("csp", "#csp", {"press": "Enter", "on": "#zip"}, why="a key with the order button")
+
+    def orderpress3():  # what the step's own look can't see is held back on its way to the page
+        gone = "held back before the page got it"
+        held("wrap", "#wrap", {"click": "#wrap"}, why=gone)
+        held("swap", "#swap", {"click": "#b"}, why=gone)
+        held("down", "#down", {"click": "#b"}, why=gone)
+        held("script", "#script", {"click": "#b"}, why=gone)
+
+    def orderpress5():  # the words of a real button, however it puts them
+        from urllib.parse import quote
+        for i, w in enumerate(("Buy for $37.63", "Pay - $37.63", "Place orders")): held(f"say{i}", "#say=" + quote(w), {"click": "#b"}, why=f"({w})")
+        held("slide", "#slide", {"click": "#b"}, why="(Slide to pay)")
+        held("small", "#small", {"click": "#b"}, why="the order button (Place order")
+        held("range", "#range", {"press": "ArrowRight", "on": "#b"}, why="(Slide to pay)")
+
+    def orderpress6():  # a wordless order button is the place step's, whatever way that step finds it
+        P, own = {"place": "text=Next"}, "the one the place step names"
+        held("textsel", "#bland", {"click": "#b"}, P, why=own)
+        held("around", "#bland", {"click": "#lone"}, P, why=own)
+        held("hastext", "#bland", {"press": "Enter", "on": "#b"}, {"place": 'button:has-text("Next")'}, why=own)
+        held("infr", "#inframe", {"click": "#b", "in": "#fr"}, {"place": "text=Next", "in": "#fr"}, why=own)
+        held("redraw", "#redraw", {"click": "#go"}, P, why="held back before the page got it")  # pressed by the page's own script, on a new copy
+
+    def orderpress7():  # keys: only the ones that move, delete or type a character, and text only into a text field
+        key = "a key with the order button"
+        for i, k in enumerate(("\n", "\r", "Control+Enter", "NumpadEnter", " ", "Alt+p")): held(f"key{i}", "", {"press": k, "on": "#zip"}, why=key)
+        held("keysh", "#shadow", {"press": "Enter", "on": "#zip"}, why=key)
+        held("keydiv", "#div", {"press": "Enter", "on": "#zip"}, why=key)
+        o = dryrun("opfield", [{"goto": OP + "#bland"}, {"type": "#b", "value": "a b"}, {"place": "text=Next"}], max_total=None, code=4); assert "isn't a text field" in o and "other.test" not in o, o
+        held("focus", "#focus", {"type": "#q", "value": "a b"}, {"place": "text=Next"}, why="held back before the page got it")  # the page moves the focus while it types
+
+    def orderpress4():  # the ordinary steps of a checkout still go through, up to the place step
+        r = res_of(dryrun("opok", [{"goto": OP}, {"type": "#zip", "value": "94158"}, {"press": "Tab", "on": "#zip"}, {"click": "text=Pay with card"}, {"check": "#terms"}, {"uncheck": "#terms"},
+                                   {"click": "#agree"}, {"click": "#sum"}, {"click": "#next"}, {"place": "#place"}]))
+        assert r["place_check"]["would_press"] is True, r
+        out, o = run("opreal", [{"goto": OP}, {"click": "#next"}, {"place": "#place"}], code=6); assert "the page went to other.test" in o, o  # a real run presses it as before
+
+    def savebox():
         # --- never tick save-card, never top up: the element's own words stop it; a ticked box stops place ---
         o = dryrun("sv1", [{"goto": "https://checkout.test/savebox.html"}, {"check": "#keep"}], code=4); assert "save-card box" in o, o
         o = dryrun("sv2", [{"goto": "https://checkout.test/savebox.html"}, {"click": "#b1"}], code=4); assert "adding balance" in o, o
@@ -413,19 +572,26 @@ def live():
         assert "a save-card box is ticked before step 2" in o, o
         o = dryrun("sv11", [{"goto": "https://checkout.test/savebox.html#fill"}, {"fill": "#email", "value": "a@example.com"}, {"check": "#terms"}], code=4)
         assert "a save-card box is ticked before step 3" in o, o  # ticked by a fill, like Link's save-my-info
+
+    def savebox2():
+        S2 = "https://checkout.test/savebox2.html"
         r = res_of(dryrun("sv3b", [{"goto": "https://checkout.test/savebox.html#ticked"}, {"place": "#place"}]))
         assert r["place_check"]["would_press"] is False and r["place_check"]["save_card_ticked"] is True and "save-card" in r["place_check"]["why"], r
         r = res_of(dryrun("sv4", [{"goto": "https://checkout.test/savebox.html#ticked"}, {"uncheck": "#keep"}, {"place": "#place"}]))
         assert r["place_check"]["would_press"] is True and r["place_check"]["save_card_ticked"] is False, r
-        S2 = "https://checkout.test/savebox2.html"
         o = dryrun("sv6", [{"goto": S2}, {"check": "#link"}], code=4); assert "save-card box" in o, o  # aria-labelledby: Link's wording
         o = dryrun("sv7", [{"goto": S2}, {"select": "#sv", "value": "keep"}], code=4); assert "Nothing" in o, o
+
+    def savebox3():
+        S2 = "https://checkout.test/savebox2.html"
         o = dryrun("sv8", [{"goto": S2}, {"click": "#opts"}, {"click": "#next"}], code=4); assert "left a save-card box ticked" in o, o  # a hidden box a press ticked
         r = res_of(dryrun("sv9", [{"goto": S2}, {"click": "#next"}, {"place": "#place"}]))  # a class toggle turned on: the place check refuses it
         assert r["place_check"]["would_press"] is False and r["place_check"]["save_card_ticked"] is True, r
         o = dryrun("sv10", [{"goto": S2}, {"click": "#tog"}, {"click": "#next"}], code=4); assert "step 2 left a save-card box ticked" in o, o  # a wordless toggle, read by its row
         out, o = run("sv5", [{"goto": "https://checkout.test/savebox.html#ticked"}, {"place": "#place"}], code=4)
         assert "save-card box is ticked" in o and "WAS pressed" not in o, o
+
+    def cents():
         # --- a total a cent off stops the run with nothing pressed ---
         out, o = run("cent", [{"goto": "https://checkout.test/"}, {"place": "#place", "total": "37.62"}, {"shot": "after"}], max_total="37.62", code=4)
         assert "37.63" in o and not (out / "after.png").exists(), o
@@ -434,11 +600,15 @@ def live():
         # --- a dry place with no --max-total reads the totals only: the amount to ask Link for ---
         r = res_of(dryrun("dnomax", FILL + [{"place": "#place"}], max_total=None))
         assert r["place_check"]["would_press"] is None and r["place_check"]["totals"] == ["37.63"] and r["place_check"]["three_ds_text"] is False, r
+
+    def tds():
         # --- 3-D Secure after the order button: exit 6, the person's step, the recording kept ---
         for name, h in (("tds", ""), ("tdsf", "#frame")):
             out, o = run(name, [{"goto": f"https://checkout.test/3ds.html{h}"}, {"place": "#place"}], code=6)
             assert "the person's step" in o and "WAS pressed" not in o and (out / "checkout.webm").exists(), o
         out, o = run("tdsaway", [{"goto": "https://checkout.test/3ds.html#away"}, {"place": "#place"}], code=6); assert "the page went to acs.test" in o, o
+
+    def tds2():
         out, o = run("tdsnew", [{"goto": "https://checkout.test/3ds.html#newframe"}, {"place": "#place"}], code=6); assert "a frame from pay.test showed" in o, o
         o = rec("run", "--steps", steps("noconfirm", [{"goto": "https://checkout.test/"}, {"place": "#place"}]), "--card", str(cardf), "--out", str(tmp / "noconfirm"),
                 "--allow-host", "checkout.test", "--max-total", "37.63", code=2); assert "needs a waitFor or expect after place" in o, o
@@ -478,14 +648,20 @@ def live():
         r = json.loads(rec("scan", png("mtleak", page.replace("<p>Order number</p>", "<p>Card 4242 4242 4242 4242</p>")), code=3))
         assert r["card_number_seen"] is True, r
 
-    # independent cases, a few browsers at a time (one after another this takes about 6 min)
+    # independent cases, a few browsers at a time (one after another this takes about 6 min). For a small memory limit: BUY_TEST_JOBS=1
+    # and a few parts named on the command line; the part "after" is everything below live()
     from concurrent.futures import ThreadPoolExecutor
-    with ThreadPoolExecutor(6) as ex:
-        for f in [ex.submit(t) for t in (whole, totals, totals2, button, mask, hosts, scans, dry, contact, session, guards)]: f.result()
+    with ThreadPoolExecutor(int(os.environ.get("BUY_TEST_JOBS") or 6)) as ex:
+        parts = (whole, totals, totals2, button, pressing, mask, hosts, scans, dry, contact, session, noconf, refused, refused2, unread, tall,
+                 guards, savebox, savebox2, savebox3, cents, tds, tds2, orderpress, orderpress2, orderpress3, orderpress4, orderpress5, orderpress6, orderpress7); only = sys.argv[1:]
+        assert not set(only) - {t.__name__ for t in parts}, f"parts: {' '.join(t.__name__ for t in parts)}"
+        for f in [ex.submit(t) for t in parts if not only or t.__name__ in only]: f.result()
 
 
-if LIVE: live()
+if sys.argv[1:] == ["after"]: pass
+elif LIVE: live()
 else: print("skip live: playwright-core isn't installed here (or Chrome, ffmpeg or tesseract is missing)")
+if sys.argv[1:] not in ([], ["after"]): shutil.rmtree(tmp, ignore_errors=True); print("ok, only:", *sys.argv[1:]) if LIVE else None; sys.exit(0 if LIVE else 1)
 
 # --- through hive buy: an approved buy at checkout.test is recorded under its own 0700 dir ---
 st = tmp / "h2"; fake = tmp / "fake"; fake.mkdir(); stub = tmp / "h2stub"; stub.write_text("#!/bin/sh\ncat >/dev/null\necho posted\n"); stub.chmod(0o755)

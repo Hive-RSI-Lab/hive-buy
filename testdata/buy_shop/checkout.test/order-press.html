@@ -1,0 +1,32 @@
+<!doctype html><html><head><title>Dummy checkout</title><script>if (location.hash === '#csp') document.write('<meta http-equiv="Content-Security-Policy" content="script-src \'unsafe-inline\'">')</script>
+<style>body{font:20px sans-serif;margin:30px} #wrap,#lone{padding:20px;border:1px solid #888;width:500px;text-align:center}</style></head>
+<body><h1>Dummy checkout: every way to an order button (test fixture)</h1><p>Total <b>$37.63</b></p>
+<form id="f" onsubmit="ordered(event)"><label>Zip <input id="zip"></label>
+<label><input type="radio" name="pay" id="card"> Pay with card</label> <label id="agree"><input type="checkbox" id="terms"> By placing your order you agree to the terms</label>
+<a id="sum" href="#sum">Order summary</a> <button type="button" id="next">Continue to payment</button></form>
+<div id="spot"></div>
+<script>
+// an order here leaves the shop, which the recorder prints as "now at other.test"
+function ordered(e) { if (e) e.preventDefault(); location.href = 'https://other.test/'; }
+const h = location.hash.slice(1), spot = document.getElementById('spot'), put = (x) => { spot.innerHTML = x; };
+if (h === '' || h === 'csp') put('<button id="place" onclick="ordered()">Place order</button>');
+if (h === 'wrap') put('<div id="wrap">Your things come to you in a box, by post, in about five days from today.<br><button id="b" onclick="ordered()">Submit Order</button><br>Ask us about anything in it, whenever you like, at the address below.</div>');
+if (h === 'swap') { put('<button id="b">Continue</button>'); b.onmouseenter = () => { b.textContent = 'Pay $37.63'; }; b.onclick = () => ordered(); }
+if (h === 'down') { put('<button id="b">Continue</button>'); b.onmouseenter = () => { b.textContent = 'Buy now'; }; b.onpointerdown = () => ordered(); }
+if (h === 'script') { put('<button id="b">Continue</button><button id="place" onclick="ordered()">Place order</button>'); b.onclick = () => place.click(); }
+if (h === 'div') put('<div id="b" onclick="ordered()"><span id="in">Pay now</span></div>');
+if (h === 'icon') put('<button id="b" onclick="ordered()" aria-label="Complete purchase"><i id="in">&#10003;</i></button>');
+if (h === 'plain') put('<div id="lone"><button id="b" onclick="ordered()">Next</button></div>');
+if (h === 'frame') put('<iframe id="fr" width="500" height="120" srcdoc="&lt;input id=x&gt;&lt;button id=b onclick=&quot;top.ordered()&quot;&gt;Jetzt kaufen&lt;/button&gt;"></iframe>');
+if (h === 'shadow') { put('<div id="host"></div>'); host.attachShadow({ mode: 'open' }).innerHTML = '<button id="b">Place your order</button>'; host.shadowRoot.querySelector('#b').onclick = () => ordered(); }
+// words the list must know, on real buttons: #say=Buy%20for...
+if (h.startsWith('say=')) { put('<button id="b" onclick="ordered()"></button>'); b.textContent = decodeURIComponent(h.slice(4)); }
+if (h === 'slide') put('<span id="b" role="switch" tabindex="0" onclick="ordered()">Slide to pay</span>');
+if (h === 'small') put('<button id="b" style="width:600px" onclick="ordered()">Place order<br><small>By pressing this you agree to the terms of sale, the privacy notice and the returns policy, and you allow this shop to charge the card you gave for the whole amount shown above.</small></button>');
+// a wordless order button only the place step names: in a wrapper, focused by the page, drawn again, in a frame
+if (h === 'bland') put('<div id="lone"><button id="b" onclick="ordered()">Next</button></div>');
+if (h === 'focus') { put('<input id="q"> <button id="b" onclick="ordered()">Next</button>'); q.oninput = () => b.focus(); }
+if (h === 'redraw') { put('<div id="lone"><button id="b" onclick="ordered()">Next</button></div><button id="go" type="button">Continue</button>'); go.onclick = () => { lone.innerHTML = lone.innerHTML; lone.querySelector('#b').click(); }; }
+if (h === 'inframe') put('<iframe id="fr" width="500" height="120" srcdoc="&lt;button id=b onclick=&quot;top.ordered()&quot;&gt;Next&lt;/button&gt;"></iframe>');
+if (h === 'range') put('<label>Slide to pay <input id="b" type="range" aria-label="Slide to pay" oninput="ordered()"></label>');
+</script></body></html>
