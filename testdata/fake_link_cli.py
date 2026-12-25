@@ -7,7 +7,8 @@ def opt(k): return a[a.index(k) + 1] if k in a else None
 st = lambda: open(os.path.join(d, "status")).read().strip() if os.path.exists(os.path.join(d, "status")) else "pending_approval"
 if a[:2] == ["auth", "status"]: print(json.dumps([{"authenticated": not os.path.exists(os.path.join(d, "signed_out"))}]))
 elif a[:2] == ["spend-request", "create"]:
-    if int(opt("--amount")) > 50000: print(json.dumps({"code": "INVALID_INPUT", "message": "too much"})); sys.exit(1)
+    if os.path.exists(os.path.join(d, "no_answer")): sys.exit(0)   # it may have reached Link, but nothing came back
+    if int(opt("--amount")) > 50000 or os.path.exists(os.path.join(d, "refuse")): print(json.dumps({"code": "INVALID_INPUT", "message": "too much"})); sys.exit(1)
     print(json.dumps([{"id": "lsrq_test" + str(len(open(os.path.join(d, "argv.jsonl")).readlines())), "status": "pending_approval",
                        "approval_url": "https://app.link.com/approve/x", "expires_at": "2099-01-01T00:00:00Z"}]))
 elif a[:2] == ["spend-request", "retrieve"]:

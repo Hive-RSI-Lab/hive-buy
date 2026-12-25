@@ -1,0 +1,8 @@
+<!doctype html><html><head><title>Dummy checkout</title><style>body{font:20px sans-serif;margin:30px} input{font:22px monospace;width:420px} #wrap{padding:20px;border:1px solid #888}</style></head>
+<body><h1>Dummy checkout: more than one button (test fixture)</h1><p>Total <b>$37.63</b></p>
+<label>Card number <input id="cc" autocomplete="cc-number" inputmode="numeric"></label><br>
+<label>Zip <input id="zip"></label><br>
+<button id="go" onclick="wrap.hidden=false">Continue</button> <button id="second">Pay now</button>
+<div id="wrap"><button id="place">Place order</button></div>
+<script>if (location.hash === '#step') wrap.hidden = true;</script>
+</body></html>
