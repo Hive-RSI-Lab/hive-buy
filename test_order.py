@@ -180,12 +180,12 @@ put("ord_0000000006", "waiting", "someday"); assert at("2026-12-01", "ord_000000
 oid = run("new", "--shop", "Stale", "--item", "x", "--total", "5", "--url", "https://example.com/", "--why", "parts about 213 more", "--state", "waiting").split()[0]
 run("move", oid, "waiting", "--why", "parts about 274 more")
 stale = json.loads(run("show", oid)); assert stale["why"] == "parts about 274 more" and stale["state"] == "waiting" and stale["total"] == "$5.00", stale   # a note that went stale is put right without moving the card
-# a price the order's own words call short says so beside the number, and an all-in one reads plain (2026-12-22: "CA$35.27" on a cart that costs about CA$56)
-b4 = [*[x for kv in {**BASE, "--total": "35.27", "--currency": "cad", "--why": "35.27 CAD before tax and shipping, checked live."}.items() for x in kv], "--state", "waiting"]
+# a price the order's own words call short says so beside the number, and an all-in one reads plain ("CA$20.00" on a cart that costs CA$34.50)
+b4 = [*[x for kv in {**BASE, "--total": "20.00", "--currency": "cad", "--why": "20.00 CAD before tax and shipping, checked live."}.items() for x in kv], "--state", "waiting"]
 out = run("new", *b4); oid = out.split()[0]; assert "will charge more" in out, out
-assert json.loads(run("show", oid))["total"] == "CA$35.27 before tax and shipping" and "before tax and shipping" in run("list")
-out = run("move", oid, "waiting", "--total", "56.30", "--why", "Parts 35.27, shipping 15.00, tax 6.03."); assert "will charge more" not in out, out
-assert json.loads(run("show", oid))["total"] == "CA$56.30"
+assert json.loads(run("show", oid))["total"] == "CA$20.00 before tax and shipping" and "before tax and shipping" in run("list")
+out = run("move", oid, "waiting", "--total", "34.50", "--why", "Parts 20.00, shipping 10.00, tax 4.50."); assert "will charge more" not in out, out
+assert json.loads(run("show", oid))["total"] == "CA$34.50"
 for why, says in (("Not picked yet. Before shipping and tax; more words.", "before shipping and tax"), ("$9 plus shipping", "plus shipping"), ("Shipping and tax are in.", ""),
                   ("Order before Tuesday", ""), ("excluding HST/shipping", "excluding HST/shipping")):
     got = json.loads(run("show", new(why=why)))["total"]; assert got == ("$37.60 " + says).strip(), (why, got)
