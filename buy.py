@@ -297,7 +297,7 @@ def shred(bid):
 def revoke(bid):
     """Cancel the spend request at Link, which revokes its card: done, cancel and sweep all call this, so a card can't be fetched again."""
     j, err = link("spend-request", "cancel", bid)
-    return err
+    return err or (None if j else "no answer to the cancel")
 def link_no(b, err):
     """Link's own error for a post. A buy from a quote was asked for in the sandbox, which can read the board: there the words stay in the ledger."""
     return "its reason is kept in this machine's buying ledger" if b.get("quote") else err
@@ -372,6 +372,8 @@ def sweep_one(b):
                     **({"was_approved": True} if lost else {}), **({"unsaid": True} if unsaid else {})})
         if lost and not b.get("unfetched"):
             post(get(bid, exact=True), f"{wake_name(b)}Approved in Link, but the card was never used and has run out: nothing was bought.", as_="buy")
+        elif s in OPEN and not lost and not b.get("was_approved") and not b.get("renewed_by"):   # Link never let go of it, or nothing asked: nobody has said yet that it is over
+            post(get(bid, exact=True), "The request ran out in Link, and Link didn't say whether it was approved: nothing was bought." if unsaid else answer_text(get(bid, exact=True)), as_="buy")
 def lapse(b):
     """An open ask past its time that nothing waits on any more: Link says how it stands."""
     bid = b["id"]; j, err = link("spend-request", "retrieve", bid, timeout=30)
@@ -382,10 +384,22 @@ def lapse(b):
             record({"ev": "note", "id": bid, "unfetched": True})
             post(b, f"{wake_name(b)}Approved in Link, but nothing here was waiting for the answer. `{CMD} buy wait {bid}` fetches the card.", as_="buy")
         return
-    over = st in ENDED; shred(bid)
-    record({"ev": "sweep", "id": bid, "status": st if over else "expired", "card_file": None, **({} if over else revoked(revoke(bid)))})
+    if st not in ENDED: give_up(b); return
+    shred(bid); record({"ev": "sweep", "id": bid, "status": st, "card_file": None})
     b = get(bid, exact=True)
     if not b.get("renewed_by"): post(b, answer_text(b), as_="buy")
+def give_up(b, more=""):
+    """An open ask past its time that Link still holds, with its lock held. It is canceled at Link before it ends here: until then it can still be
+    approved. If Link refuses, it stays open here too, which holds up a second ask for the same thing, and the sweep tries again until Link's
+    own expiry. True once it has ended."""
+    bid = b["id"]; err = revoke(bid)
+    if err:
+        if err != b.get("revoke_error"): record({"ev": "note", "id": bid, "revoke_error": err})
+        return False
+    shred(bid); record({"ev": "sweep", "id": bid, "status": "expired", "card_file": None, "revoked": True})
+    b = get(bid, exact=True)
+    if not b.get("renewed_by"): post(b, answer_text(b) + (more if renewable(b) else ""), as_="buy")
+    return True
 
 # ---- a checkout's end ----
 def stages(bid): return [*(RECS / safe(bid)).glob(".stage-*"), *(RECS / safe(bid)).glob(".video-*")]
@@ -800,6 +814,8 @@ def way_on(o):
     if s in OPEN:
         by = parse_t(o.get("approve_by"))
         if by and by > now(): return f"it waits for the owner's answer in Link until {hm(by)}. Wait for that, or end it with {CMD} buy cancel {bid}"
+        if o.get("revoke_error"): return ("its prompt has lapsed, but Link would not cancel it, so it can still be approved: " + (f"wait until {hm(o['expires_at'])}, when it runs out" if o.get("expires_at") else "wait")
+                                          + f", or try {CMD} buy cancel {bid} again")
         no = now() > renew_ends(o) or any(x["id"] != bid and thing(x) == thing(o) and (going(x) or x.get("was_approved")) for x in buys().values())   # renew refuses it
         return ("its prompt in Link has lapsed: " + ("" if no else f"ask again with {CMD} buy renew {bid}, or ") + f"end it with {CMD} buy cancel {bid}")
     if s == "approved": return f"Link approved it: check out with it, or end it with {CMD} buy cancel {bid}"
@@ -1054,7 +1070,7 @@ def renew(a):
             die(f"{b['id']} was declined in Link: only an unanswered request can be asked again")
         record({"ev": "renewing", "id": b["id"], "renewed_by": "pending", "renewing_at": iso()})
     if b["status"] in OPEN | {"expired"}:  # a locally expired request may still be open at Link: never two prompts for one buy
-        _, err = link("spend-request", "cancel", b["id"])
+        err = revoke(b["id"])
         if err:   # not canceled: it ended by itself, or it can still be approved (or just was), and then a second one could be paid too
             j, bad = link("spend-request", "retrieve", b["id"], timeout=30); st = (j or {}).get("status")
             if bad or st not in ("expired", "canceled", "failed"):
@@ -1097,7 +1113,7 @@ def cmd_wait(a):
     approve_by = parse_t(b.get("approve_by")); by = "buy" if a.wake else None
     card_dir(); out = card_path(b["id"])
     if os.path.lexists(out): shred(b["id"])  # a leftover from an earlier wait: link-cli won't overwrite it, and it must not be a symlink
-    deadline = time.time() + a.timeout
+    deadline = time.time() + a.timeout; refused = False
     while True:
         left = max(10, int(deadline - time.time()))
         j, err = link("spend-request", "retrieve", b["id"], "--interval", "3", "--timeout", str(min(left, 600)), "--include", "card",
@@ -1111,8 +1127,17 @@ def cmd_wait(a):
             url = (((j.get("status_details") or {}).get("requires_action") or {}).get("next_action") or {}).get("action_url") or b.get("approval_url")
             print(f"{b['id']} requires_action: Link wants a step from the person first" + (f": {url}" if url else "") + f". Then: {CMD} buy wait {b['id']}"); return
         if err and "POLLING_TIMEOUT" not in err and "timed out" not in err: die(f"retrieve failed: {err}")
-        if a.wake and approve_by and now() > approve_by + dt.timedelta(minutes=5):  # Link kept it open past its 30 min: count it as lapsed
-            j = {"status": "expired"}; err = None; break
+        if a.wake and approve_by and now() > approve_by + dt.timedelta(minutes=5):  # Link kept it open past its 30 min: it ends here once it is canceled there
+            with held(b["id"], 150) as lock:
+                if lock is None: busy(b["id"])
+                cur = get(b["id"], exact=True)
+                if cur.get("renewed_by") or cur["status"] not in OPEN:   # asked again, or someone else wrote the answer: a renew that fails leaves it to the sweep
+                    print(f"{b['id']} " + ("is being asked again" if cur.get("renewed_by") else f"is {cur['status']}")); return
+                k, _ = link("spend-request", "retrieve", b["id"], timeout=30)   # the lock may have taken minutes: a yes given meanwhile is never canceled
+                if (k or {}).get("status") in OPEN and not cur.get("was_approved") and give_up(cur, f" (`{b['agent']}` is woken when you answer.)"):
+                    print(f"{b['id']} is expired"); return
+            if refused: print(f"{b['id']} could not be canceled at Link, so it stays open here. The sweep tries again"); return
+            refused = True; continue   # the owner may have answered just now: one more look at Link, which also fetches the card
         if time.time() >= deadline:
             print(f"{b['id']} still {(j or {}).get('status', b['status'])} after {a.timeout}s" + (f" ({err})" if err else "")); return
         time.sleep(3)
