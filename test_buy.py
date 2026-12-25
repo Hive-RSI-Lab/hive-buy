@@ -25,6 +25,10 @@ ASK = ["ask", "--thread", "t1", "--merchant", "McMaster-Carr", "--url", "https:/
        "--detail", "1 x aluminum tube, 1 in OD x 0.065 in wall, 6061-T6, 4 ft. Enough for all four legs.", "--amount", "37.63", "--shipping", "8.50",
        "--tax", "2.13", "--why", "The drone's legs bent on the last landing; this tube is the stock size the frame drawing calls for.", "--test"]
 
+def own():
+    """The same ask for a part of its own: a second one for the same thing is refused while the first is still going (test_buy_renew.py)."""
+    a = list(ASK); a[a.index("--item") + 1] += f" {len(argvs())}"; return a
+
 # --- refusals, before Link is ever called ---
 n0 = len(argvs())
 assert "cap" in run(*[x if x != "37.63" else "250.00" for x in ASK], ok=False)
@@ -75,22 +79,22 @@ assert json.loads(run("show", bid))["status"] == "done"
 assert "has no live card" in run("card", bid, ok=False)
 
 # --- denied: no card file ---
-status("pending_approval"); out = run(*ASK); bid2 = re.search(r"(lsrq_\w+)\s+pending_approval", out).group(1)
+status("pending_approval"); out = run(*own()); bid2 = re.search(r"(lsrq_\w+)\s+pending_approval", out).group(1)
 status("denied"); run("wait", bid2)
 assert not (state / "buy-cards" / f"{bid2}.json").exists() and json.loads(run("show", bid2))["status"] == "denied"
 assert "Declined" in posts.read_text().split("--8<--")[-2]
 # a prompt that lapsed unanswered issued no card: done must refuse it, or a buy never approved could be posted as bought
-status("pending_approval"); out = run(*ASK); bid2x = re.search(r"(lsrq_\w+)\s+pending_approval", out).group(1)
+status("pending_approval"); out = run(*own()); bid2x = re.search(r"(lsrq_\w+)\s+pending_approval", out).group(1)
 status("expired"); run("wait", bid2x); assert json.loads(run("show", bid2x))["status"] == "expired"
 assert "without an approval" in run("done", bid2x, "--recording", str(rec), "--receipt", str(rcpt), "--charged", "37.63", ok=False)
 assert not any(json.loads(l).get("id") == bid2x and json.loads(l).get("ev") == "done" for l in (state / "buys.jsonl").read_text().splitlines() if l.strip())
 
 # --- expiry sweeps an unused card; cancel removes one too ---
-status("pending_approval"); out = run(*ASK); bid3 = re.search(r"(lsrq_\w+)\s+pending_approval", out).group(1)
+status("pending_approval"); out = run(*own()); bid3 = re.search(r"(lsrq_\w+)\s+pending_approval", out).group(1)
 status("approved"); run("wait", bid3); cf3 = state / "buy-cards" / f"{bid3}.json"; assert cf3.exists()
 with (state / "buys.jsonl").open("a") as f: f.write(json.dumps({"id": bid3, "ev": "test", "expires_at": "2020-01-01T00:00:00Z"}) + "\n")
 run("list"); assert not cf3.exists(), "an expired card must be swept" ; assert json.loads(run("show", bid3))["status"] == "expired"
-status("pending_approval"); out = run(*ASK); bid4 = re.search(r"(lsrq_\w+)\s+pending_approval", out).group(1)
+status("pending_approval"); out = run(*own()); bid4 = re.search(r"(lsrq_\w+)\s+pending_approval", out).group(1)
 status("approved"); run("wait", bid4); run("cancel", bid4, "--why", "cart came to $41 at checkout")
 assert argvs()[-1][:3] == ["spend-request", "cancel", bid4] and not (state / "buy-cards" / f"{bid4}.json").exists()
 stray = state / "buy-cards" / "unknown.json"; stray.write_text("{}"); run("sweep"); assert not stray.exists(), "a card with no buy goes"
@@ -101,10 +105,10 @@ assert "--url" in run(*[x if not x.startswith("https://www.mc") else "https://ww
 assert "--url" in run(*[x if not x.startswith("https://www.mc") else "http://www.mcmaster.com/9056K75" for x in ASK], ok=False), "plain http"
 assert len(argvs()) == n0
 long_why = "w" * 3000
-run(*[x if not x.startswith("The drone") else long_why for x in ASK]); c = argvs()[-1]; ctx = c[c.index("--context") + 1]
+run(*[x if not x.startswith("The drone") else long_why for x in own()]); c = argvs()[-1]; ctx = c[c.index("--context") + 1]
 assert ctx.startswith("Checkout total $37.63") and len(ctx) <= 1500, "the total leads and survives the cut"
 # POLLING_TIMEOUT from link-cli means keep waiting, not fail
-status("pending_approval"); out = run(*ASK); bid5 = re.search(r"(lsrq_\w+)\s+pending_approval", out).group(1)
+status("pending_approval"); out = run(*own()); bid5 = re.search(r"(lsrq_\w+)\s+pending_approval", out).group(1)
 (fake / "poll_timeouts").write_text("2"); status("approved"); out = run("wait", bid5)
 assert (state / "buy-cards" / f"{bid5}.json").exists() and "ending 4242" in posts.read_text().split("--8<--")[-2], out
 # a leftover card file (and a symlink) doesn't block or redirect a later retrieve
@@ -117,7 +121,7 @@ run("wait", bid5); assert victim.read_text() == "keep" and cf5.is_file() and not
 assert "refused" in out and json.loads(run("show", bid5))["status"] == "approved" and "still live at Link" in posts.read_text().split("--8<--")[-2]
 (fake / "cancel_fail").unlink(); run("cancel", bid5); assert json.loads(run("show", bid5))["status"] == "canceled"
 # requires_action: wait stops and says what the person must do, it doesn't spin
-status("pending_approval"); out = run(*ASK); bid6 = re.search(r"(lsrq_\w+)\s+pending_approval", out).group(1)
+status("pending_approval"); out = run(*own()); bid6 = re.search(r"(lsrq_\w+)\s+pending_approval", out).group(1)
 status("requires_action"); n0 = len(argvs()); out = run("wait", bid6)
 assert "requires_action" in out and "https://app.link.com/verify/x" in out and len(argvs()) - n0 == 1, out
 # sweep cancels an expired card at Link, and a naive expiry time doesn't crash it

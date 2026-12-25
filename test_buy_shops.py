@@ -16,9 +16,15 @@ ENV = {**os.environ, "HIVE_CMD": "hive", "HIVE_LINK_CLI": str(CORE / "testdata" 
        "FAKE_LINK_DIR": str(fake), "HIVE_NAME": "tester", "HIVE_BUY_NOWATCH": "1", "HIVE_BUY_BOARD": str(board)}
 ENV.pop("HIVE_BUY_NOPOST", None); ENV.pop("H2_BUY_NOPOST", None)
 def run(*a, code=0):
+    if a[0] == "ask": over()
     p = subprocess.run([sys.executable, "-I", str(CORE / "buy.py"), *a], env=ENV, capture_output=True, text=True)
     assert p.returncode == code, f"{a}: exit {p.returncode}, want {code}\n{p.stdout}\n{p.stderr}"
     return p.stdout + p.stderr
+def over():
+    """Every earlier ask is over: beside one that is still going, a second for the same thing is refused (test_buy_renew.py)."""
+    f = state / "buys.jsonl"; last = {e["id"]: e.get("status") for l in (f.read_text().splitlines() if f.exists() else ()) if "status" in (e := json.loads(l))}
+    ids = [i for i, st in last.items() if st != "canceled"]
+    if ids: f.open("a").write("".join(json.dumps({"id": i, "ev": "test", "status": "canceled"}) + "\n" for i in ids))
 def creates(): return [a for a in (json.loads(l) for l in (fake / "argv.jsonl").read_text().splitlines()) if a[:2] == ["spend-request", "create"]] \
     if (fake / "argv.jsonl").exists() else []
 def last_card():
@@ -214,7 +220,7 @@ assert len(creates()) == n + 3
 
 # 6c. ask --check (buy rung "Ask preflight"): every refusal a real ask makes, then a stop before Link. Nothing is asked in Link,
 # posted, or written to the ledger or the shop log, whether it passes, refuses or would hand the person the shop choice.
-n, ledger, nposts = len(creates()), (state / "buys.jsonl").read_text(), posts.read_text()
+over(); n, ledger, nposts = len(creates()), (state / "buys.jsonl").read_text(), posts.read_text()
 shoplog = (state / "buy-shops.jsonl").read_text()
 def chk(first, *more, code=1, amount="37.63"):
     return run(*ask("McMaster-Carr", "https://www.mcmaster.com/91290A113", amount, "8.50", "--shops", shops_file([first, FRESH[1]]), "--check", *more, test=False), code=code)

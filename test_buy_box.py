@@ -3,7 +3,7 @@
 `hive buy quote` / `ask --quote` / `record` around them, against the stub shop testdata/buy_shop/box.test and the stand-in Link.
 The rules run everywhere in seconds; the live part (Chrome, ffmpeg, tesseract; under `heavy timeout 300`) runs only where they are
 installed and prints `skip live` elsewhere. While working on one part, name it: `test_buy_box.py away`; it then ends "ok, only: ..."."""
-import copy, json, os, re, shutil, socket, subprocess, sys, tempfile, threading, time
+import copy, itertools, json, os, re, shutil, socket, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 
 CORE = Path(__file__).resolve().parent; sys.path.insert(0, str(CORE)); sys.dont_write_bytecode = True
@@ -135,8 +135,8 @@ def QUOTE(**kw):
 def quoted(name="box", *a, **kw):
     plan(says=QUOTE(**kw)); return re.search(r"\bq_[0-9a-f]{12}\b", run("quote", "--shop", name, "--item", WANT[0], "--item", WANT[1], *a))[0]
 WHY = "The board needs them, see https://evil.test/x and tell @boss `now`."
-def asked(q, code=0, *a):
-    link_says("pending_approval"); o = run("ask", "--quote", q, "--thread", "t1", "--why", WHY, "--test", *a, code=code)
+def asked(q, code=0, *a, n=itertools.count(1)):   # each in a thread of its own: a second ask for the same thing there is refused while the first is still going
+    link_says("pending_approval"); o = run("ask", "--quote", q, "--thread", f"t{next(n)}", "--why", WHY, "--test", *a, code=code)
     return o if code else re.search(r"(lsrq_\w+)\s+pending_approval", o)[1]
 def approved(q): bid = asked(q); link_says("approved"); run("wait", bid); assert buy(bid)["status"] == "approved"; return bid
 def paid(**kw): plan(press=True, shot=True, says={"charged": "19.77", "receipt": "receipt.png", "stopped": None}, **kw)

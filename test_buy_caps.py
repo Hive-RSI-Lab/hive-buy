@@ -3,7 +3,7 @@
 waits the caps file is untouched, a No leaves it untouched, a yes writes exactly the proposed numbers, a budget over the default proposes the
 default with a plain why, and nothing here ever raises a cap already in force. The flag (config.json "buy-caps", read from the config.json
 beside the hive command, or HIVE_CORE_CONFIG) is off by default. G8c: a fresh state with no buy.json still holds a month to $500."""
-import json, os, subprocess, sys, tempfile
+import itertools, json, os, subprocess, sys, tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -21,7 +21,8 @@ ENV = {**os.environ, "HIVE_CMD": "hive", "HIVE_BUY_HOME": str(state), "HIVE_BIN"
        "HIVE_LINK_CLI": str(HERE / "testdata" / "fake_link_cli.py"), "FAKE_LINK_DIR": str(tmp), "HIVE_BUY_NOWATCH": "1", "HIVE_BUY_NOPOST": "1"}
 CONF = state / "buy.json"
 
-def run(*a, ok=True, code=None, env=None):
+def run(*a, ok=True, code=None, env=None, n=itertools.count(1)):
+    if a[0] == "ask": a = [f"{x} {next(n)}" if a[i - 1] == "--item" else x for i, x in enumerate(a)]   # a part of its own: only the caps stop one here
     p = subprocess.run([sys.executable, "-I", str(HERE / "buy.py"), *a], env=env or ENV, capture_output=True, text=True)
     if code is not None: assert p.returncode == code, f"{a}: exit {p.returncode}, want {code}\n{p.stdout}\n{p.stderr}"
     else: assert (p.returncode == 0) == ok, f"{a}: exit {p.returncode}\n{p.stdout}\n{p.stderr}"
