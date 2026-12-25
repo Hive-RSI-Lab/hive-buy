@@ -131,7 +131,8 @@ out = run(*own()); w = re.search(r"(lsrq_\w+)\s+pending_approval", out).group(1)
 status("pending_approval"); (fake / "cancel_fail").touch()
 out = run("renew", w, ok=False); assert "would not cancel" in out and "pending_approval" in out and len(creates()) == n, out
 assert json.loads(run("show", w)).get("renewed_by") is None
-status("denied"); assert "declined" in run("renew", w, ok=False) and len(creates()) == n
+status("denied"); assert "declined" in run("renew", w, ok=False) and len(creates()) == n and json.loads(run("show", w))["status"] == "denied"
+status("pending_approval"); w = re.search(r"(lsrq_\w+)\s+pending_approval", run(*own())).group(1); ledger_add(id=w, approve_by=ago(minutes=1)); n = len(creates())
 status("expired"); run("renew", w); assert len(creates()) == n + 1   # it had ended by itself: refusing to cancel it is no obstacle
 status("pending_approval"); (fake / "cancel_fail").unlink()
 # Link refuses a cancel: its words stay off the board for a buy from the sandbox, and are posted for any other
@@ -169,6 +170,85 @@ ledger_add(id=g, renewing_at=ago(minutes=11)); run("renew", h); assert len(creat
 g, h = pair("Thing four", "Thing four"); n = len(creates())
 ps = [subprocess.Popen([sys.executable, "-I", str(CORE / "buy.py"), "renew", x], env=ENV, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) for x in (g, h)]
 outs = [p.communicate(timeout=60)[0] for p in ps]; assert sorted(p.returncode == 0 for p in ps) == [False, True] and len(creates()) == n + 1, outs
+# --- a second ask for the same thing: refused while the first is going, with what to do about that one, and fine once it is over ---
+state = tmp / "h2same"; state.mkdir(mode=0o700); ENV = {**ENV, "HIVE_BUY_HOME": str(state)}; status("pending_approval")
+def asks(item, *more, real=False):
+    a = [x for x in ASK if not (real and x == "--test")]; a[a.index("--item") + 1] = item; return a + list(more)
+def got(out): return re.search(r"(lsrq_\w+)\s+pending_approval", out).group(1)
+def books(): return (state / "buys.jsonl").read_text()
+def refused(*a):
+    """Refused with nothing at Link, on the books or on the board."""
+    n, b, p = len(creates()), books(), posts.read_text(); out = run(*a, ok=False)
+    assert (len(creates()), books(), posts.read_text()) == (n, b, p), out; return out
+f = got(run(*asks("Same part")))
+for a in (asks("same  PART"), asks("Same part", "--check"), asks("Same part", "--amount", "20.00", "--line", "more;1;7.66")):   # case, spacing and another price aside
+    out = refused(*a); assert f"{f} already asks for the same thing" in out and "until" in out and f"buy cancel {f}" in out and "buy renew" not in out, out
+run("ask", "--thread", "t2", *asks("Same part")[3:]); run(*asks("Same part"), env={**ENV, "HIVE_NAME": "other"})   # another thread's or another agent's is another thing
+run(*asks("Another part"), "--check")
+# its prompt lapsed: the way on is renew, and renew takes it
+ledger_add(id=f, approve_by=ago(minutes=1)); out = refused(*asks("Same part")); assert f"buy renew {f}" in out and f"buy cancel {f}" in out, out
+k = got(run("renew", f)); out = refused(*asks("Same part")); assert f"{k} already asks" in out, out
+# a renew that is still going counts too; one that was canceled, declined or has run out doesn't
+ledger_add(id=k, status="expired", renewed_by="pending", renewing_at=ago(minutes=1)); out = refused(*asks("Same part")); assert "being asked again" in out and "end that one" not in out, out
+ledger_add(id=k, renewed_by=None); k2 = got(run(*asks("Same part")))
+# approved, being paid, or in doubt: still going, and never "ask" or "renew" as the way on. Bought: a second one is an ask like any other
+for s, words in (("approved", f"buy cancel {k2}"), ("ordered, not confirmed", "never cancel it"), ("check the order", "waits for the owner")):
+    ledger_add(id=k2, status=s, was_approved=True, pid=None, checkout_exit=0, told=True); a = asks("Same part"); a[a.index("--merchant") + 1] = "Other Shop"; a[a.index("--url") + 1] = "https://other.example/x"
+    out = refused(*a); assert f"{k2} already asks" in out and words in out and "buy ask" not in out and "buy renew" not in out, out
+    assert ("end that one" in out) == (s == "approved"), out   # never told to end one whose order may be placed
+    out = run("renew", k, ok=False); assert f"{k2} asks for the same thing" in out and "buy ask" not in out, out
+state = tmp / "h2same2"; state.mkdir(mode=0o700); ENV = {**ENV, "HIVE_BUY_HOME": str(state)}
+# a renew refused beside another request says `ask` only when that one is over
+f = got(run(*asks("Same part"))); ledger_add(id=f, **LAPSED); g = got(run(*asks("Same part")))
+out = refused("renew", f); assert f"Look at {g} instead" in out and "buy ask" not in out and f"buy cancel {g}" in out, out
+ledger_add(id=g, status="done", was_approved=True); out = refused("renew", f); assert "to buy it once more, start a new one with hive buy ask" in out and "buy cancel" not in out, out
+got(run(*asks("Same part")))   # and that ask goes through
+# two on the books from before, both lapsed and neither ended: following what each refusal says always ends
+f = got(run(*asks("Old pair"))); ledger_add(id=f, **LAPSED); g = got(run(*asks("Old pair"))); ledger_add(id=g, approve_by=ago(minutes=1)); ledger_add(id=f, status="pending_approval")
+out = refused("renew", f); assert f"buy cancel {g}" in out and "buy renew" not in out, out
+run("cancel", g); got(run("renew", f))
+# one that was bought and one that lapsed without being ended: renew says to end it first, and then the ask it names goes through
+f = got(run(*asks("Old and bought"))); ledger_add(id=f, status="done", was_approved=True); g = got(run(*asks("Old and bought"))); ledger_add(id=g, approve_by=ago(minutes=1))
+out = refused("renew", g); assert f"end it with hive buy cancel {g}, then start a new one with hive buy ask" in out, out
+out = refused(*asks("Old and bought")); assert f"buy cancel {g}" in out and "buy renew" not in out, out
+run("cancel", g); got(run(*asks("Old and bought")))
+# renewing one that Link approved: its own next step, no new ask while it can still be used
+f = got(run(*asks("Approved one"))); ledger_add(id=f, status="approved", was_approved=True); out = refused("renew", f); assert "Link approved" in out and "buy ask" not in out, out
+ledger_add(id=f, status="canceled"); assert "start a new one with hive buy ask" in refused("renew", f); got(run(*asks("Approved one")))
+# approved in Link with nothing here waiting: both say to fetch the card, never to renew or ask, and that wait works
+f = got(run(*asks("Not fetched"))); ledger_add(id=f, approve_by=ago(minutes=15), pid=None); status("approved"); run("sweep")
+for a in (asks("Not fetched"), ("renew", f)): out = refused(*a); assert f"buy wait {f}" in out and "buy renew" not in out and "buy ask" not in out, out
+run("wait", f); assert "check out with it" in refused(*asks("Not fetched")); status("pending_approval")
+# past its 24 h and still open: neither sends the agent to the other
+f = got(run(*asks("Past its day"))); ledger_add(id=f, approve_by=ago(minutes=5), renew_until=ago(minutes=1))
+out = refused(*asks("Past its day")); assert f"buy cancel {f}" in out and "buy renew" not in out, out
+out = refused("renew", f); assert f"end it with hive buy cancel {f}, then start a new one with hive buy ask" in out, out
+run("cancel", f); got(run(*asks("Past its day")))
+# one bought, one lapsed, a third going: renew points at the one going
+f = got(run(*asks("Three of them"))); ledger_add(id=f, status="done", was_approved=True); g = got(run(*asks("Three of them"))); ledger_add(id=g, **LAPSED); h = got(run(*asks("Three of them")))
+out = refused("renew", g); assert f"Look at {h} instead" in out and "buy ask" not in out, out
+# one approved once that ran out, and one that Link never answered: with another one going, renew points at that one; once it is over, at a new ask
+for item, ev in (("Ran out", {"status": "expired", "was_approved": True}), ("Unanswered", None)):
+    if ev: f = got(run(*asks(item))); ledger_add(id=f, **ev)
+    else: f = "ask_0000000000aa"; ledger_add(id=f, **{**{k: v for k, v in shown(g).items() if k in ("merchant", "url", "amount", "currency", "thread", "agent", "why", "test")}, "item": item, "status": "expired"})
+    h = got(run(*asks(item))); out = refused("renew", f); assert f"look at {h}" in out and f"buy cancel {h}" in out and "buy ask" not in out, out
+    run("cancel", h); assert "start a new one with hive buy ask" in refused("renew", f); got(run(*asks(item)))
+# declined in Link with nothing here waiting: renew writes that down, so the next ask isn't held up
+f = got(run(*asks("Declined"))); ledger_add(id=f, approve_by=ago(minutes=1), pid=None); status("denied"); assert "declined in Link" in run("renew", f, ok=False)
+status("pending_approval"); got(run(*asks("Declined")))
+# two at once: one goes out
+n = len(creates()); ps = [subprocess.Popen([sys.executable, "-I", str(CORE / "buy.py"), *asks("Two at once")], env=ENV, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) for _ in "12"]
+outs = [p.communicate(timeout=60)[0] for p in ps]; assert sorted(p.returncode == 0 for p in ps) == [False, True] and len(creates()) == n + 1, outs
+# Link never answered the first: no second one while it may have it
+(fake / "no_answer").touch(); run(*asks("No answer"), ok=False); (fake / "no_answer").unlink(); assert "still being asked" in refused(*asks("No answer"))
+# a practice ask never stops a real one (the check is past the shops, so only a real ask's own rules are left)
+got(run(*asks("Practice first"))); day = dt.date.today().isoformat(); cmp = tmp / "shops.json"
+cmp.write_text(json.dumps({"why": "Cheapest all in, in stock, and arrives soonest of the two.", "shops": [
+    {"name": n, "url": u, "total": t, "shipping": "2.00", "stock": "in stock", "arrives": "Dec 30", "pays": "link", "quoted": day} for n, u, t in
+    (("Test Shop", "https://shop.example/item", "12.34"), ("Far Shop", "https://far.example/item", "15.00"))]}))
+real = lambda item: asks(item, "--shops", str(cmp), real=True)
+r = got(run(*real("Practice first"))); assert f"{r} already asks for the same thing" in refused(*real("Practice first"))
+ledger_add(id=r, status="done", was_approved=True); got(run(*real("Practice first")))
 # the watcher can't start: Link has the request, so the ask still ends well and its card is on the board
 state = tmp / "h2nowatch"; state.mkdir(mode=0o700); (state / "buy-watch").write_text("in the way"); env = {**ENV, "HIVE_BUY_HOME": str(state)}; env.pop("HIVE_BUY_NOWATCH"); env.pop("H2_BUY_NOWATCH", None)
 out = run(*own(), env=env); i = re.search(r"(lsrq_\w+)\s+pending_approval", out).group(1); assert card(last_post())["id"] == i and f"hive buy wait {i}" in out, out

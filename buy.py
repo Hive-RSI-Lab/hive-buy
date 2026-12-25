@@ -23,6 +23,7 @@ The rules, enforced here where code can (the hive's reviewer ruled them; `hive b
                                     best can't take a Link card, nothing is asked: the card offers the next Link shop, a quote by
                                     email, or the person paying it themselves, and exits 7; only the person's post (--chosen) that
                                     answers 1 there, or names the shop, lets the Link shop go ahead
+                                    Refused while this agent's ask for the same item in this thread is still going; it says what to do
              [--no-watch]           ask starts a detached watcher (buy.py wait ID --wake) that posts the answer and wakes the
                                     asking agent with an @mention, so the agent ends its turn instead of blocking
   hive buy wait ID [--timeout 1800]   wait for the person's answer in Link; on approval the card goes to its 0600 file
@@ -783,6 +784,40 @@ def quote_spec(a):
             "detail": "; ".join(f"{l['qty']} x \"{l['title']}\" ({l['id']}), {fmt(l['amount'], cur)}" for l in ls)[:400], "amount": q["total"], "currency": cur, "shipping": q["shipping"],
             "tax": q["tax"], "lines": lines, "why": said(a.why), "thread": a.thread, "test": bool(a.test) or None, "agent": env("NAME") or "agent",
             "boxed": True, "quote": a.quote, "shop": q["shop"], "shop_sha": q["shop_sha"], "cart": [f"{l['id']}:{l['qty']}" for l in ls]}
+def thing(x):
+    """What a buy is for: one agent's one item in one thread, case and spacing aside."""
+    return json.dumps([" ".join(str(x.get(k) or "").split()).casefold() for k in ("item", "thread", "agent")])
+def alone(x):
+    """The lock of the thing x is for: an ask or a renew of it holds this from its look at the others until its own line is on the books."""
+    return held("renew-" + hashlib.sha256(thing(x).encode()).hexdigest()[:16])
+def renew_ends(b): return parse_t(b.get("renew_until")) or (parse_t(b.get("first_asked") or b.get("at")) or now()) + dt.timedelta(hours=RENEW_HOURS)
+def way_on(o):
+    """What an agent does about a request that is still going, before it may ask for the same thing again."""
+    bid, s = o["id"], o.get("status")
+    if asked_again(o) == "pending": return "it is being asked again, or Link never answered and may have that request: wait up to 40 minutes"
+    if s in OPEN and o.get("was_approved"):
+        return "Link approved it, " + ("and that ran out unused: " if ran_out(o) else f"but the card was never fetched: {CMD} buy wait {bid} fetches it, or ") + f"end it with {CMD} buy cancel {bid}"
+    if s in OPEN:
+        by = parse_t(o.get("approve_by"))
+        if by and by > now(): return f"it waits for the owner's answer in Link until {hm(by)}. Wait for that, or end it with {CMD} buy cancel {bid}"
+        no = now() > renew_ends(o) or any(x["id"] != bid and thing(x) == thing(o) and (going(x) or x.get("was_approved")) for x in buys().values())   # renew refuses it
+        return ("its prompt in Link has lapsed: " + ("" if no else f"ask again with {CMD} buy renew {bid}, or ") + f"end it with {CMD} buy cancel {bid}")
+    if s == "approved": return f"Link approved it: check out with it, or end it with {CMD} buy cancel {bid}"
+    return "it " + closed_to_agents(o)
+def going(o): return o.get("status") in LIVE or asked_again(o) == "pending"
+def twin(x):
+    """Another request for the same thing that is still going, or None. A practice one and a real one aren't twins."""
+    return next((o for o in buys().values() if o["id"] != x.get("id") and thing(o) == thing(x) and bool(o.get("test")) == bool(x.get("test")) and going(o)), None)
+def one_ask(spec):
+    """No second request for a thing while the first is still going: both could be approved and paid. Once that one is bought or over, asking
+    is fine."""
+    o = twin(spec)
+    if o: die(f"{o['id']} already asks for the same thing ({o.get('status')}), so nothing was asked: {way_on(o)}"
+              + (". For more than one of it, end that one and ask once for the whole number" if o.get("status") in OPEN | {"approved"} and asked_again(o) != "pending" else ""))
+def create_alone(spec):
+    with alone(spec) as lock:
+        if lock is None: die("the same thing is being asked for right now: nothing was asked a second time")
+        one_ask(spec); return create(spec)
 def ask_quoted(a):
     for k in ("merchant", "url", "item", "detail", "amount", "shipping", "tax", "line", "shops", "chosen"):
         if getattr(a, k): die(f"--{k} doesn't go with --quote: the quote says it")
@@ -790,9 +825,9 @@ def ask_quoted(a):
         if lock is None: busy(a.quote)
         spec = quote_spec(a); cur, total = spec["currency"], spec["amount"]; no = cap_no(total, cur)
         if no: die(no)
-        month_check(total, cur); no_card(spec); shop_open(spec["url"], spec["merchant"], a.test, True)
+        month_check(total, cur); no_card(spec); shop_open(spec["url"], spec["merchant"], a.test, True); one_ask(spec)
         if a.check: print(f"check: it would ask Link for {fmt(total, cur)} at {spec['merchant']}: {spec['detail']}. Nothing was asked, posted or recorded."); return
-        return create(spec)
+        return create_alone(spec)
 def drop_quotes():
     """Old quotes and their recordings go, and what a quote that failed left (the sweep's timer)."""
     for d in RECS.glob("q_*") if RECS.is_dir() else ():
@@ -853,6 +888,7 @@ def cmd_ask(a):
         no = a.chosen and mine["pays"] == "link" and not_picked(a.chosen, spec, shops, mine)   # another shop is refused below, picked or not
         if no: die(f"--chosen {a.chosen}: {no}")
         if shops[0]["pays"] != "link" and not a.chosen:   # whichever shop --merchant names: the person picks
+            one_ask(spec)
             if a.check:
                 print(f"check: the best shop, {shops[0]['name']}, {PAYS[shops[0]['pays']]}: this ask would post the shop choice for the person"
                       " and ask Link for nothing (exit 7)"); sys.exit(CHOOSE_EXIT)
@@ -862,12 +898,12 @@ def cmd_ask(a):
             die(f"the best shop in --shops is {shops[0]['name']}, which takes Link: ask for it, or put {mine['name']} first and say why it is best")
         if not a.test: walk_check(a.shops, mine["name"])   # its steps walked, unchanged, at this total and day
         spec.update(shops=shops, shops_why=why, chosen=a.chosen or None)
-    shop_open(spec["url"], spec["merchant"], a.test)
+    shop_open(spec["url"], spec["merchant"], a.test); one_ask(spec)
     if a.check:
         print(f"check: passes every refusal a{' test' if a.test else ' real'} ask makes; it would ask Link for {fmt(amount, cur)} at {a.merchant.strip()[:120]}"
               f" ({fmt(goods, cur)} goods, {fmt(ship, cur)} shipping, {fmt(tax, cur)} tax). Nothing was asked, posted or recorded.")
         return
-    asked(create(spec))
+    asked(create_alone(spec))
 def asked(b):
     print(f"{b['id']}  {b['status']}  " + (f"a watcher wakes you (@{b['agent']}) in thread {b['thread']} when the person answers: end your turn"
                                            if b.get("watch") else f"next: {CMD} buy wait {b['id']}"))
@@ -983,25 +1019,26 @@ def cmd_renew(a):
         renew(a)
 
 def renew(a):
-    b = get(a.id, exact=True); thing = lambda x: json.dumps([" ".join(str(x.get(k) or "").split()).casefold() for k in ("item", "thread", "agent")])
-    # so no answer lands, and no second renew of this buy or of one for the same thing starts, between these checks and the line below
-    with held(b["id"]) as lock, held("renew-" + hashlib.sha256(thing(b).encode()).hexdigest()[:16]) as alone:
+    b = get(a.id, exact=True)
+    # so no answer lands, and no ask for the same thing and no second renew starts, between these checks and the line below
+    with held(b["id"]) as lock, alone(b) as only:
         if lock is None: busy(b["id"])
-        if alone is None: die(f"another buy of the same thing is being asked again right now: {b['id']} is not asked beside it")
+        if only is None: die(f"the same thing is being asked for right now: {b['id']} is not asked beside it")
         b = get(b["id"], exact=True)
         again = asked_again(b)
         if again == "pending": die(f"{b['id']} is being asked again, or Link never answered and may have that request: wait up to 40 minutes, and tell the person to decline it if it shows in the Link app")
         if again: die(f"{b['id']} was already asked again as {again}")
         if b["status"] in OPEN and parse_t(b.get("approve_by")) and parse_t(b["approve_by"]) > now() and not a.force:
             die(f"{b['id']} is still waiting in Link (until {hm(b['approve_by'])}): approve it there")
-        if b.get("was_approved"): die(f"Link approved {b['id']} once, and only an unanswered request can be asked again: start a new one with {CMD} buy ask")
-        if b["id"].startswith("ask_"): die(f"{b['id']} never got an answer from Link: ask again with {CMD} buy ask")
+        o = twin(b); anew = (f"end it with {CMD} buy cancel {b['id']}, then " if b["status"] in OPEN else "") + (f"look at {o['id']}, which asks for the same thing: {way_on(o)}" if o else f"start a new one with {CMD} buy ask")
+        if b.get("was_approved"): die(f"Link approved {b['id']} once, and only an unanswered request can be asked again: " + (way_on(b) if going(b) else anew))
+        if b["id"].startswith("ask_"): die(f"{b['id']} {closed_to_agents(b)}" if b["status"] == ASKING else f"{b['id']} never got an answer from Link: {anew}")
         if b["status"] not in OPEN | {"expired"}: die(f"{b['id']} is {b['status']}: only an unanswered request can be asked again")
-        for o in buys().values():   # its agent has the same thing open, on its way or bought: two requests could both be paid
+        for o in sorted(buys().values(), key=lambda o: not going(o)):   # its agent has the same thing open, on its way or bought: two requests could both be paid
             if o["id"] != b["id"] and thing(o) == thing(b) and (o.get("status") in OPEN | {ASKING} or o.get("was_approved") or asked_again(o) == "pending"):
-                die(f"{o['id']} asks for the same thing ({o.get('status')}): {b['id']} is not asked again beside it. To buy it once more, start a new one with {CMD} buy ask")
-        until = parse_t(b.get("renew_until")) or (parse_t(b.get("first_asked") or b.get("at")) or now()) + dt.timedelta(hours=RENEW_HOURS)
-        if now() > until: die(f"{b['id']} is past its {RENEW_HOURS} h: ask again with {CMD} buy ask, from the agent")
+                die(f"{o['id']} asks for the same thing ({o.get('status')}): {b['id']} is not asked again beside it. " + (f"Look at {o['id']} instead: {way_on(o)}" if going(o) else f"That one is over: to buy it once more, {anew}"))
+        until = renew_ends(b)
+        if now() > until: die(f"{b['id']} is past its {RENEW_HOURS} h, so it can't be renewed: {anew}, from the agent")
         if b["amount"] > min(LINK_MAX_MINOR, round(cap_usd() * 100)): die(f"{fmt(b['amount'], b['currency'])} is now over the hive's cap")
         shop_open(b.get("url"), b.get("merchant"), b.get("test"), b.get("quote"), b["id"])
         month_check(b["amount"], b["currency"], skip=b["id"])
@@ -1011,8 +1048,10 @@ def renew(a):
         if err or not (j or {}).get("status"): die(f"Link doesn't say how {b['id']} stands ({err or 'no status'}), and an approved one is never asked again: try again in a few minutes")
         if j["status"] in APPROVED_ONCE:
             record({"ev": "note", "id": b["id"], "unfetched": True})
-            die(f"Link approved {b['id']}, and only an unanswered request can be asked again: " + (f"{CMD} buy wait {b['id']} fetches the card" if b["status"] in OPEN and not ran_out(b) else f"start a new one with {CMD} buy ask"))
-        if j["status"] == "denied": die(f"{b['id']} was declined in Link: only an unanswered request can be asked again")
+            die(f"Link approved {b['id']}, and only an unanswered request can be asked again: " + (f"{CMD} buy wait {b['id']} fetches the card" if b["status"] in OPEN and not ran_out(b) else anew))
+        if j["status"] == "denied":
+            if b["status"] in OPEN and not watcher_alive(b): lapse(b)   # the no goes on the books, so a new ask isn't held up by it
+            die(f"{b['id']} was declined in Link: only an unanswered request can be asked again")
         record({"ev": "renewing", "id": b["id"], "renewed_by": "pending", "renewing_at": iso()})
     if b["status"] in OPEN | {"expired"}:  # a locally expired request may still be open at Link: never two prompts for one buy
         _, err = link("spend-request", "cancel", b["id"])
