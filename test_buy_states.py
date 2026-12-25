@@ -110,7 +110,7 @@ def same_ask():
     return b, lambda code=0: run("ask", "--thread", "t1", "--merchant", "Other Shop", "--url", "https://other.example/item", "--item", s["item"], "--amount", "12.34", "--shipping", "2.00",
                                  "--tax", "0.34", "--why", "The same thing once more, at another shop this time.", "--test", code=code)
 def creates(): return sum(a[:2] == ["spend-request", "create"] for a in argvs())
-no_cancel = fake / "cancel_fail"
+no_cancel = fake / "cancel_fail"; before = {b["id"] for b in json.loads(run("list", "--all", "--json"))}
 give_up = {"the watcher": lambda b: run("wait", b, "--wake"), "the sweep": lambda b: run("sweep")}
 for who, gives_up in give_up.items():
     b, once_more = same_ask(); add(id=b, approve_by=ago(minutes=11)); n = nposts(); gives_up(b)
@@ -125,7 +125,7 @@ for who, gives_up in give_up.items():
     if who == "the watcher":   # Link lets go: the sweep's next try ends it
         no_cancel.unlink(); assert swept(b)["status"] == "expired" and nposts() == n + 1
     else:                      # or Link's own expiry passes, refused or not
-        add(id=b, expires_at=ago(minutes=1)); assert st(b)["status"] == "expired"; no_cancel.unlink()
+        add(id=b, expires_at=ago(minutes=1)); assert st(b)["status"] == "expired" and nposts() == n + 1 and "lapsed without an answer" in last_post(); no_cancel.unlink()
     once_more()
 # the owner said yes as the watcher gave up: Link refuses the cancel, and the watcher's second look fetches the card
 def beside_watcher(b, change):
@@ -143,12 +143,29 @@ buy.cmd_wait(types.SimpleNamespace(id=b, wake=True, timeout=60))
     return w.stdout
 b = ask(); add(id=b, approve_by=ago(minutes=11)); n = nposts(); beside_watcher(b, f"open({str(fake / 'status')!r}, 'w').write('approved')")
 assert st(b)["status"] == "approved" and card(b).is_file() and not cancels(b) and nposts() == n + 1 and last_post().startswith("@tester Approved in Link")
+# the yes comes after the watcher's last look, where Link would take the cancel: never canceled, the card is fetched
+for how in ("pending", "no answer"):
+    b = ask(); add(id=b, approve_by=ago(minutes=11)); n = nposts()
+    if how == "no answer": (fake / "poll_timeouts").write_text("1")
+    w = subprocess.run([sys.executable, "-I", "-c", f"""
+import sys; sys.argv = ['buy.py']; sys.path.insert(0, {str(CORE)!r}); import buy, types
+real = buy.held
+def held(*a, **k): open({str(fake / 'status')!r}, 'w').write('approved'); return real(*a, **k)
+buy.held = held; buy.cmd_wait(types.SimpleNamespace(id={b!r}, wake=True, timeout=60))
+"""], env=ENV, capture_output=True, text=True, timeout=60); (fake / "poll_timeouts").unlink(missing_ok=True)
+    assert w.returncode == 0 and not cancels(b) and st(b)["status"] == "approved" and card(b).is_file(), (how, w.stdout, w.stderr)
+    assert nposts() == n + 1 and last_post().startswith("@tester Approved in Link"), how
+# a cancel Link gives no word on doesn't count as one
+b, once_more = same_ask(); add(id=b, approve_by=ago(minutes=11)); (fake / "cancel_mute").touch(); n = nposts(); run("wait", b, "--wake")
+assert st(b)["status"] == "pending_approval" and nposts() == n and "would not cancel it" in once_more(1); (fake / "cancel_mute").unlink(); assert swept(b)["status"] == "expired"
 # a renew is on its way by the second look: the watcher writes nothing over it
 b = ask(); add(id=b, approve_by=ago(minutes=11)); n = nposts(); out = beside_watcher(b, "buy.record({'ev': 'test', 'id': b, 'renewed_by': 'pending'})")
 assert "being asked again" in out and nposts() == n and st(b)["renewed_by"] == "pending" and st(b)["status"] == "pending_approval" and not cancels(b), out
 # given up and canceled at Link: a renew's own cancel is refused there, Link says canceled, and the new prompt goes out
 b = ask(); add(id=b, approve_by=ago(minutes=11)); run("wait", b, "--wake"); no_cancel.touch(); link_says("canceled"); run("renew", b); no_cancel.unlink(); link_says("pending_approval")
 assert st(b)["renewed_by"].startswith("lsrq_")
+for b in json.loads(run("list", "--json")):   # none of these stays open: they would fill the month's cap
+    if b["id"] not in before and b["status"] in ("pending_approval", "approved") and b.get("renewed_by") != "pending": run("cancel", b["id"])
 
 # approved in Link, and nobody ever fetched the card: never asked again
 b = ask(); link_says("approved"); add(id=b, approve_by=ago(minutes=11)); run("sweep"); add(id=b, expires_at=ago(minutes=1)); s = swept(b)

@@ -27,6 +27,7 @@ elif a[:2] == ["spend-request", "retrieve"]:
         # the real link-cli leaves card out of stdout when it writes the file
     print(json.dumps([out]))
 elif a[:2] == ["spend-request", "cancel"]:
+    if os.path.exists(os.path.join(d, "cancel_mute")): sys.exit(0)   # nothing came back
     if os.path.exists(os.path.join(d, "cancel_fail")): print(json.dumps({"code": "INVALID_STATE", "message": "cannot cancel"})); sys.exit(1)
     print(json.dumps([{"id": a[2], "status": "canceled"}]))
 else: print(json.dumps({"code": "UNKNOWN", "message": "fake: " + " ".join(a)})); sys.exit(1)
