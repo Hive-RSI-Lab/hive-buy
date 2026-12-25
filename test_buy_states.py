@@ -158,6 +158,18 @@ buy.held = held; buy.cmd_wait(types.SimpleNamespace(id={b!r}, wake=True, timeout
 # a cancel Link gives no word on doesn't count as one
 b, once_more = same_ask(); add(id=b, approve_by=ago(minutes=11)); (fake / "cancel_mute").touch(); n = nposts(); run("wait", b, "--wake")
 assert st(b)["status"] == "pending_approval" and nposts() == n and "would not cancel it" in once_more(1); (fake / "cancel_mute").unlink(); assert swept(b)["status"] == "expired"
+# declined in Link while nothing here asked, and then it ran out: it ends as declined, with no Ask Link again
+b, once_more = same_ask(); add(id=b, approve_by=ago(minutes=11), expires_at=ago(minutes=1)); link_says("denied"); n = nposts()
+assert st(b)["status"] == "denied" and nposts() == n + 1 and last_post().startswith("Declined in Link") and "Ask Link again" not in last_post() and not cancels(b)
+run("sweep"); assert nposts() == n + 1 and "only an unanswered" in run("renew", b, code=1); once_more()
+# cancel and done say what Link said: no answer isn't a refusal, and done names the step that tries the cancel again
+for f, says, never in (("cancel_mute", "didn't confirm", "refused"), ("cancel_fail", "Link refused", "didn't confirm")):
+    b = approved(); (fake / f).touch(); out = run("cancel", b, code=1); p = last_post(); live = "may still be live at Link" if f == "cancel_mute" else "is still live at Link"
+    assert says in out and never not in out and says in p and never not in p and live in p and st(b)["status"] == "approved", (out, p)
+    run("done", b, "--recording", str(video), "--receipt", str(receipt)); p = last_post()
+    assert says in p and never not in p and f"buy cancel {b}" in p and "sweep" not in p and st(b)["status"] == "done", p
+    assert says in run("cancel", b); (fake / f).unlink()
+    assert "card canceled at Link" in run("cancel", b) and st(b)["revoked"] and st(b)["status"] == "done", "the step done names really cancels it"
 # a renew is on its way by the second look: the watcher writes nothing over it
 b = ask(); add(id=b, approve_by=ago(minutes=11)); n = nposts(); out = beside_watcher(b, "buy.record({'ev': 'test', 'id': b, 'renewed_by': 'pending'})")
 assert "being asked again" in out and nposts() == n and st(b)["renewed_by"] == "pending" and st(b)["status"] == "pending_approval" and not cancels(b), out

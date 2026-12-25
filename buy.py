@@ -245,6 +245,7 @@ def held(bid, wait=10.0):
 
 # ---- link-cli ----
 TIMED_OUT = "link-cli timed out"
+NO_WORD = "no answer to the cancel"
 def link(*args, timeout=120):
     if tuple(args[:2]) not in ALLOWED: raise SystemExit(f"{CMD} buy: refusing link-cli {' '.join(args[:2])}: only {sorted(ALLOWED)} (rules 1 and 3)")
     bad = [a for a in args if forbidden(str(a))]
@@ -297,10 +298,14 @@ def shred(bid):
 def revoke(bid):
     """Cancel the spend request at Link, which revokes its card: done, cancel and sweep all call this, so a card can't be fetched again."""
     j, err = link("spend-request", "cancel", bid)
-    return err or (None if j else "no answer to the cancel")
+    return err or (None if j else NO_WORD)
 def link_no(b, err):
     """Link's own error for a post. A buy from a quote was asked for in the sandbox, which can read the board: there the words stay in the ledger."""
     return "its reason is kept in this machine's buying ledger" if b.get("quote") else err
+def unconfirmed(err): return err in (NO_WORD, TIMED_OUT)   # no answer: Link may have canceled it all the same
+def not_canceled(b, err):
+    """What a post says when the cancel of a card at Link didn't come through."""
+    return ("Link didn't confirm that it canceled the card" if unconfirmed(err) else f"Link refused to cancel the card ({link_no(b, err)})") + ": cancel it in the Link app."
 def revoked(err): return {"revoked": True} if not err else {"revoke_error": err}
 def pressed(bid):
     """The recorder's own note (card-used.json, written just before each press) says the order may be in: it pressed the order button, or
@@ -363,11 +368,12 @@ def sweep_one(b):
     elif s in OPEN and not ran_out(b) and not old_card(card_path(bid)): lapse(b)
     else:   # over, or out of time: the card goes, here and at Link
         # a card file on an open ask: Link approved it and its watcher died before it could write that down
-        lost = shred(bid) and s in OPEN; unsaid = False
+        lost = shred(bid) and s in OPEN; unsaid = no = False
         if s in OPEN and not lost and not b.get("was_approved"):   # Link's word before the cancel hides it: once approved, never asked again
             j, err = link("spend-request", "retrieve", bid, timeout=30)
-            lost, unsaid = (j or {}).get("status") in APPROVED_ONCE, bool(err or not (j or {}).get("status"))
-        if not b.get("revoked"):
+            says = (j or {}).get("status"); lost, unsaid, no = says in APPROVED_ONCE, bool(err or not says), says == "denied"
+        if no: record({"ev": "sweep", "id": bid, "card_file": None, "status": "denied"})   # declined while nothing here asked Link: nothing to cancel
+        elif not b.get("revoked"):
             record({"ev": "sweep", "id": bid, "card_file": None, **revoked(revoke(bid)), **({"status": "expired"} if s not in ENDED else {}),
                     **({"was_approved": True} if lost else {}), **({"unsaid": True} if unsaid else {})})
         if lost and not b.get("unfetched"):
@@ -418,7 +424,7 @@ def settle(b, rc=None):
         shred(bid); err = revoke(bid)
         record({"ev": "checkout", "id": bid, "status": "canceled", "checkout_exit": rc, "card_file": None, "why_cancel": "the checkout stopped before the order button", **revoked(err)})
         post(get(bid, exact=True), f"{wake_name(b)}The checkout for {b.get('item')} at {b.get('merchant')} stopped before the order button: nothing was bought. "
-             + ("The card is canceled at Link." if not err else f"Link refused to cancel the card ({link_no(b, err)}): cancel it in the Link app."), as_="buy")
+             + ("The card is canceled at Link." if not err else not_canceled(b, err)), as_="buy")
     else: record({"ev": "checkout", "id": bid, "status": "approved", "checkout_exit": rc})
     return get(bid, exact=True)["status"]
 def close_quoted(b):
@@ -435,7 +441,7 @@ def unposted(b): return bool(b.get("quote") and b.get("status") == "done" and no
 def post_closed(b):
     """The recording and the receipt stay out of the thread: a boxed agent can read the board's files. The sweep tries again until it is out."""
     ok = post(b, f"{wake_name(b)}Bought: {b['item']} at {b['merchant']}, charged {fmt(b['charged'], b['currency'])}, exactly what was approved. "
-              + ("The card is canceled at Link." if b.get("revoked") else f"Link refused to cancel the card ({link_no(b, b.get('revoke_error'))}): cancel it in the Link app.")
+              + ("The card is canceled at Link." if b.get("revoked") else not_canceled(b, b.get('revoke_error')))
               + " The recording and the receipt are kept outside the thread.", as_="buy")
     record({"ev": "posted", "id": b["id"], "done_post": ok is not False})
 def to_check(b, why):
@@ -1499,7 +1505,7 @@ def cmd_done(a):
     b = get(b["id"])
     over = charged is not None and charged > b["amount"]
     lead = (f"Bought: {b['item']} at {b['merchant']}" + (f", charged {fmt(charged, b['currency'])}" if charged is not None else "") +
-            ". The card file is deleted" + (" and the card is canceled at Link." if not err else f"; canceling the card at Link FAILED ({link_no(b, err)}): {CMD} buy sweep retries.") +
+            ". The card file is deleted" + (" and the card is canceled at Link." if not err else f". {not_canceled(b, err)} Or try {CMD} buy cancel {b['id']}.") +
             " Recording and receipt attached." + (" CHARGED MORE THAN APPROVED: this is a breach of the rule, say why." if over else ""))
     ok = post(b, lead, files=[a.recording, a.receipt])
     record({"ev": "posted", "id": b["id"], "done_post": ok is not False})
@@ -1528,14 +1534,14 @@ def cmd_cancel(a):
         if b["status"] in ENDED:
             if b.get("revoked"): print(f"{bid} already {b['status']}, card canceled at Link"); return
             err = revoke(bid); record({"ev": "revoke", "id": bid, "card_file": None, **revoked(err)})
-            print(f"{bid} already {b['status']}; " + ("card canceled at Link" if not err else f"Link refused the cancel: {err}")); return
+            print(f"{bid} already {b['status']}; " + ("card canceled at Link" if not err else "Link didn't confirm the cancel" if unconfirmed(err) else f"Link refused the cancel: {err}")); return
         err = revoke(bid)
         record({"ev": "cancel_failed" if err else "cancel", "id": bid, "card_file": None, "why_cancel": why, **revoked(err), **({} if err else {"status": "canceled"})})
     b = get(bid, exact=True)
     if err:
-        post(b, f"Tried to cancel the request for {b['item']} at {b['merchant']}, but Link refused ({link_no(b, err)}). The card file here is deleted,"
-             f" but the request is still live at Link: decline or cancel it in the Link app. Retry: {CMD} buy cancel {bid}")
-        die(f"Link refused the cancel: {err}")
+        post(b, f"Tried to cancel the request for {b['item']} at {b['merchant']}, but " + ("Link didn't confirm it" if unconfirmed(err) else f"Link refused ({link_no(b, err)})") + ". The card file here is deleted,"
+             f" but the request {'may still be' if unconfirmed(err) else 'is still'} live at Link: decline or cancel it in the Link app. Retry: {CMD} buy cancel {bid}")
+        die("Link didn't confirm the cancel" if unconfirmed(err) else f"Link refused the cancel: {err}")
     post(b, f"Canceled the request for {b['item']} at {b['merchant']}" + ((f". `{b.get('agent')}` gives this reason: \"{why}\"" if b.get("quote") else f": {why}") if why else "") + ". Nothing bought; the card is canceled at Link.")
 
 def cmd_checked(a):
@@ -1551,7 +1557,7 @@ def cmd_checked(a):
         shred(bid); err = revoke(bid)
         record({"ev": "done", "id": bid, "status": "done", "checked": "ordered", "charged": charged, "recording": b.get("recording"), "card_file": None, **revoked(err)} if a.ordered else
                {"ev": "cancel", "id": bid, "status": "canceled", "checked": "not ordered", "why_cancel": "the owner looked: no order at the shop", "card_file": None, **revoked(err)})
-    b = get(bid, exact=True); card = " The card is canceled at Link." if not err else f" Link refused to cancel the card ({link_no(b, err)}): cancel it in the Link app."
+    b = get(bid, exact=True); card = " The card is canceled at Link." if not err else " " + not_canceled(b, err)
     post(b, (f"The owner looked: {b['item']} was ordered at {b['merchant']}" + (f", charged {fmt(charged, b['currency'])}" if charged is not None else "") + "." if a.ordered else
              f"The owner looked: there is no order for {b['item']} at {b['merchant']}. Nothing was bought.") + card, as_="buy")
 
