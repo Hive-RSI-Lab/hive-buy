@@ -24,7 +24,7 @@ password field, or a text field drawn as discs); anything else stops with exit 4
 After the run every distinct frame (ffmpeg's mpdecimate drops near-duplicates, so a frame that differs only slightly from the last
 kept one, such as a caret, is not read) and every screenshot is OCR'd twice, as is and sharpened 3x for small faint text; lines of
 only digits are joined, so a number wrapped over two lines is still read. If any shows a full card number (a Luhn-valid 13-19 digit
-run, or 12 digits of this card), every recording and screenshot is deleted and it exits 3. Files are written to DIR/.stage-* and
+run that starts 2 to 6, or 12 digits of this card), every recording and screenshot is deleted and it exits 3. Files are written to DIR/.stage-* and
 move into DIR only after a clean scan; the stage is deleted on any exit, a kill (INT, TERM, HUP) included.
 
 --contact FILE is the person's own details, a JSON file opened without following a symlink, owned by this user and readable by
@@ -573,7 +573,10 @@ const isHint = (d) => {  // edit distance to the best-fitting stretch of 1234 re
   for (let i = 0; i < d.length; i++) { const next = [i + 1]; for (let j = 0; j < h.length; j++) next.push(Math.min(row[j] + (d[i] !== h[j]), row[j + 1] + 1, next[j] + 1)); row = next; }
   return Math.min(...row) <= 3;
 };
-const cardLike = (d) => d.length >= 13 && d.length <= 19 && d.replace(/^0+/, '').length >= 13 && d.replace(/[^0]/g, '').length * 2 <= d.length && !isHint(d) && luhn(d);
+// A card's first digit is 2 to 6 (Visa 4, Mastercard 2 and 5, Amex, Diners and JCB 3, Discover, UnionPay and Maestro 5 and 6), as
+// buy.py and order.py already hold. JLCPCB numbers a stencil SO<11 digits>-<8 digits>A, 19 digits led by a 1; one in ten passes Luhn
+// and wiped a clean recording (2026-12-25). This card's own digits are still caught whole by `mine`, whatever they start with.
+const cardLike = (d) => d.length >= 13 && d.length <= 19 && d.replace(/^0+/, '').length >= 13 && /^0*[2-6]/.test(d) && d.replace(/[^0]/g, '').length * 2 <= d.length && !isHint(d) && luhn(d);
 export function leaks(text, card) {
   const num = card ? String(card.number).replace(/\D/g, '') : '';
   const mine = (d) => num.length >= 13 && (d.includes(num.slice(0, 12)) || d.includes(num.slice(-12)));
