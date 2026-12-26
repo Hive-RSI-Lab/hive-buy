@@ -106,6 +106,11 @@ ok(m.leaks('SO12601010935-27182812A\\nCard 4242 4242 4242 4242'), 'a card beside
 ok(m.leaks('1260101093527182812', {{number: '1260101093527182812'}}), 'this card is caught whatever it starts with');
 for (const x of ['2223 0031 2200 3222', '3782 822463 10005', '3056 9300 0902 0004', '3566 0020 2036 0505', '4000 0566 5566 5556', '5555 5555 5555 4444', '6011 1111 1111 1117', '6200 0000 0000 0005']) ok(m.leaks(x) || x.replace(/[^0]/g, '').length * 2 > x.replace(/ /g, '').length, 'a card of each network: ' + x);
 for (const x of ['1234 1234 1234 1238', '1234 1204 1234 1234', '1294 1234 1234 1234', '1234 1234 1234 1234', '1234 1234 12734 1236', '1734 1234 12734 1235', '1234 1234 134 1237']) ok(!m.leaks('Card number\\n' + x + '\\nMM / YY'), 'an empty card field\\'s hint, misread: ' + x);
+// four or five of the usual slips that start with a 2-6 and pass Luhn; the last two were read off degraded frames of the fixture
+for (const x of ['fizae 6 1204 1254 1054 |', '[iz5 1204 1204 1254', 'fiz24 1294 1294 1204 |', '[iz64 1294 1204 1204', '254 1204 1204 1294', '[i234 1736 1734 1238', '(i236 1734 1738 1234 |']) ok(!m.leaks('Card (cross-origin frame)\\n' + x + '\\nMM / YY'), 'the hint with its 3s misread: ' + x);
+ok(m.leaks('6 1204 1254 1054', {{number: '6120412541054'}}) === 'own' && m.leaks('5204 1204 1204 1254', {{number: '5204120412041254'}}) === 'own', 'this card is caught even with a misread hint\\'s digits');
+ok(m.leaks('4242 4242 4242 4242', {{number: '4242424242424242'}}) === 'own' && m.leaks('5555 5555 5555 4444\\nCard 4242 4242 4242 4242', {{number: '4242424242424242'}}) === 'own', 'own: this card, also below another');
+ok(m.leaks('5555 5555 5555 4444', {{number: '4242424242424242'}}) === 'shape' && m.leaks('4242 4242\\n4242 4242') === 'shape' && m.leaks('Total $37.63', {{number: '4242424242424242'}}) === false, 'shape: a card, not this one');
 ok(m.leaks('1234 1234 1234 1294', {{number: '1234123412341294'}}), 'this card is caught even when it looks like the hint');
 ok(!m.leaks('Email address *\\ne000000000000006080\\nOrder number'), 'a masked field read as zeros'); ok(m.leaks('0 4242 4242 4242 4242'), 'a zero before a card');
 ok(!m.leaks('Email address *\\n0200000000060000060\\nOrder number'), 'a masked field read as 02 then mostly zeros'); ok(m.leaks('4000 0566 5566 5556'), 'a card with a few zeros');
