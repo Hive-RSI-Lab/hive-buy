@@ -100,6 +100,11 @@ ok(m.leaks('Card 4242 4242 4242 4242'), 'spaced 4242'); ok(m.leaks('5555-5555-55
 ok(m.leaks('x 424242424242 y', {{number: '4242424242424242'}}), '12 digits of this card');
 ok(!m.leaks('Order 55120 total $37.63 card ending 4242 phone 415 555 0100'), 'a receipt'); ok(!m.leaks('Tracking 1Z999AA10123456784'), 'tracking');
 ok(!m.leaks('1234 5678 9012 3456'), 'not Luhn');
+// JLCPCB's number for a stencil is 19 digits led by a 1, and this one passes Luhn: no card starts with 1, so it isn't one
+ok(!m.leaks('SO12601010935-27182812A') && !m.leaks('1260101093527182812'), 'a JLC stencil number');
+ok(m.leaks('SO12601010935-27182812A\\nCard 4242 4242 4242 4242'), 'a card beside a JLC stencil number');
+ok(m.leaks('1260101093527182812', {{number: '1260101093527182812'}}), 'this card is caught whatever it starts with');
+for (const x of ['2223 0031 2200 3222', '3782 822463 10005', '3056 9300 0902 0004', '3566 0020 2036 0505', '4000 0566 5566 5556', '5555 5555 5555 4444', '6011 1111 1111 1117', '6200 0000 0000 0005']) ok(m.leaks(x) || x.replace(/[^0]/g, '').length * 2 > x.replace(/ /g, '').length, 'a card of each network: ' + x);
 for (const x of ['1234 1234 1234 1238', '1234 1204 1234 1234', '1294 1234 1234 1234', '1234 1234 1234 1234', '1234 1234 12734 1236', '1734 1234 12734 1235', '1234 1234 134 1237']) ok(!m.leaks('Card number\\n' + x + '\\nMM / YY'), 'an empty card field\\'s hint, misread: ' + x);
 ok(m.leaks('1234 1234 1234 1294', {{number: '1234123412341294'}}), 'this card is caught even when it looks like the hint');
 ok(!m.leaks('Email address *\\ne000000000000006080\\nOrder number'), 'a masked field read as zeros'); ok(m.leaks('0 4242 4242 4242 4242'), 'a zero before a card');
@@ -629,6 +634,10 @@ def live():
         assert json.loads(rec("scan", leak, code=3))["card_number_seen"] is True
         other = png("other", '<body style="font:22px sans-serif;margin:30px">Paid with 5555555555554444</body>')
         rec("scan", other, code=3)  # any Luhn-valid number counts, not only this card's
+        # a JLCPCB stencil line, read by OCR: clean; with a card number on the same page it is still caught
+        jlc = '<body style="font:22px sans-serif;margin:30px"><p>SO12601010935-27182812A</p>%s<p>Total $23.04</p></body>'
+        assert json.loads(rec("scan", png("jlcso", jlc % "")))["card_number_seen"] is False
+        rec("scan", png("jlcsoleak", jlc % "<p>Card 4242 4242 4242 4242</p>"), code=3)
         # small grey text and a number wrapped over two lines: the second, sharpened OCR pass reads them
         rec("scan", png("faint", '<body style="font:22px sans-serif;margin:30px"><p style="font:11px sans-serif;color:#aaa">Paid with 4242 4242 4242 4242</p>'
                         '<p style="font:16px sans-serif;color:#ccc">Card 5555 5555 5555 4444</p></body>'), code=3)
