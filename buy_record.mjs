@@ -566,39 +566,45 @@ const luhn = (d) => { let s = 0; for (let i = 0; i < d.length; i++) { let n = +d
 // rich in zeros about 1 time in 350,000 at 16 digits (1 in 20,000 at 13), and this card's own digits are still caught whole by `mine` below.
 // An empty card field's usual hint is "1234 1234 1234 1234", and OCR gets a digit or two of it wrong now and then ("1234 1234 1234
 // 1238", read off a compressed frame, passes Luhn and would delete a clean recording), or adds or drops one ("1734 1234 12734 1234"):
-// a run at most 3 wrong, added or dropped digits off that pattern is the hint, not a card. A random card number comes that close
-// about 1 time in 1.5 million at 13 digits, 1 in 660 million at 16, and this card's own digits are still caught whole by `mine`.
-const isHint = (d) => {  // edit distance to the best-fitting stretch of 1234 repeated
-  const h = '1234'.repeat(7); let row = Array(h.length + 1).fill(0);
-  for (let i = 0; i < d.length; i++) { const next = [i + 1]; for (let j = 0; j < h.length; j++) next.push(Math.min(row[j] + (d[i] !== h[j]), row[j + 1] + 1, next[j] + 1)); row = next; }
+// a run at most 3 wrong, added or dropped digits off that pattern is the hint, not a card.
+// A compressed frame blown up 3x gets more of the grey hint wrong, in the same few ways each time ("[i234 1736 1734 1238",
+// read off a degraded frame 2026-12-25): four such slips can start with a 2-6 and pass Luhn. Those slips count half.
+// A random card number that starts with a 2-6 is taken for the hint 1 time in 300,000 at 13 digits, 1 in 2 million at 14, 1 in 14
+// million at 15 and 1 in 100 million at 16 (counted exactly). The worst first six digits, 412341, lose 1 in 4,800 at 16.
+// This card's own digits are still caught whole by `mine`.
+const SLIP = { 1: '7', 2: '07', 3: '059', 4: '68' };
+const isHint = (d) => {  // edit distance to the best-fitting stretch of 1234 repeated, a usual slip counted as half
+  const h = '1234'.repeat(7), off = (x, y) => x === y ? 0 : SLIP[y].includes(x) ? 0.5 : 1; let row = Array(h.length + 1).fill(0);
+  for (let i = 0; i < d.length; i++) { const next = [i + 1]; for (let j = 0; j < h.length; j++) next.push(Math.min(row[j] + off(d[i], h[j]), row[j + 1] + 1, next[j] + 1)); row = next; }
   return Math.min(...row) <= 3;
 };
 // A card's first digit is 2 to 6 (Visa 4, Mastercard 2 and 5, Amex, Diners and JCB 3, Discover, UnionPay and Maestro 5 and 6), as
 // buy.py and order.py already hold. JLCPCB numbers a stencil SO<11 digits>-<8 digits>A, 19 digits led by a 1; one in ten passes Luhn
 // and wiped a clean recording (2026-12-25). This card's own digits are still caught whole by `mine`, whatever they start with.
 const cardLike = (d) => d.length >= 13 && d.length <= 19 && d.replace(/^0+/, '').length >= 13 && /^0*[2-6]/.test(d) && d.replace(/[^0]/g, '').length * 2 <= d.length && !isHint(d) && luhn(d);
+// 'own': 12 digits in a row of this card. 'shape': a number that could be a card, this one misread or another. false: neither.
 export function leaks(text, card) {
   const num = card ? String(card.number).replace(/\D/g, '') : '';
   const mine = (d) => num.length >= 13 && (d.includes(num.slice(0, 12)) || d.includes(num.slice(-12)));
   // A number wrapped over lines ("4242 4242" / "4242 4242"): lines of only digits are joined (blank lines don't break the run).
   // Any joined run holding 12 digits of this card counts; a Luhn-valid 13-19 digit run counts only if built from card-shaped groups
   // of 4-6 digits, so a phone number next to a zip code isn't taken for a card.
-  let run = '', groups = '';
-  const broken = () => { const r = run, g = groups; run = groups = ''; return mine(r) || cardLike(g); };
+  let run = '', groups = '', shape = false;
+  const broken = () => { const r = run, g = groups; run = groups = ''; if (cardLike(g)) shape = true; return mine(r); };
   for (const line of text.split('\n')) {
-    for (const m of line.matchAll(/\d(?:[ -]?\d){12,18}/g)) { if (cardLike(m[0].replace(/\D/g, ''))) return true; }
-    if (mine(line.replace(/\D/g, ''))) return true;
+    for (const m of line.matchAll(/\d(?:[ -]?\d){12,18}/g)) { if (cardLike(m[0].replace(/\D/g, ''))) shape = true; }
+    if (mine(line.replace(/\D/g, ''))) return 'own';
     if (!line.trim()) continue;
     if (/^[\d\s-]+$/.test(line)) {
       run += line.replace(/\D/g, '');
       if (line.trim().split(/[\s-]+/).every((x) => /^\d{4,6}$/.test(x))) groups += line.replace(/\D/g, '');
-      else { if (cardLike(groups)) return true; groups = ''; }
-      if (mine(run)) return true;
+      else { if (cardLike(groups)) shape = true; groups = ''; }
+      if (mine(run)) return 'own';
       continue;
     }
-    if (broken()) return true;
+    if (broken()) return 'own';
   }
-  return broken();
+  return broken() ? 'own' : shape && 'shape';
 }
 function ocr(img) {  // { text }, or { why } it couldn't be read ({ missing } when tesseract isn't there at all)
   return new Promise((ok) => {
@@ -641,15 +647,15 @@ async function scan(files, card, contact = null) {
       for (const x of readdirSync(dir).sort()) imgs.push({ img: join(dir, x), from: f });
       if (!imgs.some((x) => x.from === f)) throw new Error('no frames in ' + basename(f));
     }
-    const hits = new Set(), personal = new Set(), again = []; let i = 0;
-    const read = async (it) => { const r = await ocr(it.img); if (r.text == null) return r; if (leaks(r.text, card)) hits.add(it.from); if (contactLeaks(r.text, contact, card)) personal.add(it.from); return null; };
+    const hits = new Set(), own = new Set(), personal = new Set(), again = []; let i = 0;
+    const read = async (it) => { const r = await ocr(it.img); if (r.text == null) return r; const l = leaks(r.text, card); if (l) hits.add(it.from); if (l === 'own') own.add(it.from); if (contactLeaks(r.text, contact, card)) personal.add(it.from); return null; };
     await Promise.all(Array.from({ length: Math.max(2, Math.min(8, availableParallelism() >> 1)) }, async () => {
       while (i < imgs.length) { const it = imgs[i++], bad = await read(it); if (bad) again.push({ it, bad }); }
     }));
     if (again.some((x) => x.bad.missing)) throw new Error("tesseract isn't installed, so no frame could be read");
     for (const { it, bad } of again) { const b = await read(it); if (b) throw new Error('tesseract could not read a frame of ' + basename(it.from) + ' twice (' + bad.why + '; then ' + b.why + ')'); }
     const reread = again.length ? { frames_reread: again.length, reread_why: again[0].bad.why } : {};
-    return { frames: imgs.length / 2, hits: [...hits], contact: [...personal], reread };
+    return { frames: imgs.length / 2, hits: [...hits], own: [...own], contact: [...personal], reread };
   } finally { rmSync(work, { recursive: true, force: true }); scanDirs.delete(work); }
 }
 process.on('exit', () => { for (const d of scanDirs) try { rmSync(d, { recursive: true, force: true }); } catch {} });
@@ -1272,7 +1278,7 @@ async function run(a) {
   try { r = await scan(still ? [...files, still] : files, card, seen); } catch (e) { wipe(); die('the OCR check failed (' + clean(e.message.split('\n')[0], card) + '): the unscanned recording is deleted' + (code ? '. Before that: ' + why : ''), 1); }
   if (r.hits.length) {
     wipe();
-    die(`a card number showed in ${r.hits.map((f) => basename(f)).join(', ')}: the recording and screenshots are deleted. Do not post any of it; say so in the thread.` + (code ? ' Before that: ' + why : ''), 3);
+    die(`a card number showed in ${r.hits.map((f) => basename(f)).join(', ')}: the recording and screenshots are deleted. Do not post any of it; say so in the thread.` + (r.own.length ? ` This card's own number was in ${r.own.map((f) => basename(f)).join(', ')}.` : card ? " Neither the first nor the last 12 digits of this card were read whole: it may be this card misread, or something else." : '') + (code ? ' Before that: ' + why : ''), 3);
   }
   if (r.contact.length) {
     wipe();
@@ -1294,7 +1300,7 @@ else if (a[0] === 'scan') {
   if (!files.length) die('scan FILE...', 2);
   for (const f of files) if (!existsSync(f) || !statSync(f).isFile()) die('no file ' + f, 2);
   let r; try { r = await scan(files, card, contact); } catch (e) { die(e.message); }
-  console.log(JSON.stringify({ frames_scanned: r.frames, ...r.reread, card_number_seen: r.hits.length > 0, in: r.hits.map((f) => basename(f)),
+  console.log(JSON.stringify({ frames_scanned: r.frames, ...r.reread, card_number_seen: r.hits.length > 0, ...(r.hits.length ? { own_card_in: card ? r.own.map((f) => basename(f)) : null } : {}), in: r.hits.map((f) => basename(f)),
     contact_seen: r.contact.length > 0, contact_in: r.contact.map((f) => basename(f)) }));
   process.exit(r.hits.length || r.contact.length ? 3 : 0);
 } else die('usage: buy_record.mjs run [--dry] --steps F --card F [--contact F] --out DIR --allow-host HOST --max-total N | scan [--card F] [--contact F] FILE...', 2);
