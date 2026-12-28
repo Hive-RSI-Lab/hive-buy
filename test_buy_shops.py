@@ -15,8 +15,8 @@ board.write_text("".join(json.dumps(x) + "\n" for x in (
 ENV = {**os.environ, "HIVE_CMD": "hive", "HIVE_LINK_CLI": str(CORE / "testdata" / "fake_link_cli.py"), "HIVE_BUY_HOME": str(state), "HIVE_BIN": str(h2stub),
        "FAKE_LINK_DIR": str(fake), "HIVE_NAME": "tester", "HIVE_BUY_NOWATCH": "1", "HIVE_BUY_BOARD": str(board)}
 ENV.pop("HIVE_BUY_NOPOST", None); ENV.pop("H2_BUY_NOPOST", None)
-def run(*a, code=0):
-    if a[0] == "ask": over()
+def run(*a, code=0, beside=False):
+    if a[0] == "ask" and not beside: over()
     p = subprocess.run([sys.executable, "-I", str(CORE / "buy.py"), *a], env=ENV, capture_output=True, text=True)
     assert p.returncode == code, f"{a}: exit {p.returncode}, want {code}\n{p.stdout}\n{p.stderr}"
     return p.stdout + p.stderr
@@ -241,6 +241,75 @@ assert "a test ask makes; it would ask Link for $37.63" in run(*ask("McMaster-Ca
 assert len(creates()) == n and (state / "buys.jsonl").read_text() == ledger and posts.read_text() == nposts, "--check must not reach Link or post"
 assert (state / "buy-shops.jsonl").read_text() == shoplog, "--check writes no shop choice"
 
+# 6c2. (h2-buy rung "A charge that moves after the order") a shop that takes the money when the parcel ships can't be paid with a Link card, whatever
+# its "pays" says: the card is for one fixed total and lapses hours after the ask. As the best shop it gets the shop choice, picked it is refused
+LATE = {**FRESH[0], "charges": "at shipping"}; TAKES = "takes the money, or works out the final total, when the order ships"; WHY = f"McMaster-Carr {TAKES}"
+def late(shops, *more, code=1, merchant="McMaster-Carr", test=False, beside=False):
+    x = next(x for x in shops if x["name"] == merchant)
+    return run(*ask(merchant, x["url"], x["total"], x["shipping"], "--shops", shops_file(shops), *more, test=test), code=code, beside=beside)
+n, nposts = len(creates()), posts.read_text()
+for test in (False, True):
+    out = late([LATE, FRESH[1]], "--check", code=7, test=test); assert f"check: the best shop, McMaster-Carr, {TAKES}" in out, out
+for more in ((), ("--check",)): assert f"{WHY}" in late([FRESH[1], LATE], *more) and "so a Link card can't pay it" in late([FRESH[1], LATE], *more)
+for bad in ("later", "at Shipping time", ["at order"], True, 0): assert "\"charges\" must be one of at order, at shipping" in late([{**FRESH[0], "charges": bad}, FRESH[1]])
+assert len(creates()) == n and posts.read_text() == nposts, "a refused or checked ask must not reach Link or post"
+out = late([{**LATE, "charges": "At  Shipping"}, FRESH[1]], code=7); body, card = last_card()
+assert len(creates()) == n and card["status"] == "choose" and card["merchant"] == "McMaster-Carr" and f"it can't take a Link card ({TAKES}" in body, body
+assert card["shops"][0]["pays"] == "no-one-time-card" and card["shops"][0]["charges"] == "at shipping" and "Pay by Link at Bolt Depot" in card["ways"][0]["text"], card
+# a next shop that charges at shipping is not offered as the Link one
+late([{**CART[0], "quoted": day(1)}, LATE, FRESH[1]], code=7); assert "Pay by Link at Bolt Depot" in last_card()[1]["ways"][0]["text"], last_card()[1]
+# a shop that sends an invoice keeps that reason, whenever it takes the money
+assert "the best shop, Acme Fasteners, invoice only:" in late([{**CART[0], "quoted": day(1), "charges": "at shipping"}, FRESH[1]], "--check", code=7, merchant="Acme Fasteners")
+# "at order" goes ahead with no note; with no "charges" the ask goes ahead and says to look it up; a test ask says nothing
+assert "takes the money" not in late([{**FRESH[0], "charges": "at order"}, FRESH[1]], code=0) and last_card()[1]["shops"][0]["charges"] == "at order"
+assert "note: --shops doesn't say when McMaster-Carr takes the money" in late(FRESH, "--check", code=0) and "takes the money" not in late(FRESH, code=0, test=True)
+assert len(creates()) == n + 2
+for k in ("charge", "Charges", "charged "): assert "the key is \"charges\"" in late([{**FRESH[0], k: "at shipping"}, FRESH[1]])
+# the mark comes after a first ask: that request is not asked again, by ask's own advice, by renew, or by the card's button (which runs renew).
+# --check says the same and writes nothing down; the choice goes out once the old request is ended
+def asked(o): return re.search(r"(lsrq_\w+)\s+pending_approval", o)[1]
+def ran_out(bid, **kw): (state / "buys.jsonl").open("a").write(json.dumps({"id": bid, "ev": "test", "approve_by": "2026-01-01T00:00:00+00:00", **kw}) + "\n")
+def marked(bid): return next((True for l in (state / "buys.jsonl").read_text().splitlines() if (e := json.loads(l)).get("id") == bid and e.get("late")), None)
+old = asked(late(FRESH, code=0)); ran_out(old); n = len(creates()); led = (state / "buys.jsonl").read_text()
+assert f"buy renew {old}" in late(FRESH, "--check", beside=True), "with no mark a lapsed prompt can be asked again"
+for more in (("--check",), ()):
+    out = late([LATE, FRESH[1]], *more, beside=True); assert WHY in out and f"buy cancel {old}" in out and "renew" not in out, out
+    if more: assert (state / "buys.jsonl").read_text() == led, "--check wrote to the ledger"
+assert marked(old) is True and WHY in run("renew", old, code=1) and len(creates()) == n
+run("cancel", old); late([LATE, FRESH[1]], code=7, beside=True); assert len(creates()) == n
+# one the ledger already calls expired holds nothing up, so the choice goes out, and its card's button is refused too. Known by its address
+# when the shop's name is written another way; another thing at the same shop is left alone
+old = asked(late(FRESH, code=0)); ran_out(old, status="expired"); other = asked(run(*[("Other kit" if x.startswith("M3 screw kit") else x) for x in ask("McMaster-Carr", FRESH[0]["url"], "37.63", "8.50", "--shops", shops_file(FRESH), test=False)], beside=True))
+n = len(creates()); late([{**LATE, "name": "McMaster"}, FRESH[1]], code=7, merchant="McMaster", beside=True)
+assert marked(old) is True and WHY in run("renew", old, code=1) and marked(other) is None and len(creates()) == n
+run("cancel", other)
+# two sellers at one web address: the one the file says charges at order is not marked, and can be asked again
+S1 = {**FRESH[0], "name": "Seller One", "url": "https://www.ebay.ca/itm/1", "charges": "at order"}; S2 = {**FRESH[1], "name": "Seller Two", "url": "https://www.ebay.ca/itm/2", "charges": "at shipping"}
+old = asked(late([S1, S2], code=0, merchant="Seller One")); ran_out(old); out = late([S1, S2], merchant="Seller One", beside=True)
+assert f"buy renew {old}" in out and TAKES not in out and marked(old) is None, out
+new = asked(run("renew", old)); assert marked(new) is None; run("cancel", new)
+# with a name the file doesn't have, an address that two sellers share says nothing unless both are marked
+old = asked(late([{**S1, "name": "Seller 1"}, S2], code=0, merchant="Seller 1")); ran_out(old, status="expired")
+late([S2, S1], "--check", code=7, merchant="Seller Two", beside=True); late([S2, S1], code=7, merchant="Seller Two", beside=True); assert marked(old) is None
+late([{**S1, "charges": "at shipping"}, S2], code=7, merchant="Seller One", beside=True); assert marked(old) is True
+# another agent marks it: the first agent's request is not asked again, lapsed or with its prompt still open. A bought one gets no mark, nor a second mark
+def by(name, *a, **kw):
+    ENV["HIVE_NAME"] = name
+    try: return late(*a, **kw)
+    finally: ENV["HIVE_NAME"] = "tester"
+done = asked(late(FRESH, code=0)); ran_out(done, status="done"); was = asked(late(FRESH, code=0, beside=True)); ran_out(was, status="expired")
+n = len(creates()); by("other", [LATE, FRESH[1]], code=7, beside=True)
+assert marked(was) is True and marked(done) is None and WHY in run("renew", was, code=1) and len(creates()) == n
+led = [json.loads(l) for l in (state / "buys.jsonl").read_text().splitlines()]; by("other", [LATE, FRESH[1]], code=7, beside=True)
+assert not [e for e in (json.loads(l) for l in (state / "buys.jsonl").read_text().splitlines()[len(led):]) if e.get("late")], "marked twice"
+# one whose order button was pressed gets no mark (it would move the "updated" its reminder counts from); an approved one does
+for st, want in (("ordered, not confirmed", None), ("check the order", None), ("approved", True)):
+    o = asked(late(FRESH, code=0)); ran_out(o, status=st, checkout_exit=0, told=True); by("other", [LATE, FRESH[1]], code=7, beside=True)
+    assert marked(o) is want, (st, marked(o)); ran_out(o, status="canceled", was_approved=False)   # the next parts ask for this same thing again
+old = asked(late(FRESH, code=0)); n = len(creates()); by("other", [LATE, FRESH[1]], code=7, beside=True); out = run("renew", old, code=1)
+assert marked(old) is True and WHY in out and f"buy cancel {old}" in out and "approve it there" not in out and len(creates()) == n, out
+run("cancel", old)
+
 # stock_line is pure (no recorder), so it sits before section 7's skip: the words as written, one inside a longer one goes, counted
 # words lead, only whole words fit (Universal-Solder's checkout, 2026-12-02, read four words for one backorder and the cap cut the
 # last mid-word)
@@ -249,6 +318,62 @@ assert _buy.stock_line(["backorder", "available on backorder", "backordered", "1
     "1 item on backorder; available on backorder; backordered"
 assert _buy.stock_line(["sold out", "only 3 left in stock"]) == "only 3 left in stock; sold out" and _buy.stock_line([]) == "in stock"
 assert len(_buy.stock_line([f"word number {i} on backorder" for i in range(9)])) <= 66
+
+# 6d. (h2-buy rung "Right delivery place on the ask") with delivery details saved, the ask says which city the parcel goes to, in the post
+# and in Link, and nothing else of theirs. A real ask whose shops were quoted for another province, or don't say, is refused
+VAN = {"email": "robin.madeup@example.com", "phone": "+1 604 555 0147", "name": "Robin Q Madeup",
+       "address": {"line1": "4821 Quince Hollow Lane", "line2": "Unit 312", "city": "Vancouver", "state": "BC", "postal_code": "V5K 0A1", "country": "CA"}}
+savedf = state / "buy-contact.json"
+def save(**ad): savedf.unlink(missing_ok=True); savedf.write_text(json.dumps({**VAN, "address": {**VAN["address"], **ad}})); savedf.chmod(0o600)
+def there(v, *more, real=True, code=0, second=None):
+    """The McMaster ask with both shops quoted for v (None: no "area" at all)."""
+    at = lambda x, v: {**x, **({"area": v} if v else {})}
+    return run(*ask("McMaster-Carr", "https://www.mcmaster.com/91290A113", "37.63", "8.50", "--shops", shops_file([at(FRESH[0], v), at(FRESH[1], second or v)]), *more, test=not real), code=code)
+def bid_of(o): return re.search(r"(lsrq_\w+)\s+pending_approval", o)[1]
+def private(t): assert not [w for w in ("Quince", "4821", "Unit 312", "Robin", "Madeup", "madeup", "555", "0147", "V5K") if w in t], t
+save(); n, nposts = len(creates()), posts.read_text()
+for v, second, why in ((None, None, "McMaster-Carr doesn't say which province"), ("ON, Canada", None, "McMaster-Carr was quoted for ON, Canada"),
+                       ("BC, Canada", "NY, USA", "Bolt Depot was quoted for NY, USA")):
+    for more in ((), ("--check",)):
+        out = there(v, *more, second=second, code=1); assert why in out and "the parcel goes to Vancouver, BC, Canada" in out, out
+        private(out)
+for v in ("BC", "British Columbia, Canada", "BC, Mexico", "4821 Quince"): assert "\"area\" is the province or state" in there(v, code=1)
+assert "Delivers to Vancouver, BC, Canada." in there("BC, Canada", "--check")
+assert len(creates()) == n and posts.read_text() == nposts, "a refused or checked ask must not reach Link or post"
+out = there("bc, ca"); body, card = last_card(); ctx = creates()[-1][creates()[-1].index("--context") + 1]; bid = bid_of(out)   # the short form of the same place
+assert len(creates()) == n + 1 and "Delivers to Vancouver, BC, Canada." in body.split("```")[0] and ctx.startswith("Delivers to Vancouver, BC, Canada. "), (body, ctx)
+assert "in its own account" not in body and [x["area"] for x in card["shops"]] == ["BC, Canada"] * 2, body
+for t in (out, body, json.dumps(creates()[-1])): private(t)
+# a prompt that lapsed is asked again for the same province only
+def lapse(bid): (state / "buys.jsonl").open("a").write(json.dumps({"id": bid, "ev": "test", "status": "expired", "approve_by": "2026-01-01T00:00:00+00:00"}) + "\n")
+lapse(bid); save(city="Calgary", state="AB", postal_code="T2P 0A1"); assert "the delivery details changed since" in run("renew", bid, code=1) and len(creates()) == n + 1
+save(); nid = bid_of(run("renew", bid)); assert "Delivers to Vancouver, BC, Canada." in last_card()[0] and len(creates()) == n + 2
+# approved for Vancouver, then the saved city changes: the checkout doesn't start
+(fake / "status").write_text("approved"); run("wait", nid); (fake / "status").write_text("pending_approval")
+for ad in ({"city": "Burnaby"}, {"city": "Calgary", "state": "AB"}):
+    save(**ad); assert "the delivery place isn't the one approved with" in run("record", nid, "--steps", str(wsteps), code=1)
+# a file Python can't read but the recorder can (one byte that isn't UTF-8) is refused here, given with --contact or saved
+odd = tmp / "odd.json"
+for f in (odd, savedf):
+    save(); f.write_bytes(json.dumps({**VAN, "note": "@", "address": {**VAN["address"], "city": "Calgary", "state": "AB"}}).encode().replace(b"@", b"\xe9")); f.chmod(0o600)
+    out = run("record", nid, "--steps", str(wsteps), *(["--contact", str(f)] if f == odd else []), code=1); assert "can't be read as delivery details" in out and "Calgary" not in out, out
+savedf.unlink(); assert "the delivery place isn't the one approved with" in run("record", nid, "--steps", str(wsteps), code=1)
+# details that give no place, or hold a street or a name where the city goes: a real ask is refused, a test ask says nothing of it
+for ad in ({"city": ""}, {"state": "British Columbia"}, {"country": "FR"}, {"city": "4821 Quince Hollow Lane"}, {"city": "Robin Q Madeup"},
+           {"city": "Quince Hollow Lane"}, {"city": "Unit 312"}, {"city": "Vancouver V5K 0A1"}, {"city": "Harbour House", "line2": "Harbour House"}):
+    save(**ad); out = there("BC, Canada", code=1); assert "can't say where the parcel goes" in out, (ad, out)
+    private(out); there(None, real=False); assert "Delivers to" not in last_card()[0]; private(last_card()[0])
+save(); savedf.chmod(0o644); assert "can't be read" in there("BC, Canada", code=1)
+for c in ("Québec", "St. John's", "Dollard-des-Ormeaux", "Robin"): save(city=c); assert f"Delivers to {c}, BC, Canada." in there("BC, Canada", "--check")
+# a test ask shows the place and needs no area; a shop with the address in its own account says to check it
+save(); there(None, real=False); assert "Delivers to Vancouver, BC, Canada." in last_card()[0]
+out = run(*ask("McMaster-Carr", "https://www.mcmaster.com/91290A113", "37.63", "8.50", "--shops", shops_file([{**x, "area": "BC, Canada", "session": True} for x in FRESH]), test=False))
+assert "Delivers to Vancouver, BC, Canada. That is the address saved here: this shop uses the one in its own account" in last_card()[0], last_card()[0]
+# the province a walk typed can't be written over by hand
+w = lambda v: run(*ask("McMaster-Carr", "https://www.mcmaster.com/91290A113", "37.63", "8.50", "--shops", shops_file([{**wshop(area=v), "walked": {**wshop()["walked"], "area": "NY, USA"}}, {**FRESH[1], "area": "BC, Canada"}]), test=False), code=1)
+assert "its walk was for NY, USA" in w("BC, Canada") and "was quoted for NY, USA" in w("NY, USA")
+# nothing saved: as before, no place on the ask
+savedf.unlink(); there(None); assert "Delivers to" not in last_card()[0]
 
 # 7 runs the live recorder (Chrome, then ffmpeg and tesseract for its OCR scan): where one is missing (GitHub's runner has neither
 # ffmpeg nor tesseract) the scan fails closed and every shop is kept, so skip it there, as test_buy_record does
@@ -395,8 +520,19 @@ def signin():
     # --session with no contact file is refused before any run (the signed-in page shows the person's saved address)
     sf.write_bytes(before); out = requote(sf, "--session", str(sessf), code=1)
     assert "needs the person's contact file" in out and "dry run in" not in out and sf.read_bytes() == before, out
+def area():
+    # (h2-buy rung "Right delivery place on the ask") steps that type the $contact province stamp the shop with the one they typed: New York from
+    # the placeholder, the file's own with --contact. Steps that type none leave the hand-written one
+    (rq / "typed-dry.json").write_text(json.dumps([{"goto": "https://checkout.test/contact.html"}, {"fill": "#zip", "value": "$contact.address.postal_code"}, {"goto": "https://checkout.test/index.html"}, {"place": "#place"}]))
+    af = rq / "area.json"; af.write_text(json.dumps({"why": "Cheapest all in and in stock.", "shops": [shop("Typed Shop", "typed-dry.json", area="ON, Canada"), shop("Plain Shop", "same-dry.json", area="ON, Canada")]}))
+    vanf = rq / "van.json"; vanf.write_text(json.dumps(VAN)); vanf.chmod(0o600); before = af.read_bytes()
+    for more, want in (((), "NY, USA"), (("--contact", str(vanf)), "BC, Canada")):
+        af.write_bytes(before); out = requote(af, *more); x, y = json.loads(af.read_text())["shops"]
+        assert x["area"] == x["walked"]["area"] == want and y["area"] == "ON, Canada" and "area" not in y["walked"], (x, y)
+        assert f"Typed Shop: quoted for {want}" in out and ("placeholder address" in out) == (not more), out
+        private(out)
 from concurrent.futures import ThreadPoolExecutor
-parts = (whole, ship, lines, stock, scope, keep, struck, miss, hand, signin); only = sys.argv[1:]
+parts = (whole, ship, lines, stock, scope, keep, struck, miss, hand, signin, area); only = sys.argv[1:]
 assert not set(only) - {t.__name__ for t in parts}, f"parts: {' '.join(t.__name__ for t in parts)}"
 with ThreadPoolExecutor(int(os.environ.get("BUY_TEST_JOBS") or 3)) as ex:
     for f in [ex.submit(t) for t in parts if not only or t.__name__ in only]: f.result()

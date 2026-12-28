@@ -5,19 +5,21 @@ d = os.environ["FAKE_LINK_DIR"]; a = sys.argv[1:]
 open(os.path.join(d, "argv.jsonl"), "a").write(json.dumps(a) + "\n")
 def opt(k): return a[a.index(k) + 1] if k in a else None
 st = lambda: open(os.path.join(d, "status")).read().strip() if os.path.exists(os.path.join(d, "status")) else "pending_approval"
+def buffer(when):   # a file buffer_create or buffer_retrieve holds the fields that answer carries, as JSON
+    f = os.path.join(d, "buffer_" + when); return json.loads(open(f).read()) if os.path.exists(f) else {}
 if a[:2] == ["auth", "status"]: print(json.dumps([{"authenticated": not os.path.exists(os.path.join(d, "signed_out"))}]))
 elif a[:2] == ["spend-request", "create"]:
     if os.path.exists(os.path.join(d, "no_answer")): sys.exit(0)   # it may have reached Link, but nothing came back
     if int(opt("--amount")) > 50000 or os.path.exists(os.path.join(d, "refuse")): print(json.dumps({"code": "INVALID_INPUT", "message": "too much"})); sys.exit(1)
     print(json.dumps([{"id": "lsrq_test" + str(len(open(os.path.join(d, "argv.jsonl")).readlines())), "status": "pending_approval",
-                       "approval_url": "https://app.link.com/approve/x", "expires_at": "2099-01-01T00:00:00Z"}]))
+                       "approval_url": "https://app.link.com/approve/x", "expires_at": "2099-01-01T00:00:00Z", **buffer("create")}]))
 elif a[:2] == ["spend-request", "retrieve"]:
     pt = os.path.join(d, "poll_timeouts")  # answer POLLING_TIMEOUT this many times first, as the real one does after --timeout
     left = int(open(pt).read() or 0) if os.path.exists(pt) else 0
     if left > 0:
         open(pt, "w").write(str(left - 1))
         print(json.dumps({"code": "POLLING_TIMEOUT", "message": "Timed out after 600s waiting for a status change"})); sys.exit(1)
-    s = st(); out = {"id": a[2], "status": s}
+    s = st(); out = {"id": a[2], "status": s, **buffer("retrieve")}
     if s == "requires_action": out["status_details"] = {"requires_action": {"next_action": {"action_url": "https://app.link.com/verify/x"}}}
     if s == "approved" and opt("--output-file"):
         f = opt("--output-file")

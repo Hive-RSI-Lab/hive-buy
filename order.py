@@ -32,6 +32,9 @@ card stays arrived, and moving it to arrived again retries without adding stock 
 `new` also says whether `hive buy` could take the order, so one that fits is asked for there instead of paid by hand: under the caps in
 force, a shop its recording browser has reached, and a total that is all in. What the browser met at each shop is in
 ~/.hive/buy-shops.json, written by `shop`; a refused shop is one for the person to pay at, never one to get past.
+What a shop's own rules say (its robots.txt, a checkout that wants an account) is in ~/.hive/buy-rules.json, saved by whatever read them:
+host -> {"verdict": "NO" or "TRY", "why", "at": the day}. A NO under 30 days old means the person pays there. With no answer that
+fresh, a card that fits also says the shop's rules were not checked.
 
 Once the person has paid, `move ID ordered --charged X` keeps what their card was really charged, and the card shows it beside its
 total with the difference. Ask them or read the receipt; never copy the total. Without it `move ... ordered` says it is missing.
@@ -55,6 +58,8 @@ STATE = Path(env("ORDER_HOME") or HIVE_DIR)
 LEDGER = STATE / "orders.jsonl"
 BUYS = Path(env("BUY_HOME") or STATE) / "buys.jsonl"   # buy.py's ledger, read only here
 MET = BUYS.parent / "buy-shops.json"   # host -> {"reached", "said", "at"}: what `hive buy record`'s browser met there
+RULES = BUYS.parent / "buy-rules.json"   # host -> {"verdict": "NO"|"TRY", "why", "at"}: what the shop's own rules say of a robot at its checkout
+RULES_DAYS = 30   # a shop can change its rules: an answer this old reads as not checked
 PARTS = STATE / "order-parts"   # one copy per card, named by its id
 RECEIVE = Path(env("ORDER_RECEIVE") or Path(__file__).resolve().parent.parent / "jlc-cart" / "receive.py")
 STATES = {"drafted": "drafted", "quoted": "quoted", "waiting": "waiting for you", "ordered": "ordered", "shipped": "shipped",
@@ -62,7 +67,7 @@ STATES = {"drafted": "drafted", "quoted": "quoted", "waiting": "waiting for you"
 OVER = {"stocked", "returned", "cancelled"}   # nothing left to do: `list` leaves these out without --all
 UNPLACED = {"drafted", "quoted", "waiting"}
 LAPSE, LATE, SETTLED = 10, 2, 7   # days: an unplaced card since its last move, an unplaced one past its need-by day, an arrived one
-CURRENCIES = {"usd": "$", "cad": "CA$", "aud": "A$", "eur": "€", "gbp": "£"}   # two-decimal ones only
+CURRENCIES = {"usd": "US$", "cad": "CA$", "aud": "A$", "eur": "€", "gbp": "£"}   # two-decimal ones only
 SHOWN = 100
 WORDS = {**STATES, "approved": "approved, not ordered yet"}   # "approved" comes only from an hive buy record
 BUY_STATE = {"asking": "waiting", "checkout started": "approved", "ordered, not confirmed": "ordered", "check the order": "waiting", "created": "waiting", "pending_approval": "waiting", "requires_action": "waiting", "approved": "approved", "done": "ordered",
@@ -176,10 +181,11 @@ def late_warn(o):
     if unread:
         print(f"{CMD} order: no delivery date read for {', '.join(unread)}: check it by hand before {nb.isoformat()}.", file=sys.stderr)
 
-def money(s):
+def money(s, cur="usd"):
     if str(s).strip().lower() == "unknown": return None   # a price nobody posted: the card shows no total, not $0.00
-    m = re.fullmatch(r"\$?\s*(\d{1,7})(?:\.(\d{1,2}))?", str(s).strip())
+    m = re.fullmatch(r"(?:US)?\$?\s*(\d{1,7})(?:\.(\d{1,2}))?", str(s).strip())
     if not m: die(f"an amount like 37.63, got {s!r}")
+    if cur != "usd" and str(s).strip()[:2] == "US": die(f"{s!r} is US dollars and this amount is in {cur.upper()}: give the number, and its currency with it")
     return int(m.group(1)) * 100 + int((m.group(2) or "0").ljust(2, "0"))
 
 def fmt(minor, cur): return f"{CURRENCIES.get(cur, cur.upper() + ' ')}{minor // 100:,}.{minor % 100:02d}"
@@ -318,17 +324,28 @@ def short_warn(o):
     if o.get("amount") and short_of(o):
         print(f'{o["id"]}: the card\'s price will read "{short_of(o)}": the shop will charge more than it. Better: pass the all-in --total, and a --why that no longer says so.', file=sys.stderr)
 
-def shops():
-    try: got = json.loads(MET.read_text())
+def shops(path=MET):
+    try: got = json.loads(path.read_text())
     except (OSError, ValueError): return {}
     return {h: v for h, v in got.items() if isinstance(v, dict)} if isinstance(got, dict) else {}
+
+def host_of(url):
+    try: return (urllib.parse.urlsplit(str(url or "")).hostname or "").lower()
+    except ValueError: return ""
+
+def rules_of(url):
+    """The saved answer on the shop's own rules for a card's link, or None: none saved, no clear answer, or not under RULES_DAYS old.
+    A subdomain is its shop's; another country's site is not, it has its own robots.txt."""
+    host, known = host_of(url), shops(RULES)
+    r = next((known[h] for h in sorted(known, key=len, reverse=True) if host == h or host.endswith("." + h)), None)
+    try: age = (today() - dt.date.fromisoformat(str((r or {}).get("at")))).days
+    except ValueError: return None
+    return r if r.get("verdict") in ("NO", "TRY") and 0 <= age < RULES_DAYS else None
 
 def shop_of(url):
     """(host, what is known of it) for a card's link. A subdomain is its shop's; a refusal also counts at the shop's other countries
     (digikey.ca for digikey.com), a "reached" doesn't: it was seen on that one site."""
-    try: host = (urllib.parse.urlsplit(str(url or "")).hostname or "").lower()
-    except ValueError: host = ""
-    known = shops()
+    host, known = host_of(url), shops()
     for h in sorted(known, key=len, reverse=True):
         if host == h or host.endswith("." + h): return host, known[h]
     for h, v in known.items():
@@ -355,14 +372,18 @@ def fit(o):
     host, seen = shop_of(o.get("url"))
     if not seen: why.append(f"nobody has tried {host or 'the shop'} in the {CMD} buy record browser: load one page there with --dry, then {CMD} order shop")
     elif not seen.get("reached"): why.append(f"the shop refuses the browser ({seen.get('said')}, {seen.get('at')}): the person pays there")
+    rules = rules_of(o.get("url"))
+    if rules and rules["verdict"] == "NO": why.append(f"{' '.join(str(rules.get('why') or 'its own rules bar us').split())[:200]}, read {rules['at']}: the person pays there")
     return why
 
 def fit_line(o):
     why = fit(o)
-    return f"{CMD} buy: " + ("can't take it: " + "; ".join(why) if why else f"fits: ask for it with {CMD} buy ask instead of a hand-paid cart")
+    if why: return f"{CMD} buy: can't take it: " + "; ".join(why)
+    unread = "" if rules_of(o.get("url")) else f". The shop's own rules were not checked in the last {RULES_DAYS} days: read its robots.txt first"
+    return f"{CMD} buy: fits: ask for it with {CMD} buy ask instead of a hand-paid cart" + unread
 
 def charged_of(o):
-    """What the person's card was charged against the card's total: "charged the same", "charged $39.10 ($1.50 more)"; "" when not known."""
+    """What the person's card was charged against the card's total: "charged the same", "charged US$39.10 (US$1.50 more)"; "" when not known."""
     try: paid = int(o["charged"])
     except (KeyError, TypeError, ValueError): return ""
     cur = str(o.get("currency") or "usd"); pcur = str(o.get("charged_currency") or cur)
@@ -403,10 +424,14 @@ SHOPLINK = re.compile(r"https://[^\s)<>\]\"'`*]*(?:amazon\.|jlcpcb\.com|lcsc\.co
 SHOPS = [("jlcpcb.", "JLCPCB"), ("lcsc.", "LCSC"), ("amazon.ca", "Amazon.ca"), ("amazon.com", "Amazon"), ("mouser.", "Mouser"),
          ("digikey.", "DigiKey"), ("aliexpress.", "AliExpress"), ("bestbuy.", "Best Buy"), ("bhphotovideo.", "B&H"), ("tinytapeout.", "Tiny Tapeout")]
 NAMED = [(re.compile(r"\bJLC(?:PCB)?\b"), "https://cart.jlcpcb.com/shopcart/cart"), (re.compile(r"\bLCSC\b"), "https://www.lcsc.com/cart")]
-AMT = re.compile(r"(?:CA|US|C|A)?[$€£]\s?(\d[\d,]*(?:\.\d\d)?)|\b(\d[\d,]*\.\d\d)\b")
+AMT = re.compile(r"(?:(?:CA|US|C|A)\s?)?[$€£]\s?(\d[\d,]*(?:\.\d\d)?)(?:\s?(?:USD|CAD)\b)?|\b(\d[\d,]*\.\d\d)\b(?:\s?(?:USD|CAD)\b)?")
 NOT_ITEM = re.compile(r"^(?:item|items|subtotal|total|hst.*|gst.*|tax.*|shipping.*|-+|:?-+:?)$", re.I)
 
 def amt(m): return (m.group(1) or m.group(2)).replace(",", "")
+
+def said_currency(t):
+    """The currency an amount names itself ("US$5", "US $5", "5.00 USD"), or None: a bare $ names none."""
+    return "usd" if re.search(r"^US\s?\$|USD$", t) else "cad" if re.search(r"^CA?\s?\$|CAD$", t) else None
 
 def board_post(pid):
     try:
@@ -447,12 +472,12 @@ def from_post(p):
         f["shop"] = next((n for k, n in SHOPS if k in host), re.sub(r"^www\.", "", host))
         f["currency"] = "cad" if host.endswith(".ca") or "CA$" in text else "eur" if "€" in text else "gbp" if "£" in text else "usd"
     rs = rows(text)
-    items, total = [], None
+    items, total, said = [], None, ""   # said: the total as the post wrote it
     for r in rs:
         if not r or not r[0]: continue
         if r[0].strip(" *").lower() == "total":
             m = next((AMT.search(c) for c in r[1:] if AMT.search(c)), None)
-            if m: total = amt(m)
+            if m: total, said = amt(m), m.group(0)
         elif not NOT_ITEM.match(r[0].strip(" *")) and any(AMT.search(c) for c in r[1:]):
             items.append(r[0].strip(" *"))
     if not items:
@@ -462,8 +487,9 @@ def from_post(p):
                 items.append(re.sub(r"[\s:]*https?://\S+", "", m.group(1)).strip(" :*"))
     if items: f["items"] = items[:50]
     if total is None:
-        m = re.search(r"(?:\btotal\b|\bcomes to\b)[^$€£\d\n]{0,40}((?:CA|US|C|A)?[$€£]\s?\d[\d,]*(?:\.\d\d)?)", text, re.I)
-        if m: total = amt(AMT.search(m.group(1)))
+        m = re.search(r"(?:\btotal\b|\bcomes to\b)[^$€£\d\n]{0,40}?(?=(?:(?:CA|US|C|A)\s?)?[$€£]\s?\d|\d[\d,]*\.\d\d\s?(?:USD|CAD)\b)", text, re.I)
+        m = m and AMT.search(text, m.end())
+        if m: total, said = amt(m), m.group(0)
     if total is None:
         for i, r in enumerate(rs):
             if r and r[-1].strip(" *").lower() == "total":
@@ -471,17 +497,21 @@ def from_post(p):
                 for q in rs[i + 1:]:
                     if len(q) != len(r) or (q[0] or "").strip(" *").lower() == "total": break
                     m = AMT.search(q[-1])
-                    if m: col.append(float(amt(m)))
-                if col: total = f"{sum(col):.2f}"; break
+                    if m: col.append((float(amt(m)), m.group(0)))
+                if col: total, said = f"{sum(v for v, _ in col):.2f}", col[0][1] if len({said_currency(t) for _, t in col}) == 1 else ""; break
     if total is None:
-        prices = {amt(m) for m in AMT.finditer(text)}
-        if len(prices) == 1: total = prices.pop()
+        prices = {amt(m): m.group(0) for m in AMT.finditer(text)}
+        if len(prices) == 1: total, said = prices.popitem()
     if total: f["total"] = total
+    f["said"] = said_currency(said)
+    if f["said"] and "currency" in f: f["currency"] = f["said"]   # a .ca shop's cart can be in US dollars
     return f
 
 def cmd_new(a):
     if a.from_post:
         got = from_post(board_post(clean(a.from_post, "--from-post", 40)))
+        if a.currency and a.total is None and got.get("said") and a.currency.lower() != got["said"]:
+            die(f"--currency {a.currency}: the post gives its total in {got['said'].upper()}. Leave --currency out, or pass --total in {a.currency.upper()} too")
         for k in ("shop", "url", "total", "currency", "thread", "why", "state"):
             if getattr(a, k) is None and got.get(k) is not None: setattr(a, k, got[k])
         if a.item is None and got.get("items"): a.item = got["items"]
@@ -496,7 +526,7 @@ def cmd_new(a):
     if cur not in CURRENCIES: die(f"--currency: one of {', '.join(sorted(CURRENCIES))}")
     if len(a.item) > 50: die("more than 50 --item lines: put the rest on the shop's page")
     ev = {"id": "ord_" + secrets.token_hex(5), "shop": clean(a.shop, "--shop", 120), "items": [clean(i, "--item") for i in a.item],
-          "amount": money(a.total), "currency": cur, "why": clean(a.why, "--why", 500), "url": link(a.url), "state": a.state,
+          "amount": money(a.total, cur), "currency": cur, "why": clean(a.why, "--why", 500), "url": link(a.url), "state": a.state,
           "agent": env("NAME") or ""}
     if a.thread: ev["thread"] = clean(a.thread, "--thread", 80)
     if a.need_by: ev["need_by"] = need_by(a.need_by)
@@ -512,11 +542,11 @@ def cmd_move(a):
     o = get(a.id)
     if o.get("source") == "buy": die(f"{o['id']} is an {CMD} buy record: its state follows {CMD} buy (done, cancel)")
     ev = {"id": o["id"], "state": a.state}
-    if a.total is not None: ev["amount"] = money(a.total)
+    if a.total is not None: ev["amount"] = money(a.total, str(o.get("currency") or "usd"))
     if a.charged is None and a.charged_currency: die("--charged-currency goes with --charged")
     if a.charged is not None:
         if a.state in UNPLACED: die(f"--charged: nothing is charged while a card is {a.state}; move it to ordered")
-        ev["charged"] = money(a.charged); ev["charged_currency"] = a.charged_currency or str(o.get("currency") or "usd")
+        ev["charged_currency"] = a.charged_currency or str(o.get("currency") or "usd"); ev["charged"] = money(a.charged, ev["charged_currency"])
     if a.url is not None: ev["url"] = link(a.url)
     if a.tracking is not None: ev["tracking"] = clean(a.tracking, "--tracking", 120)
     if a.receipt is not None: ev["receipt"] = receipt(a.receipt)
