@@ -14,12 +14,12 @@ payment fields and their autocomplete). Chrome's own autofill popup is browser U
 has no saved cards, so a dry run can't show it; the survey's autocomplete values say where a real profile would offer one.
 
 `run` drives Chrome through the merchant's checkout from a steps file and records every frame. Before any page script, every frame
-(cross-origin payment iframes and shadow roots included) gets a style that draws each text field's value as dots, and any page text
-with a run of 10+ digits (a page echoing the number back) as dots too, so the card number, CVC, delivery address and contact details
+(cross-origin payment iframes and shadow roots included) gets a style that draws a grey bar over each text field's value, and any page text
+with a run of 10+ digits (a page echoing the number back) as a grey bar too, so the card number, CVC, delivery address and contact details
 never reach a frame. Card values come from the 0600 card file only through tokens in the steps ($card.number, $card.cvc,
 $card.exp_month, $card.exp_year, $card.exp for MM/YY, $card.billing_address.postal_code, ...): the agent writes the steps without ever
 seeing the number, and nothing here prints a resolved value. A card value goes only into a field the mask is seen covering (a
-password field, or a text field drawn as discs); anything else stops with exit 4 before a key is typed.
+password field, or a text field whose value the mask turns to discs under its bar); anything else stops with exit 4 before a key is typed.
 
 After the run every distinct frame (ffmpeg's mpdecimate drops near-duplicates, so a frame that differs only slightly from the last
 kept one, such as a caret, is not read) and every screenshot is OCR'd twice, as is and sharpened 3x for small faint text; lines of
@@ -87,6 +87,13 @@ shown bank frame (50x50 or more), before a press once the card is in, or within 
 host, a new window, or a newly shown frame from a host not on --allow-host counts too), stops with exit 6. A real run's
 place must be followed by a waitFor or expect (the order confirmation), else exit 2. HIVE_BUY_WATCH_PID=PID: the run wipes its
 output and exits 1 if that process ends (a wrapper such as jlc-cart's checkout.mjs sets it, so a killed wrapper kills the run).
+A coupon the person approved with the buy (`buy ask --coupon`, read from the ledger, never from the steps or a flag): the approved
+total is what is paid after it, and the checkout takes two runs. Run 1 has no $card. step and no place: a wallet "no-card" step, then
+one click on the order button, the last thing it does. That click is made once for a buy, and only when every labelled total is exactly
+the approved total plus the coupon and the wallet check passes again. Any other shape is exit 2. Run 2 types the card and has the place
+step, at exactly the approved total as always; the page must also show the coupon's name and amount, before the card and at the button.
+Until its card is typed run 2 presses no order button either, but for one click on a plain "Pay" or "Pay now" (it opens the payment page
+of the order run 1 made): only after run 1's press, and with no saved card on the page.
 --shop FILE (buy.py's quote and record write it from a shop file, shopfile.py): the run is held to one shop. Pages, frames and
 requests stay on its hosts and its payment host for anything that acts; a page that leaves them, opens a window elsewhere or reaches
 for an address on this machine or its network ends the run (exit 4). Every connection goes through a proxy in this process that
@@ -151,8 +158,8 @@ function chrome() {
   die('no Chrome: set CHROME');
 }
 
-// The mask, in every frame before its own scripts: field values draw as dots, in shadow roots too (attachShadow is wrapped, and a
-// sweep finds declarative ones), and any text with a run of 10 or more digits (a page echoing the number back) draws as dots as well.
+// The mask, in every frame before its own scripts: field values draw as grey bars, in shadow roots too (attachShadow is wrapped, and
+// a sweep finds declarative ones), and any text with a run of 10 or more digits (a page echoing the number back) does as well.
 // Selects, checkboxes, buttons and ordinary text stay readable.
 const FIELDS = 'input:not([type=hidden]):not([type=checkbox]):not([type=radio]):not([type=submit]):not([type=button]):not([type=reset]):not([type=image]):not([type=range]):not([type=color]):not([type=file]), textarea, [contenteditable]:not([contenteditable=false])';
 // The person's contact and address values are masked in page text as well, in every frame (a third-party iframe that echoes an
@@ -161,9 +168,13 @@ const FIELDS = 'input:not([type=hidden]):not([type=checkbox]):not([type=radio]):
 // in its parent's or grandparent's short text. Page scripts run after this and can replace any builtin: the match takes the ones
 // it uses first and touches no overridable iterator or regex method with a value in hand, so no page script can read the values.
 const MASK = (hide = { words: [], digits: [] }, extra = '') => `(() => {
-  // Fields show discs. Page text holding a long number (an address echoed with its phone, a card shown back) or one of the person's
+  // A field's value turns to discs, and a grey bar as long as the value is drawn over them in place of the discs: a row of discs OCRs
+  // as 0s, 2s, 6s and 8s now and then ("2080800086086 66666660066680" off the email and phone rows of a clean frame, 2026-12-28), and
+  // one such run in ten passes Luhn and wipes a clean recording. An empty field stays empty and a placeholder stays readable. The discs
+  // stay on underneath: they are what hides the value if a page's own style beats the bar. Page text holding a long number (an address echoed with its phone, a card shown back) or one of the person's
   // contact values becomes a plain grey bar: rows of discs in page text OCR as digit runs, and one can pass Luhn and wipe a clean recording.
-  const css = '${FIELDS} { -webkit-text-security: disc !important; } [data-h2mask], [data-h2mask] * { -webkit-text-security: disc !important;' +
+  const css = '${FIELDS} { -webkit-text-security: disc !important; } :is(${FIELDS}):not(:placeholder-shown) {' +
+    ' -webkit-text-fill-color: transparent !important; text-shadow: none !important; text-decoration: line-through #777 1em !important; } [data-h2mask], [data-h2mask] * { -webkit-text-security: disc !important;' +
     ' color: transparent !important; text-shadow: none !important; } [data-h2mask] { background: #777 !important; }' +
     ' [data-h2mask]::placeholder, [data-h2mask] *::placeholder { color: transparent !important; }' + ${JSON.stringify(extra)};
   const LONG = /\\d(?:[ \\u00a0.\\-]?\\d){9,}/;
@@ -424,6 +435,8 @@ export const ORDER = new RegExp([
   "\\b(?:acquista|paga|ordina) ora\\b|\\b(?:effettua|conferma|invia|completa) (?:l['\u2019 ])?(?:ordine|acquisto)", '\\bnu (?:kopen|betalen|bestellen)\\b|bestelling (?:plaatsen|bevestigen|afronden)',
   '(?:提交|确认|確認|送出|提出)(?:订单|訂單|付款|支付)|(?:立即|马上|去|立刻)(?:支付|付款|购买|購買|下单|下單|结算)|下单并支付', '注文を?(?:確定|する)|購入(?:する|を確定)|今すぐ(?:買う|購入)|支払う', '결제하기|주문하기|구매하기',
 ].join('|'), 'i');
+// The same without a bare "Pay" or "Pay now": what opens the payment page of an order that was already made
+export const MAKES = new RegExp('^(?!pay(?: now)?[ !.]*$)[\\s\\S]*?(?:' + ORDER.source + ')', 'i');
 // Runs in the page: what the thing at e says when pressing it orders, or ''. A press goes up to every parent, so each one that can be
 // pressed (or is no more than a few words) is read; place(n) says whether n is the button the place step names. With a = [source, 'any']
 // it looks for anything in e that shows and reads like an order button instead, open shadow roots included.
@@ -827,6 +840,30 @@ export function judge(text, { max, total = null, currency = 'usd' }) {
 }
 
 class Stop extends Error { constructor(why, code = 4) { super(why); this.code = code; } }
+// The coupon the person approved with this buy, from its lines in the ledger: {coupon} or {} when it has none, {no} when it can't be trusted.
+export function couponOf(file, id, maxC) {
+  let text; try { text = readFileSync(file, 'utf8'); } catch (e) { return e.code === 'ENOENT' ? {} : { no: `the buy ledger can't be read (${e.code || 'error'})` }; }
+  const b = {};
+  for (const l of text.split('\n')) { let e; try { e = JSON.parse(l); } catch { continue; } if (e && typeof e === 'object' && e.id === id) Object.assign(b, e); }
+  if (b.coupon == null) return {};
+  const { name, amount } = b.coupon;
+  if (typeof name !== 'string' || !name.trim() || !Number.isSafeInteger(amount) || amount <= 0) return { no: 'the coupon in the buy ledger has no name or amount' };
+  if (b.amount !== maxC) return { no: `the buy ledger says ${(b.amount / 100).toFixed(2)} was approved, not the --max-total` };
+  return { coupon: { name: name.trim(), amount } };
+}
+// Why the page doesn't show that coupon, or null: its name as a whole word (case and spaces aside) and its amount.
+export function couponNo(text, { name, amount }) {
+  const flat = (x) => x.normalize('NFKC').replace(/\s+/g, ' ').trim().toLowerCase(), n = flat(name).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  if (!new RegExp(`(?<![\\p{L}\\p{N}])${n}(?![\\p{L}\\p{N}])`, 'u').test(flat(text))) return `the page doesn't name the approved coupon (${name})`;
+  return shows(text, (amount / 100).toFixed(2)) ? null : `the page doesn't show the approved coupon's ${(amount / 100).toFixed(2)}`;
+}
+// Run 1 of a buy with a coupon: {at} the one press on the order button, or {no} why these steps aren't that run.
+export function couponPress(steps) {
+  const acts = (s) => ['goto', 'read', ...ACTIVE].some((k) => k in s), at = steps.findLastIndex(acts), s = steps[at];
+  if (!s || !('click' in s) || s.optional || s.in != null) return { no: 'the last thing it does must be one click on the order button, not optional and not in a frame' };
+  let w = at - 1; while (w >= 0 && !acts(steps[w]) && !('wallet' in steps[w])) w--;
+  return w >= 0 && steps[w].wallet === 'no-card' ? { at } : { no: `a wallet "no-card" step must come right before that click (step ${at + 1})` };
+}
 const ACTIVE = ['click', 'fill', 'type', 'select', 'check', 'uncheck', 'press', 'place'];
 // a step that can submit the order: a click, a key, a choice; or text with a newline in it, which presses Enter
 const presses = (kind, s) => ['click', 'select', 'check', 'uncheck', 'press', 'place'].includes(kind) || (['fill', 'type'].includes(kind) && /[\r\n]/.test(String(s.value)));
@@ -954,6 +991,15 @@ async function run(a) {
     if (u.after || u.placed) die('an earlier run of this buy already entered the card and went on from there (' + (u.placed ? 'it pressed the order button' : u.after + ' presses after the card') + ') at ' + u.at + ': one card, one purchase. '
       + (u.placed || !u.at_button ? 'The order may be in: only the owner closes this buy, once they have looked at the shop (' + CMD + ' buy checked)' : 'Nothing was ordered: ' + CMD + ' buy cancel, then ask again'), 2);
   }
+  // a buy with a coupon: the total before it is worked out here, from the ledger, for the one press that only makes the unpaid order
+  const cp = ledger && !dry && !R ? couponOf(ledger, buyId, maxC) : {}, coupon = cp.coupon || null, sent = join(out, 'order-submitted.json');
+  if (cp.no) die(cp.no + ': nothing was started', 2);
+  let submitAt = -1, payOpened = false; const before = coupon ? maxC + coupon.amount : 0;
+  if (coupon && !usesCard && !steps.some((s) => 'place' in s)) {
+    const c = couponPress(steps); if (c.no) die('this buy has a coupon, and a run of it without the card only makes the unpaid order: ' + c.no, 2);
+    if (existsSync(sent)) die('an earlier run of this buy already pressed the order button without a card: pay that order (the run with the card), or cancel it at the shop and ' + CMD + ' buy cancel, then ask again', 2);
+    submitAt = c.at;
+  }
   mkdirSync(out, { recursive: true, mode: 0o700 });
   const { chromium } = playwright();
   // Everything is recorded into a staging dir and moves into DIR only after the scan finds no card number; on any failure, a kill
@@ -1028,7 +1074,8 @@ async function run(a) {
     const pl = steps.slice(n).find((x) => 'place' in x); if (!pl) return [];
     const l = (pl.in == null ? [] : [].concat(pl.in)).reduce((f, sel) => f.frameLocator(sel), page).locator(pl.place);
     await l.first().waitFor({ state: 'attached', timeout: 400 }).catch(() => {});
-    const all = await l.elementHandles().catch(() => []), locked = await Promise.all(all.map((b) => b.evaluate((e, k) => !!(window[k] && window[k](e)), holdKey).catch(() => true)));
+    const all = await l.elementHandles().catch(() => []); if (!dry) return all;  // only a dry run locks them
+    const locked = await Promise.all(all.map((b) => b.evaluate((e, k) => !!(window[k] && window[k](e)), holdKey).catch(() => true)));
     if (locked.includes(false)) throw new Stop(`step ${n + 1}: the order button could not be locked, so a dry run goes no further. Nothing pressed`);
     return all;
   };
@@ -1036,10 +1083,14 @@ async function run(a) {
   const NAMED = 'the one the place step names';
   // is e the button b, in it, or around it (through shadow roots)
   const TOUCHES = (e, b) => { const up = (x, y) => { for (let n = x; n; n = n.parentNode || n.host) if (n === y) return true; return false; }; return up(e, b) || up(b, e); };
+  const placeIs = async (n, s, loc) => {  // does this click land on the button the place step names?
+    for (const b of await placeBtns(n)) if (await loc(s.click).evaluate(TOUCHES, b, { timeout: 2000 }).catch(() => false)) return true;
+    return false;
+  };
   const orderPress = async (n, s, kind, loc) => {
     const btns = await placeBtns(n), sel = kind === 'press' ? s.on : s[kind], typed = kind === 'fill' || kind === 'type';
     if (typed && !(await loc(sel).evaluate(TEXTBOX, null, { timeout: 30000 }).catch(() => false)))
-      throw new Stop(`step ${n + 1} types into something that isn't a text field: a dry run types only into those, since a key can press a button. Name the field itself. Nothing typed`);
+      throw new Stop(`step ${n + 1} types into something that isn't a text field: ${dry ? 'a dry run' : 'this run'} types only into those, since a key can press a button. Name the field itself. Nothing typed`);
     if (sel && !typed) {
       let w = await loc(sel).evaluate(ORDERAT, ORDER.source, { timeout: 30000 }).catch(() => 'a button that could not be read');
       for (const b of w ? [] : btns) if (await loc(sel).evaluate(TOUCHES, b, { timeout: 2000 }).catch(() => false)) w = NAMED;  // another frame's can't be compared, and can't be in it
@@ -1054,7 +1105,9 @@ async function run(a) {
   };
   const check = async (opts) => {  // the total check reads twice, 700 ms apart: a total that is still changing isn't trusted
     const r1 = judge(await pageText(page), opts); if (r1) return r1;
-    await page.waitForTimeout(700); return judge(await pageText(page), opts);
+    await page.waitForTimeout(700); const text = await pageText(page);
+    // paying a buy with a coupon: the total alone could be another coupon's, so the approved one must be on the page too
+    return judge(text, opts) || (coupon && opts.total === maxC ? couponNo(text, coupon) : null);
   };
   let now = 0;
   try {
@@ -1098,6 +1151,18 @@ async function run(a) {
         const w = await orderPress(n, s, kind, loc);
         if (w) throw new Stop(`step ${n + 1} would press ${w}: ${DRYWHY}. Nothing pressed`);
       }
+      if (submitAt > n && ACTIVE.includes(kind)) {  // before the one press this run is for, nothing may press an order button
+        const w = await orderPress(n, s, kind, loc);
+        if (w) throw new Stop(`step ${n + 1} would press ${w}: a run without the card presses it once, as its last step. Nothing pressed`);
+      }
+      // paying a buy with a coupon: until the card is typed nothing presses an order button, or a second order could go in with nothing
+      // checked. One plain click may say just "Pay": it opens the payment page of the order run 1 made, with no saved card in sight
+      if (coupon && submitAt < 0 && !cardIn && kind !== 'place' && ACTIVE.includes(kind)) {
+        const w = await orderPress(n, s, kind, loc), only = ': only the run without the card makes the order. Nothing pressed';
+        const opens = w && kind === 'click' && !payOpened && existsSync(sent) && !(await placeIs(n, s, loc)) && !(await loc(s.click).evaluate(ORDERAT, MAKES.source, { timeout: 2000 }).catch(() => 'unread'));
+        if (w && !opens) throw new Stop(`step ${n + 1} would press ${w}${only}`);
+        if (opens) { const no = wallet(await pageText(page), 'no-card'); if (no) throw new Stop(no); payOpened = true; }
+      }
       // a press that ticks a save-card box on its own (a label, a toggle drawn with classes, a script) is caught right after it
       const ticksBefore = presses(kind, s) && kind !== 'place' ? await savedBoxes(page) : null;
       // a press while the order button already shows may be the one that orders (the button itself, its wrapper, a second button of the
@@ -1131,6 +1196,9 @@ async function run(a) {
           console.log(`  dry: ${s.value} field is ${masked ? 'masked' : 'NOT masked (a real run stops here)'}, a ${what.tag}${fr !== top ? ' in a cross-origin frame (' + clean(hostOf(fr)) + ')' : ''}`);
           if (SECRET.test(val)) { await page.waitForTimeout(300); continue; }  // the card's own fields: nothing typed
         } else if (!masked) throw new Stop(`step ${n + 1}: ${clean(s[kind], card)} is not a text field the mask covers, so the card value would show: nothing typed`);
+        if (coupon && !cardIn) {  // the total and the coupon, before the card is typed: when they don't fit, the buy is canceled with its card unused
+          const bad = await check({ max: maxC, total: maxC, currency }); if (bad) throw new Stop(`${bad}: the card was not typed, nothing pressed`);
+        }
         if (!cardIn) mark({ at: new Date().toISOString(), after: 0 });
       }
       if ('goto' in s) {
@@ -1161,6 +1229,17 @@ async function run(a) {
         if (bad) throw new Stop(bad + (dry ? ': no quote' : ': the card was not typed, the order was not placed'));
         quote = await sumsOf(page, R, currency);
         console.log(`  read: ${quote.lines.length} lines, total ${quote.total}`);
+      }
+      else if (n === submitAt) {
+        const end = ': the order button was not pressed';
+        if (!(await loc(s.click).evaluate(ORDERAT, ORDER.source, { timeout: 30000 }).catch(() => ''))) throw new Stop(`step ${n + 1}: ${clean(s.click)} doesn't read as an order button${end}`);
+        const bad = await check({ max: before, total: before, currency }), text = await pageText(page), no = wallet(text, 'no-card');
+        if (bad) throw new Stop(`${bad} (the approved total plus the coupon)${end}`);
+        if (!totals(text).length) throw new Stop(`the page has no labelled total to check against ${(before / 100).toFixed(2)}${end}`);
+        if (no) throw new Stop(no);
+        stay(n);
+        writeFileSync(sent, JSON.stringify({ at: new Date().toISOString(), total: (before / 100).toFixed(2) }) + '\n', { mode: 0o600, flush: true }); syncDir(out);
+        await loc(s.click).click();
       }
       else if ('click' in s) await loc(s.click).click();
       else if ('fill' in s) await loc(s.fill).fill(valOf(val));

@@ -130,6 +130,30 @@ with (state / "buys.jsonl").open("a") as f: f.write(json.dumps({"id": bid6, "ev"
 run("sweep"); assert not cf6.exists() and argvs()[-1][:3] == ["spend-request", "cancel", bid6]
 assert json.loads(run("show", bid6)).get("status") == "expired"
 
+# --- a coupon: the ask is for what is paid after it, and says all three sums ---
+said = lambda c, flag: [c[i + 1] for i, x in enumerate(c) if x == flag]
+status("pending_approval"); plain = own(); run(*plain); p0 = argvs()[-1]
+assert not any("discount" in x or "oupon" in x for x in p0) and "coupon" not in (state / "buys.jsonl").read_text(), "an ask with no coupon is as it always was"
+cask = own() + ["--coupon", "NEW10; 10.00"]; n0 = len(argvs())
+for c, why in (("NEW10", "want"), ("NEW10;", "want"), (";10.00", "want"), ("NEW10;0", "more than 0"), ("NEW10;ten", "must be an amount"), ("NEW10;-5", "must be an amount"), ("A;1;2", "want"),
+               ("JLC balance;10.00", "free coupon"), ("Store credit;10.00", "free coupon"), ("Gift card;10.00", "free coupon")):
+    assert why in run(*cask[:-1], c, ok=False), c
+assert "doesn't go with --quote" in run("ask", "--thread", "t1", "--quote", "q_0123456789ab", "--why", "x" * 30, "--coupon", "NEW10;10.00", ok=False)
+assert "plus the coupon minus shipping and tax is $37.00" in run(*cask, "--line", "tube;1;27.00", ok=False)
+o = run(*cask, "--check"); assert "$47.63 at the checkout, less the coupon \"NEW10\" ($10.00): $37.63 to pay" in o, o
+assert len(argvs()) == n0, "a refused or checked ask must not reach Link"
+o = run(*cask, "--line", "tube;1;37.00"); c = argvs()[-1]; cid = re.search(r"(lsrq_\w+)\s+pending_approval", o).group(1)
+assert said(c, "--amount") == ["3763"] and said(c, "--total") == ["type:subtotal,display_text:Items,amount:3700", "type:shipping,display_text:Shipping,amount:850",
+    "type:tax,display_text:Tax,amount:213", "type:discount,display_text:Coupon NEW10 taken off,amount:1000", "type:total,display_text:Total,amount:3763"], c
+assert "$47.63 at the checkout, less the coupon \"NEW10\" ($10.00): $37.63 to pay" in said(c, "--context")[0]
+evs = [json.loads(l) for l in (state / "buys.jsonl").read_text().splitlines()]; asks = [e for e in evs if e.get("ev") == "ask" and e.get("coupon")]
+assert len(asks) == 2 and all(e["coupon"] == {"name": "NEW10", "amount": 1000} and e["amount"] == 3763 for e in asks), "on the books before Link hears of it, and after"
+body = posts.read_text().split("--8<--")[-2]; card = json.loads(body.split("```buy\n", 1)[1].split("\n```", 1)[0])
+assert card["coupon"]["name"] == "NEW10" and card["amount"] == 3763 and "$47.63 at the checkout, less the coupon" in body, body
+with (state / "buys.jsonl").open("a") as f: f.write(json.dumps({"id": cid, "ev": "test", "approve_by": "2020-01-01T00:00:00+00:00"}) + "\n")   # Link's 30 min prompt lapsed
+o = run("renew", cid); c2 = [x for x in argvs() if x[1:2] == ["create"]][-1]; assert said(c2, "--total") == said(c, "--total") and said(c2, "--amount") == ["3763"], (o, c2)
+run("cancel", re.search(r"(lsrq_\w+)", o).group(1)); status("approved")
+
 # --- audit: every finished buy against the six rules ---
 board = tmp / "board.jsonl"; board.write_text(json.dumps({"id": "p1", "at": "2026-01-01T00:00:00+00:00", "thread": "t1", "text": "order 1123175414631 ok"}) + "\n")
 ENV["HIVE_BUY_BOARD"] = str(board)
@@ -152,6 +176,10 @@ fake_buy(1); out = run("audit"); assert "real buys done 1, all six conditions me
 fake_buy(2, recording_exit=4, revoked=False); out = run("audit")
 assert "met 1;" in out and "scanned unmet" in out and "card_gone unmet" in out and "breaches 0" in out, out
 fake_buy(3, charged=4100); out = run("audit", ok=False); assert "total breach: charged $41.00 > approved $37.63" in out and "breaches 1" in out, out
+b20 = fake_buy(20, charged=3000); out = run("audit", ok=False); assert out.count(" breach: ") == 1, out   # a lower charge with no coupon is no breach
+with (state / "buys.jsonl").open("a") as f: f.write(json.dumps({"id": b20, "ev": "note", "coupon": {"name": "NEW10", "amount": 1000}}) + "\n")
+out = run("audit", ok=False); assert "total breach: charged $30.00, not the approved $37.63 after the coupon" in out and "breaches 2" in out, out
+(state / "buys.jsonl").write_text("".join(l + "\n" for l in (state / "buys.jsonl").read_text().splitlines() if b20 not in l))
 b4 = fake_buy(4); (state / "buy-cards" / f"{b4}.json").write_text("{}"); out = run("audit", ok=False)
 assert "card_gone breach" in out and "breaches 2" in out, out
 (state / "buy-cards" / f"{b4}.json").unlink()

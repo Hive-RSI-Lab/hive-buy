@@ -1,0 +1,21 @@
+<!doctype html><html><head><title>Checkout</title><style>body{font:24px sans-serif;margin:30px}</style></head>
+<body><div id="v"></div>
+<script>
+// #list, #submit or #pay, then key=value: total, label, coupon, off, more (another line), w=card|balance (a saved card or a balance)
+const v = document.getElementById('v'), h = new URLSearchParams(location.hash.slice(1)), g = (k, d) => h.get(k) ?? d;
+const w = g('w') === 'card' ? '<p>Visa ending in 4242</p>' : g('w') === 'balance' ? '<p>Account balance: $12.50</p>' : '';
+const more = h.has('more') ? '<p>' + h.get('more') + '</p>' : '';
+if (h.has('list')) {  // the order history: its Pay button (words=...) opens the payment page
+  v.innerHTML = '<h1>Orders (test fixture)</h1>' + w + '<p>Order W2 $60.61 <button id="topay">' + g('words', 'Pay') + '</button></p>';
+  document.getElementById('topay').onclick = () => { location.hash = 'pay'; location.reload(); };
+} else if (h.has('submit')) {
+  v.innerHTML = '<h1>Checkout (test fixture)</h1>' + w + '<p>Merchandise Total $23.04</p><p>' + g('label', 'Order total') + ' <b>$' + g('total', '60.61') + '</b></p>' + more
+    + '<input id="cc" autocomplete="cc-number"><button id="next">Next</button> <button id="submit">Submit Order</button>';
+  document.getElementById('submit').onclick = () => { v.innerHTML = '<h1>Order made, not paid</h1>'; };
+} else {
+  v.innerHTML = '<h1>Payment (test fixture)</h1>' + w + '<p>Merchandise Total $23.04</p>' + (h.has('nocoupon') ? '' : '<p>Coupon ' + g('coupon', 'NEW10') + ' -$' + g('off', '10.00') + '</p>')
+    + '<p>Amount due <b>$' + g('total', '50.61') + '</b></p>' + more + '<input id="cc" autocomplete="cc-number"><button id="pay">Pay now</button>';
+  document.getElementById('cc').oninput = () => { if (h.has('late')) document.querySelector('b').textContent = '$60.61'; };
+  document.getElementById('pay').onclick = () => { v.innerHTML = '<h1>Order placed</h1>'; };
+}
+</script></body></html>

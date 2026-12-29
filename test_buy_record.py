@@ -301,6 +301,71 @@ def live():
         pc = json.loads([l for l in o.splitlines() if l.startswith("{")][-1])["place_check"]
         assert pc["would_press"] is False and pc["button_found"] is False and "not on the page" in pc["why"], pc
 
+    # a buy with a coupon: what both of its tests use
+    ask = {"ev": "ask", "id": "lsrq_c", "status": "approved", "amount": 5061, "currency": "usd", "coupon": {"name": "NEW10", "amount": 1000}}
+    def go(name, l, code, says=(), ledger=ask, top="50.61", out=None):
+        led = tmp / f"{name}.jsonl"; led.write_text(json.dumps(ledger) + "\n"); out = out or tmp / name
+        o = rec("run", "--steps", steps(name, l), "--card", str(cardf), "--out", str(out), "--allow-host", "checkout.test", "--max-total", top,
+                "--ledger", str(led), "--buy-id", "lsrq_c", code=code)
+        for x in (says,) if isinstance(says, str) else says: assert x in o, (name, x, o)
+        return out, o
+    page, card = "https://checkout.test/coupon.html#", {"type": "#cc", "value": "$card.number"}
+    first = lambda h="", mid=(): [{"goto": page + "submit" + h}, *mid, {"wallet": "no-card"}, {"expect": "60.61"}, {"click": "#submit"}, {"wait": 300}, {"shot": "made"}]
+    pay = lambda h="": [{"goto": page + "pay" + h}, {"wallet": "no-card"}, card, {"place": "#pay"}, CONFIRM]
+    made = lambda out: (out / "order-submitted.json").exists()
+    def coupon():
+        # --- a buy with a coupon (50.61 approved, NEW10 takes 10.00 off): run 1 makes the unpaid order at 60.61, run 2 pays 50.61 ---
+        # the shape of run 1, before Chrome starts
+        sub, no = {"click": "#submit"}, {"wallet": "no-card"}
+        for i, (l, says) in enumerate((
+                ([{"goto": page + "submit"}, sub], "must come right before that click"),
+                ([{"goto": page + "submit"}, {"wallet": "empty"}, sub], "must come right before that click"),
+                ([{"goto": page + "submit"}, no, {"click": "#next"}, sub], "must come right before that click"),
+                ([{"goto": page + "submit"}, no, sub, {"goto": page + "pay"}], "the last thing it does"),
+                ([{"goto": page + "submit"}, no, {**sub, "optional": True}], "the last thing it does"),
+                ([{"goto": page + "submit"}, no, {"press": "Enter"}], "the last thing it does"))):
+            out, _ = go(f"cshape{i}", l, 2, says); assert not out.exists()
+        # a card step makes it run 2, whatever else it does: 60.61 is then over what was approved
+        out, o = go("ccard1", [{"goto": page + "submit"}, no, card, sub], 4, "more than the approved 50.61"); assert not made(out) and not (out / "card-used.json").exists(), o
+        # a ledger that doesn't fit the run
+        go("cother", first(), 2, "not the --max-total", top="60.61"); go("cbad", first(), 2, "no name or amount", ledger={**ask, "coupon": {"name": "NEW10", "amount": "1000"}})
+        # run 1: pressed at exactly 60.61, once
+        out, o = go("cmade", first(mid=[{"click": "#next"}]), 0); assert made(out) and (out / "made.png").exists() and not (out / "card-used.json").exists(), o
+        go("cmade2", first(), 2, "already pressed the order button", out=out)
+        for name, l, says in (("c160", first("&total=160.61"), "160.61"), ("clow", first("&total=60.60"), "60.60"),
+                              ("ctwo", first("&more=Total payable $55.61"), "55.61"), ("cnone", first("&label=Here"), "no labelled total"),
+                              ("ccard", first("&w=card"), "saved card"), ("cbal", first("&w=balance"), "12.50"),
+                              ("cearly", [{"goto": page + "submit"}, {"click": "text=Submit Order"}, *first()[1:]], "presses it once"),
+                              ("cwrong", first()[:3] + [{"click": "#next"}], "doesn't read as an order button")):
+            l = [x for x in l if x != {"expect": "60.61"}]; out, o = go(name, l, 4, says); assert not made(out), (name, o)
+    def coupon2():
+        # --- the run that pays, after run 1 left its note in the buy's folder ---
+        sub = {"click": "#submit"}; out, o = go("cmade3", first(), 0); assert made(out), o
+        # run 2 never makes an order: Submit Order before the card is typed is refused, whatever the page shows and whether run 1 was done
+        bad, tail = [{"goto": page + "submit&total=160.61&w=card"}, sub], [{"goto": page + "pay"}, card, {"place": "#pay"}, CONFIRM]
+        for name, l, o2 in (("crun2", bad + tail, None), ("crun2b", bad + tail[:1] + tail[2:], None), ("crun2c", [{"goto": page + "submit"}, sub] + tail, tmp / "cmade3"),
+                            ("crun2d", [{"goto": page + "submit"}, {"press": "Enter", "on": "#next"}] + tail, tmp / "cmade3")):
+            out, o = go(name, l, 4, "only the run without the card makes the order", out=o2); assert not (out / "card-used.json").exists() and (o2 or not made(out)), (name, o)
+        # its one "Pay" on the order's row opens the payment page: after run 1 only, once, saying no more than that, with no saved card
+        row, opened = lambda h="": [{"goto": page + "list" + h}, {"click": "#topay"}], {"waitFor": "text=Amount due"}
+        go("cpay0", row() + tail[1:], 4, "only the run without the card makes the order")
+        for name, l, says in (("cpaytwice", [*row(), opened, *row()] + tail[1:], "only the run without"), ("cpaysum", row("&words=Pay $60.61") + tail[1:], "only the run without"),
+                              ("cpayword", row("&words=Submit order <b>Pay</b>")[:1] + [{"click": "#topay b"}] + tail[1:], "only the run without"),
+                              ("cpaysaved", row("&w=card") + tail[1:], "saved card"), ("cpayplace", [{"goto": page + "pay"}, {"click": "#pay"}] + tail[1:], "only the run without")):
+            out, o = go(name, l, 4, says, out=tmp / "cmade3"); assert not (out / "card-used.json").exists(), (name, o)
+        out, o = go("cpayrow", [*row(), opened] + tail[1:], 0, out=tmp / "cmade3"); assert json.loads((out / "card-used.json").read_text())["placed"], o
+        # run 2: exactly 50.61, with the approved coupon named; nothing typed otherwise
+        out, o = go("cpay", pay(), 0); assert json.loads((out / "card-used.json").read_text())["placed"], o
+        for name, h, says in (("cgone", "&nocoupon=1&total=60.61", "60.61"), ("cless", "&off=5.00&total=55.61", "55.61"), ("cmore", "&off=20.00&total=40.61", "40.61"),
+                              ("cname", "&coupon=NEW100", "doesn't name the approved coupon"), ("cunnamed", "&nocoupon=1", "doesn't name the approved coupon"),
+                              ("coff", "&off=9.00", "coupon's 10.00"), ("cstill", "&more=Grand total $60.61", "60.61")):
+            out, o = go(name, pay(h), 4, says); assert not (out / "card-used.json").exists(), (name, o)
+        out, o = go("clate", pay("&late=1"), 4, "60.61"); assert not json.loads((out / "card-used.json").read_text()).get("placed"), o
+        # no coupon in the ask: as before, a run without the card isn't held to any of this
+        plain = {k: v for k, v in ask.items() if k != "coupon"}
+        out, o = go("cplain", [{"goto": page + "submit&total=70.00"}, sub, {"goto": page + "pay"}], 0, ledger=plain); assert not made(out), o
+        go("cplainpay", pay("&nocoupon=1"), 0, ledger=plain)
+
     def pressing():
         # --- the ledger's line is written before the press; a ledger that can't be written stops it with nothing pressed ---
         led = tmp / "pressing.jsonl"; led.write_text(""); shut = tmp / "nodir" / "buys.jsonl"
@@ -353,6 +418,17 @@ def live():
         # --- a dry run that fills an email the recorder draws as discs, a tick beside it: recorded and scanned clean ---
         o = dryrun("mtick", [{"goto": "https://checkout.test/masked-tick.html"}, {"fill": "#email", "value": "dry-run@example.com"}, {"wait": 300}, {"shot": "filled"}])
         r = json.loads([l for l in o.splitlines() if l.startswith("{")][-1]); assert r["card_number_seen"] is False and (tmp / "mtick" / "filled.png").exists(), r
+        # --- a filled field is one plain bar, not a row of discs: the discs of two fields read as "2080800086086 66666660066680" in a clean
+        # frame (2026-12-28), and one such run in ten passes Luhn. An empty field shows nothing, a placeholder still reads ---
+        dryrun("mrows", [{"goto": "https://checkout.test/masked-rows.html"}, {"fill": "#email", "value": "dry-run@example.com"}, {"fill": "#phone", "value": "415 555 0100"},
+                         {"fill": "#addr", "value": "1 Example Street, Unit"}, {"fill": "#pw", "value": "not-a-password"}, {"wait": 300}, {"shot": "rows"}])
+        rows = tmp / "mrows" / "rows.png"
+        def edges(y):  # light-to-dark and dark-to-light changes along one pixel row of the field: a bar has 2, 19 discs have 38
+            px = subprocess.run(["ffmpeg", "-v", "error", "-i", str(rows), "-vf", f"crop=420:1:20:{y},format=gray", "-f", "rawvideo", "-"], capture_output=True, check=True).stdout
+            assert len(px) == 420, len(px); dark = [b < 200 for b in px]; return sum(a != b for a, b in zip([False] + dark, dark + [False]))
+        got = {name: [edges(y + k) for k in (12, 15, 18)] for name, y in (("email", 20), ("phone", 70), ("addr", 120), ("pw", 170), ("empty", 220))}
+        assert got.pop("empty") == [0, 0, 0] and all(v == [2, 2, 2] for v in got.values()), got
+        t = ocr(rows); assert "Apartment" in t and "37.63" in t and not re.search(r"\d{4}", t), t
         # --- card fields in shadow roots (attachShadow and declarative) are masked ---
         out, o = run("shadow", [{"goto": "https://checkout.test/shadow.html"}, {"type": "#open >> #in", "value": "$card.number"},
                                 {"type": "#decl >> #in", "value": "$card.number"}, {"wait": 300}, {"shot": "typed"}])
@@ -666,7 +742,7 @@ def live():
     # and a few parts named on the command line; the part "after" is everything below live()
     from concurrent.futures import ThreadPoolExecutor
     with ThreadPoolExecutor(int(os.environ.get("BUY_TEST_JOBS") or 6)) as ex:
-        parts = (whole, totals, totals2, button, pressing, mask, hosts, scans, dry, contact, session, noconf, refused, refused2, unread, tall,
+        parts = (coupon, coupon2, whole, totals, totals2, button, pressing, mask, hosts, scans, dry, contact, session, noconf, refused, refused2, unread, tall,
                  guards, savebox, savebox2, savebox3, cents, tds, tds2, orderpress, orderpress2, orderpress3, orderpress4, orderpress5, orderpress6, orderpress7); only = sys.argv[1:]
         assert not set(only) - {t.__name__ for t in parts}, f"parts: {' '.join(t.__name__ for t in parts)}"
         for f in [ex.submit(t) for t in parts if not only or t.__name__ in only]: f.result()
