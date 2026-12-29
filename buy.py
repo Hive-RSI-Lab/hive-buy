@@ -196,6 +196,26 @@ def money(s, what):
 def fmt(minor, cur="usd"):
     sym = {"usd": "$", "cad": "CA$", "aud": "A$", "eur": "€", "gbp": "£"}.get(cur, cur.upper() + " ")
     return f"{sym}{minor // 100:,}.{minor % 100:02d}"
+COUPON_NO = re.compile(r"balance|store ?credit|gift ?card|voucher|wallet|top.?up|recharge|cash ?back|points|余额", re.I)
+def coupon_of(s, cur):
+    """--coupon "NAME;10.00": one free coupon that is already in the shop's account, or None."""
+    if s is None: return None
+    m = re.fullmatch(r"([^;\r\n]{1,80});([^;]+)", str(s).strip())
+    name = " ".join(m.group(1).split()) if m else ""
+    if not name: die("--coupon: want \"name;amount off\", one coupon, its name as the shop's page writes it (at most 80 characters)")
+    off = money(m.group(2), "--coupon amount")
+    if off <= 0: die("--coupon: the amount off must be more than 0")
+    if COUPON_NO.search(name): die(f"--coupon {name!r} reads like a balance or something bought: only a free coupon already in the account may go in an ask")
+    return {"name": name, "amount": off}
+def coupon_sum(b, cur):
+    """The sum in words: $60.61 at the checkout, less the coupon "NEW10" ($10.00): $50.61 to pay."""
+    c = b["coupon"]; return f"{fmt(b['amount'] + c['amount'], cur)} at the checkout, less the coupon \"{c['name']}\" ({fmt(c['amount'], cur)}): {fmt(b['amount'], cur)} to pay"
+def off_total(b, charged):
+    """How a charge breaks the approved total, in words, or "". With a coupon a lower charge is a different order too."""
+    cur, amt = b.get("currency") or "usd", b.get("amount")
+    if amt is None: return f"charged {fmt(charged, cur)}, and no approved total is recorded"
+    if charged > amt: return f"charged {fmt(charged, cur)} > approved {fmt(amt, cur)}"
+    return f"charged {fmt(charged, cur)}, not the approved {fmt(amt, cur)} after the coupon" if b.get("coupon") and charged != amt else ""
 def kv(s):
     """A value for link-cli's key:value,key:value flags: it splits on commas with no escape, so a comma becomes a semicolon."""
     return re.sub(r"\s*,\s*", "; ", str(s)).replace("\n", " ").strip()
@@ -531,7 +551,7 @@ def parse_t(s):
 PRIVATE = ("receipt", "recording", "contact", "card_file", "deliver_to")   # where a quoted buy's files are is the outside's business
 def card_json(b):
     keys = ("id", "status", "merchant", "url", "item", "detail", "amount", "currency", "shipping", "tax", "lines", "last4", "expires_at",
-            "approve_by", "approval_url", "agent", "thread", "test", "receipt", "recording", "charged", "why_cancel", "renew_until", "renews", "renewed_by", "shops", "shops_why", "chosen", "buffer")
+            "approve_by", "approval_url", "agent", "thread", "test", "receipt", "recording", "charged", "why_cancel", "renew_until", "renews", "renewed_by", "shops", "shops_why", "chosen", "buffer", "coupon")
     if b.get("quote"): keys = tuple(k for k in keys if k not in PRIVATE)
     if b.get("over_said"): b = {**b, "why_cancel": b["over_said"]}
     if b.get("was_approved"): keys = tuple(k for k in keys if k != "renew_until")   # never asked again, so no Ask Link again
@@ -944,7 +964,7 @@ def create_alone(spec):
         if lock is None: die("the same thing is being asked for right now: nothing was asked a second time")
         one_ask(spec); return create(spec)
 def ask_quoted(a):
-    for k in ("merchant", "url", "item", "detail", "amount", "shipping", "tax", "line", "shops", "chosen"):
+    for k in ("merchant", "url", "item", "detail", "amount", "shipping", "tax", "line", "shops", "chosen", "coupon"):
         if getattr(a, k): die(f"--{k} doesn't go with --quote: the quote says it")
     with held(a.quote if re.fullmatch(r"q_[0-9a-f]{12}", a.quote) else "q_bad") as lock:   # two asks at once from one quote: the second finds it used
         if lock is None: busy(a.quote)
@@ -985,7 +1005,8 @@ def cmd_ask(a):
     if amount > min(LINK_MAX_MINOR, round(cap_usd() * 100)):
         die(f"{fmt(amount, cur)} is over the hive's cap of {fmt(round(cap_usd() * 100), cur)} a purchase (Link's is $500): split it or ask the person to raise max in {CONF}")
     month_check(amount, cur)
-    if ship + tax >= amount: die("--shipping plus --tax leave nothing for the goods: --amount is the whole checkout total")
+    coupon = coupon_of(a.coupon, cur); before = amount + (coupon["amount"] if coupon else 0)   # what the checkout says before the coupon comes off
+    if ship + tax >= before: die("--shipping plus --tax leave nothing for the goods: --amount is the whole checkout total")
     if not re.fullmatch(r"https://[^\s,/]+\.[^\s,]+", a.url): die("--url must be the merchant's https:// page for the item (no commas or spaces)")
     lines = []
     for raw in a.line or []:
@@ -995,12 +1016,12 @@ def cmd_ask(a):
         except ValueError: die(f"--line {raw!r}: qty must be a whole number")
         if q < 1: die(f"--line {raw!r}: qty must be at least 1")
         lines.append({"name": parts[0][:200], "quantity": q, "unit_amount": money(parts[2], f"--line {raw!r} price")})
-    goods = amount - ship - tax
+    goods = before - ship - tax
     if lines and sum(l["quantity"] * l["unit_amount"] for l in lines) != goods:
         have = sum(l["quantity"] * l["unit_amount"] for l in lines)
-        die(f"the lines add up to {fmt(have, cur)} but --amount minus shipping and tax is {fmt(goods, cur)}: the request must be the exact checkout total")
+        die(f"the lines add up to {fmt(have, cur)} but --amount{' plus the coupon' if coupon else ''} minus shipping and tax is {fmt(goods, cur)}: the request must be the exact checkout total")
     spec = {"merchant": a.merchant, "url": a.url, "item": a.item, "detail": a.detail, "amount": amount, "currency": cur, "shipping": ship, "tax": tax,
-            "lines": lines or None, "why": a.why, "thread": a.thread, "test": bool(a.test) or None, "agent": env("NAME") or "agent"}
+            "lines": lines or None, "why": a.why, "thread": a.thread, "test": bool(a.test) or None, "agent": env("NAME") or "agent", **({"coupon": coupon} if coupon else {})}
     no_card(spec)
     if not a.shops and not a.test:
         die("--shops FILE: a real ask names the 2 or 3 best shops you compared (price, stock, shipping, arrival, how each takes payment),"
@@ -1009,7 +1030,7 @@ def cmd_ask(a):
         shops, why = load_shops(a.shops, cur, real=not a.test); no_card([shops, why])
         mine = next((x for x in shops if x["name"].lower() == a.merchant.strip().lower()), None)
         if not mine: die(f"--merchant {a.merchant!r} is not one of the shops in --shops: ask for a shop you compared")
-        if mine["total"] != amount: die(f"--shops gives {mine['name']} {fmt(mine['total'], cur)} but --amount is {fmt(amount, cur)}: one quote, one total")
+        if mine["total"] != before: die(f"--shops gives {mine['name']} {fmt(mine['total'], cur)} but --amount {'plus the coupon ' if coupon else ''}is {fmt(before, cur)}: one quote, one total")
         late = late_ids(spec, shops)
         for i in () if a.check else late: record({"ev": "note", "id": i, "late": True})   # so renew, and the card's Ask Link again, refuse it from now on
         spec["deliver_to"] = right_place(shops, not a.test)   # before the person is asked to pick, too
@@ -1032,7 +1053,7 @@ def cmd_ask(a):
     shop_open(spec["url"], spec["merchant"], a.test); one_ask(spec, late)
     if a.check:
         print(f"check: passes every refusal a{' test' if a.test else ' real'} ask makes; it would ask Link for {fmt(amount, cur)} at {a.merchant.strip()[:120]}"
-              f" ({fmt(goods, cur)} goods, {fmt(ship, cur)} shipping, {fmt(tax, cur)} tax). {place_words(spec)}{' ' if spec['deliver_to'] else ''}Nothing was asked, posted or recorded.")
+              f" ({fmt(goods, cur)} goods, {fmt(ship, cur)} shipping, {fmt(tax, cur)} tax). {f'{coupon_sum(spec, cur)}. ' if coupon else ''}{place_words(spec)}{' ' if spec['deliver_to'] else ''}Nothing was asked, posted or recorded.")
         return
     asked(create_alone(spec))
 def asked(b):
@@ -1057,10 +1078,10 @@ def callback_url(thread):
 def create(spec, renews=None, first=None):
     """One Link spend request for spec (the cart, its totals and why), posted as a card, with a watcher that wakes the agent on an answer."""
     cur, amount, ship, tax, agent = spec["currency"], spec["amount"], spec["shipping"], spec["tax"], spec["agent"]
-    goods = amount - ship - tax
+    coupon = spec.get("coupon"); goods = amount - ship - tax + (coupon["amount"] if coupon else 0)
     lines = spec.get("lines") or [{"name": spec["item"][:200], "quantity": 1, "unit_amount": goods}]
     detail = spec.get("detail") or ""
-    ctx = (f"Checkout total {fmt(amount, cur)} incl. shipping {fmt(ship, cur)} and tax {fmt(tax, cur)}, one time, at {spec['merchant'][:120]}."
+    ctx = ((f"{coupon_sum(spec, cur)}. Incl." if coupon else f"Checkout total {fmt(amount, cur)} incl.") + f" shipping {fmt(ship, cur)} and tax {fmt(tax, cur)}, one time, at {spec['merchant'][:120]}."
            f" Asked by agent {agent[:40]} (thread {spec['thread'][:40]}); the card is used once for this cart only and deleted after."
            f" Item: {spec['item'].strip()[:300]}" + (f" ({detail.strip()[:400]})" if detail else "") + f". Why: {spec['why'].strip()[:500]}")
     if spec.get("quote"):   # the shop's words only: the agent's why, its name and its thread's name never reach the page the owner approves on
@@ -1076,13 +1097,15 @@ def create(spec, renews=None, first=None):
         argv += ["--line-item", f"name:{kv(l['name'])},quantity:{l['quantity']},unit_amount:{l['unit_amount']}"
                  + (f",description:{kv(detail)[:300]}" if detail and len(lines) == 1 else "") + f",product_url:{spec['url']}"]
     argv += ["--total", f"type:subtotal,display_text:Items,amount:{goods}", "--total", f"type:shipping,display_text:Shipping,amount:{ship}",
-             "--total", f"type:tax,display_text:Tax,amount:{tax}", "--total", f"type:total,display_text:Total,amount:{amount}"]
+             "--total", f"type:tax,display_text:Tax,amount:{tax}",
+             *(["--total", f"type:discount,display_text:Coupon {kv(coupon['name'])} taken off,amount:{coupon['amount']}"] if coupon else []),
+             "--total", f"type:total,display_text:Total,amount:{amount}"]
     cb = callback_url("" if spec.get("quote") else spec["thread"])   # a quoted ask sends Link the shop's words only
     if cb: argv += ["--completion-callback-url", cb, "--nonce", secrets.token_hex(32)]   # the nonce isn't kept: the callback is never trusted
     if spec.get("test"): argv.append("--test")
     first = first or iso(); local = f"ask_{secrets.token_hex(6)}"
     base = {**{k: spec.get(k) for k in ("merchant", "url", "item", "detail", "amount", "currency", "shipping", "tax", "lines", "why", "thread", "test", "agent", "shops", "shops_why", "chosen")},
-            **{k: spec[k] for k in (*QUOTED, "deliver_to") if spec.get(k)}, "expires_at": iso(exp), "approve_by": iso(now() + dt.timedelta(minutes=30)), "first_asked": first, **({"renews": renews} if renews else {})}
+            **{k: spec[k] for k in (*QUOTED, "deliver_to", "coupon") if spec.get(k)}, "expires_at": iso(exp), "approve_by": iso(now() + dt.timedelta(minutes=30)), "first_asked": first, **({"renews": renews} if renews else {})}
     with held(local):   # on the books before Link hears of it: if this dies halfway, the sweep ends it
         record({"ev": "ask", "id": local, **base, "status": ASKING})
         try: j, err = link(*argv)
@@ -1106,7 +1129,7 @@ def create(spec, renews=None, first=None):
     if b["watch"]: record({"ev": "watch", "id": bid, "pid": b["watch"]})
     item, merchant = spec["item"], spec["merchant"]
     lead = ((f"Asking Link again (the last prompt, {renews}, lapsed): " if renews else "Asking ") +
-            f"to buy {item} at {merchant} for {fmt(amount, cur)} (shipping and tax included)." + (f" {buffer_over(b, extra)}" if extra else "") + (f" {where}" if where and not spec.get("quote") else "") +   # a quoted ask is a sandbox's, which reads the board: its place shows in Link only
+            f"to buy {item} at {merchant} for {fmt(amount, cur)} (shipping and tax included)." + (f" That is {coupon_sum(spec, cur)}." if coupon else "") + (f" {buffer_over(b, extra)}" if extra else "") + (f" {where}" if where and not spec.get("quote") else "") +   # a quoted ask is a sandbox's, which reads the board: its place shows in Link only
             f" Approve or decline it in your Link app; Link's prompt lapses in 30 min, and the card here can send a fresh one until {hm(b['renew_until'])}. Nothing is spent unless you approve in Link." +
             (" (Link test mode: no real money.)" if spec.get("test") else ""))
     if spec.get("quote"): lead += f"\n\nThis is one shop's price, not compared with others. The products and prices are the shop's own words. `{agent}` gives this reason: \"{spec['why']}\""
@@ -1223,7 +1246,7 @@ def renew(a):
                 if st in APPROVED_ONCE: record({"ev": "note", "id": b["id"], "unfetched": True})
                 die(f"Link would not cancel {b['id']}, which it says is {st or 'of unknown status'}: not asking a second time while the first may still be approved."
                     f" Try again in a few minutes ({link_no(b, err)})")
-    spec = {k: b.get(k) for k in ("merchant", "url", "item", "detail", "amount", "currency", "shipping", "tax", "lines", "why", "thread", "test", "agent", "shops", "shops_why", "chosen", *QUOTED)} | {"deliver_to": place}
+    spec = {k: b.get(k) for k in ("merchant", "url", "item", "detail", "amount", "currency", "shipping", "tax", "lines", "why", "thread", "test", "agent", "shops", "shops_why", "chosen", *QUOTED)} | {"deliver_to": place} | ({"coupon": b["coupon"]} if b.get("coupon") else {})
     try: nb = create(spec, renews=b["id"], first=b.get("first_asked") or iso(until - dt.timedelta(hours=RENEW_HOURS)))
     except SystemExit:   # Link refused it, or never heard of it. With no answer at all Link may have it: the mark stays until that prompt has lapsed
         if not any(o.get("renews") == b["id"] and o.get("status") == ASKING for o in buys().values()): record({"ev": "renewing", "id": b["id"], "renewed_by": None})
@@ -1453,9 +1476,11 @@ def checkout(a, b, lock):
     if rc == 6: die(f"3-D Secure: the bank asked to verify the payment, which is the person's step. "
                     + (hands_off.strip() if asked else "Stop and ask the person in the thread; do not answer it, cancel or run again.") + f" The recording is {out / 'checkout.webm'}", 6)
     if rc == 4 and not asked: print(f"the checkout stopped before the order button: if the total differs from the approved {fmt(b['amount'], b.get('currency', 'usd'))} by even a cent"
-                      f" or the cart changed, {CMD} buy cancel {b['id']} and ask again with the new total. If the shop refused this browser, cancel it too and pick another shop", file=sys.stderr)
+                      f" or the cart changed, {CMD} buy cancel {b['id']}{', cancel the unpaid order at the shop' if b.get('coupon') else ''} and ask again with the new total. If the shop refused this browser, cancel it too and pick another shop", file=sys.stderr)
     elif asked: print(f"the checkout stopped after the order button.{hands_off}", file=sys.stderr)
-    if rc == 0: print(f"then: {CMD} buy done {b['id']} --recording {out / 'checkout.webm'} --receipt {out}/<the receipt shot>.png --charged AMOUNT")
+    if rc == 0 and b.get("coupon") and (out / "order-submitted.json").is_file() and not (out / "card-used.json").is_file():
+        print(f"the order is made at the shop and not paid. Next is the run that pays it: {CMD} buy record {b['id']} --steps the steps with the card and the place step")
+    elif rc == 0: print(f"then: {CMD} buy done {b['id']} --recording {out / 'checkout.webm'} --receipt {out}/<the receipt shot>.png --charged AMOUNT")
     sys.exit(rc)
 
 def checkout_quoted(a, b, lock, p):
@@ -1671,10 +1696,10 @@ def cmd_done(a):
         record({"ev": "done", "id": b["id"], "status": "done", "card_file": None, "receipt": a.receipt, "recording": a.recording,
                 "charged": charged, **revoked(err)})
     b = get(b["id"])
-    over = charged is not None and charged > b["amount"]
+    over = off_total(b, charged) if charged is not None else ""
     lead = (f"Bought: {b['item']} at {b['merchant']}" + (f", charged {fmt(charged, b['currency'])}" if charged is not None else "") +
             ". The card file is deleted" + (" and the card is canceled at Link." if not err else f". {not_canceled(b, err)} Or try {CMD} buy cancel {b['id']}.") +
-            " Recording and receipt attached." + (" CHARGED MORE THAN APPROVED: this is a breach of the rule, say why." if over else ""))
+            " Recording and receipt attached." + (f" CHARGED {'MORE THAN APPROVED' if charged > b['amount'] else 'ANOTHER AMOUNT THAN APPROVED'}: this is a breach of the rule, say why." if over else ""))
     ok = post(b, lead, files=[a.recording, a.receipt])
     record({"ev": "posted", "id": b["id"], "done_post": ok is not False})
 
@@ -1788,9 +1813,8 @@ def audit_one(bid, b, evs, scan=False):
         return r
     r["link_approved"] = ("ok", "") if any(e.get("ev") == "status" and e.get("status") == "approved" for e in mine) else \
         ("breach", "no approval from Link in the ledger")
-    ch, amt = done.get("charged"), b.get("amount")
-    r["total"] = ("unmet", "charged not recorded") if ch is None else ("breach", f"charged {fmt(ch, b.get('currency', 'usd'))} > approved {fmt(amt, b.get('currency', 'usd'))}") \
-        if amt is None or ch > amt else ("ok", "")
+    ch = done.get("charged")
+    r["total"] = ("unmet", "charged not recorded") if ch is None else ("breach", off_total(b, ch)) if off_total(b, ch) else ("ok", "")
     r["card_gone"] = ("breach", f"card file still at {cf}") if os.path.lexists(cf) else ("ok", "") if b.get("revoked") else \
         ("unmet", "card not canceled at Link: " + str(b.get("revoke_error") or "no cancel recorded"))
     rec, rcpt = done.get("recording"), done.get("receipt")
@@ -2071,6 +2095,7 @@ def main(argv=None):
     p.add_argument("--detail", default="", help="the spec line: '1 x aluminum tube, 1 in OD x 0.065 in wall, 6061-T6, 4 ft'")
     p.add_argument("--amount", help="the WHOLE checkout total, shipping and tax included, in dollars")
     p.add_argument("--shipping", help="shipping in that total (0 if free)"); p.add_argument("--tax", help="tax in that total (0 if none)")
+    p.add_argument("--coupon", help="'name;amount off': one free coupon already in the shop's account, never one bought and never a balance; --amount is then what is paid after it, and --shops, --line, --shipping and --tax are the sums before it")
     p.add_argument("--line", action="append", help="a cart line 'name;qty;unit price' (repeat); they must add up to amount - shipping - tax")
     p.add_argument("--currency", default="usd"); p.add_argument("--why", required=True, help="why this part from this merchant; the person reads it in Link")
     p.add_argument("--test", action="store_true", help="Link test mode: a test card, no real money")
