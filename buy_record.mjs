@@ -171,11 +171,13 @@ const MASK = (hide = { words: [], digits: [] }, extra = '') => `(() => {
   // A field's value turns to discs, and a grey bar as long as the value is drawn over them in place of the discs: a row of discs OCRs
   // as 0s, 2s, 6s and 8s now and then ("2080800086086 66666660066680" off the email and phone rows of a clean frame, 2026-12-28), and
   // one such run in ten passes Luhn and wipes a clean recording. An empty field stays empty and a placeholder stays readable. The discs
-  // stay on underneath: they are what hides the value if a page's own style beats the bar. Page text holding a long number (an address echoed with its phone, a card shown back) or one of the person's
-  // contact values becomes a plain grey bar: rows of discs in page text OCR as digit runs, and one can pass Luhn and wipe a clean recording.
+  // stay on underneath: they are what hides the value if a page's own style beats the bar. Page text holding a long number (an address
+  // echoed with its phone, a card shown back) or one of the person's contact values becomes a plain grey bar for the same reason.
+  // Whatever is masked has no transition: on a page with "transition: all" the discs would show until the page's fade to the bar ends.
   const css = '${FIELDS} { -webkit-text-security: disc !important; } :is(${FIELDS}):not(:placeholder-shown) {' +
-    ' -webkit-text-fill-color: transparent !important; text-shadow: none !important; text-decoration: line-through #777 1em !important; } [data-h2mask], [data-h2mask] * { -webkit-text-security: disc !important;' +
-    ' color: transparent !important; text-shadow: none !important; } [data-h2mask] { background: #777 !important; }' +
+    ' -webkit-text-fill-color: transparent !important; text-shadow: none !important; text-decoration: line-through #777 1em !important;' +
+    ' transition: none !important; } [data-h2mask], [data-h2mask] * { -webkit-text-security: disc !important; color: transparent !important;' +
+    ' text-shadow: none !important; transition: none !important; } [data-h2mask] { background: #777 !important; }' +
     ' [data-h2mask]::placeholder, [data-h2mask] *::placeholder { color: transparent !important; }' + ${JSON.stringify(extra)};
   const LONG = /\\d(?:[ \\u00a0.\\-]?\\d){9,}/;
   const ap = Reflect.apply, low = String.prototype.toLowerCase, cc = String.prototype.charCodeAt, inc = String.prototype.includes,
@@ -366,7 +368,7 @@ export function maskCss(sels) {
   if (sels == null) return '';
   if (!Array.isArray(sels) || !sels.every((x) => typeof x === 'string' && x.trim() && x.length <= 300 && !/[{};<\\\r\n]|\/\*|\*\//.test(x)))
     return null;
-  return sels.map((x) => ` :is(${x}), :is(${x}) * { -webkit-text-security: disc !important; color: transparent !important; text-shadow: none !important; }` +
+  return sels.map((x) => ` :is(${x}), :is(${x}) * { -webkit-text-security: disc !important; color: transparent !important; text-shadow: none !important; transition: none !important; }` +
     ` :is(${x}) { background: #777 !important; } :is(${x})::placeholder, :is(${x}) *::placeholder { color: transparent !important; }`).join('');
 }
 // {"wallet": "empty"} on the merchant's payment page: the account must hold no saved card and no balance (rule 2: the

@@ -422,13 +422,17 @@ def live():
         # frame (2026-12-28), and one such run in ten passes Luhn. An empty field shows nothing, a placeholder still reads ---
         dryrun("mrows", [{"goto": "https://checkout.test/masked-rows.html"}, {"fill": "#email", "value": "dry-run@example.com"}, {"fill": "#phone", "value": "415 555 0100"},
                          {"fill": "#addr", "value": "1 Example Street, Unit"}, {"fill": "#pw", "value": "not-a-password"}, {"wait": 300}, {"shot": "rows"}])
-        rows = tmp / "mrows" / "rows.png"
-        def edges(y):  # light-to-dark and dark-to-light changes along one pixel row of the field: a bar has 2, 19 discs have 38
+        def edges(y, rows=tmp / "mrows" / "rows.png"):  # light-to-dark and dark-to-light changes along one pixel row of the field: a bar has 2, 19 discs have 38
             px = subprocess.run(["ffmpeg", "-v", "error", "-i", str(rows), "-vf", f"crop=420:1:20:{y},format=gray", "-f", "rawvideo", "-"], capture_output=True, check=True).stdout
             assert len(px) == 420, len(px); dark = [b < 200 for b in px]; return sum(a != b for a, b in zip([False] + dark, dark + [False]))
         got = {name: [edges(y + k) for k in (12, 15, 18)] for name, y in (("email", 20), ("phone", 70), ("addr", 120), ("pw", 170), ("empty", 220))}
         assert got.pop("empty") == [0, 0, 0] and all(v == [2, 2, 2] for v in got.values()), got
-        t = ocr(rows); assert "Apartment" in t and "37.63" in t and not re.search(r"\d{4}", t), t
+        t = ocr(tmp / "mrows" / "rows.png"); assert "Apartment" in t and "37.63" in t and not re.search(r"\d{4}", t), t
+        # --- a page that fades every style over a minute ("transition: all"): the bar is there at once, in a field and over an echoed phone ---
+        dryrun("mfade", [{"goto": "https://checkout.test/masked-fade.html"}, {"fill": "#email", "value": "dry-run@example.com"}, {"fill": "#phone", "value": "415 555 0100"},
+                         {"fill": "#addr", "value": "1 Example Street, Unit"}, {"fill": "#pw", "value": "not-a-password"}, {"shot": "fade"}])
+        got = {name: [edges(y + k, tmp / "mfade" / "fade.png") for k in (12, 15, 18)] for name, y in (("email", 20), ("phone", 70), ("addr", 120), ("pw", 170), ("echo", 270), ("empty", 220))}
+        assert got.pop("empty") == [0, 0, 0] and all(v == [2, 2, 2] for v in got.values()), got
         # --- card fields in shadow roots (attachShadow and declarative) are masked ---
         out, o = run("shadow", [{"goto": "https://checkout.test/shadow.html"}, {"type": "#open >> #in", "value": "$card.number"},
                                 {"type": "#decl >> #in", "value": "$card.number"}, {"wait": 300}, {"shot": "typed"}])
