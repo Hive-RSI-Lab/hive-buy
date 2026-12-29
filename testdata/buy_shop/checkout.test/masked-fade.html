@@ -1,0 +1,4 @@
+<!doctype html><html><head><title>Masked fields on a page that fades</title><style>* { transition: all 60s; } body{margin:0;font:20px sans-serif} input,textarea,div{position:absolute;left:20px;width:420px;height:30px;padding:0;margin:0;border:0;outline:0;background:#fff;color:#000;font:22px/30px monospace;resize:none} p{position:absolute;left:20px;top:330px}</style></head>
+<body><input id="email" type="email" placeholder="Email" style="top:20px"><input id="phone" type="tel" placeholder="Phone" style="top:70px"><textarea id="addr" placeholder="Address" style="top:120px"></textarea>
+<input id="pw" type="password" placeholder="Password" style="top:170px"><input id="empty" style="top:220px"><div id="echo" style="top:270px">Your phone</div><p>Total $37.63</p>
+<script>document.getElementById('phone').addEventListener('input', (e) => { document.getElementById('echo').textContent = e.target.value; });</script></body></html>
