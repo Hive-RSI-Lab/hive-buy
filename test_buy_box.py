@@ -3,7 +3,7 @@
 `hive buy quote` / `ask --quote` / `record` around them, against the stub shop testdata/buy_shop/box.test and the stand-in Link.
 The rules run everywhere in seconds; the live part (Chrome, ffmpeg, tesseract; under `heavy timeout 300`) runs only where they are
 installed and prints `skip live` elsewhere. While working on one part, name it: `test_buy_box.py away`; it then ends "ok, only: ..."."""
-import copy, itertools, json, os, re, shutil, socket, subprocess, sys, tempfile, threading, time
+import copy, datetime, itertools, json, os, re, shutil, socket, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 
 CORE = Path(__file__).resolve().parent; sys.path.insert(0, str(CORE)); sys.dont_write_bytecode = True
@@ -161,6 +161,10 @@ def flow():
     assert "required without --quote: --merchant" in run("ask", "--thread", "t1", "--why", WHY, code=1) and "no quote" in run("ask", "--quote", "q_" + "0" * 12, "--thread", "t1", "--why", WHY, code=1)
     assert "the id quote printed" in run("ask", "--quote", "../../x", "--thread", "t1", "--why", WHY, code=1)
     n = nposts(); run("ask", "--quote", q, "--thread", "t1", "--why", WHY, "--test", "--check"); assert nposts() == n and not (fake / "argv.jsonl").exists()
+    # a shop whose own rules bar agents (buy-rules.json): a real ask from a quote is refused too, a test ask isn't
+    (state / "buy-rules.json").write_text(json.dumps({"box.test": {"verdict": "NO", "why": "robots.txt bars its checkout", "at": str(datetime.date.today())}}))
+    o = run("ask", "--quote", q, "--thread", "t1", "--why", WHY, "--check", code=1); assert "no agent buys at" in o and "robots.txt bars its checkout, read" in o, o
+    run("ask", "--quote", q, "--thread", "t1", "--why", WHY, "--test", "--check"); (state / "buy-rules.json").unlink(); assert nposts() == n and not (fake / "argv.jsonl").exists()
     bid = asked(q); link = json.dumps(next(a for a in argvs() if a[:2] == ["spend-request", "create"])); po = last_post(); b = buy(bid)
     assert "The board needs" not in link and "tester" not in link and "t1" not in link and "evil" not in link and "BP-101" in link and "1977" in link and "not compared" in link, link
     assert "The board needs them, see and tell boss now ." in po and "evil.test" not in po and "@boss" not in po and "one shop's price" in po, po
