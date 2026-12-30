@@ -897,7 +897,8 @@ def shop_run(sf, shop, its, part, out, *more, dry=True, **kw):
         if isinstance(j, dict): return rc, j
     return rc, {}
 def cap_no(total, cur, most=None):
-    cap = min(LINK_MAX_MINOR, round(cap_usd() * 100))
+    if total > LINK_MAX_MINOR: return f"{fmt(total, cur)} is over the {fmt(LINK_MAX_MINOR, cur)} Link lets an agent pay at once"   # a higher max can't help this one
+    cap = round(cap_usd() * 100)
     if total > cap: return f"{fmt(total, cur)} is over the hive's cap of {fmt(cap, cur)} a purchase"
     return f"{fmt(total, cur)} is over the {fmt(round(most * 100), cur)} its shop file allows" if most and total > round(most * 100) else ""
 def cmd_quote(a):
@@ -1038,8 +1039,9 @@ def cmd_ask(a):
     if cur not in CURRENCIES: die(f"currency {cur!r}: one of {', '.join(sorted(CURRENCIES))}")
     amount, ship, tax = money(a.amount, "--amount"), money(a.shipping, "--shipping"), money(a.tax, "--tax")
     if amount <= 0: die("--amount must be more than 0")
-    if amount > min(LINK_MAX_MINOR, round(cap_usd() * 100)):
-        die(f"{fmt(amount, cur)} is over the hive's cap of {fmt(round(cap_usd() * 100), cur)} a purchase (Link's is $500): split it or ask the person to raise max in {CONF}")
+    no = cap_no(amount, cur)
+    if no: die(f"{no}: " + (f"raising max won't help, and don't split it: put it on a card with {CMD} order new, and the person pays at the shop" if amount > LINK_MAX_MINOR
+                            else f"ask for less, or ask the person to raise max in {CONF}"))
     month_check(amount, cur)
     coupon = coupon_of(a.coupon, cur); before = amount + (coupon["amount"] if coupon else 0)   # what the checkout says before the coupon comes off
     if ship + tax >= before: die("--shipping plus --tax leave nothing for the goods: --amount is the whole checkout total")
@@ -1260,7 +1262,8 @@ def renew(a):
                 die(f"{o['id']} asks for the same thing ({o.get('status')}): {b['id']} is not asked again beside it. " + (f"Look at {o['id']} instead: {way_on(o)}" if going(o) else f"That one is over: to buy it once more, {anew}"))
         until = renew_ends(b)
         if now() > until: die(f"{b['id']} is past its {RENEW_HOURS} h, so it can't be renewed: {anew}, from the agent")
-        if b["amount"] > min(LINK_MAX_MINOR, round(cap_usd() * 100)): die(f"{fmt(b['amount'], b['currency'])} is now over the hive's cap")
+        no = cap_no(b["amount"], b["currency"])
+        if no: die(no)
         shop_barred(b.get("url"), b.get("merchant"), b.get("test"))
         shop_open(b.get("url"), b.get("merchant"), b.get("test"), b.get("quote"), b["id"])
         month_check(b["amount"], b["currency"], skip=(b["id"],))
