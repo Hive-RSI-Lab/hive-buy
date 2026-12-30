@@ -366,8 +366,9 @@ def fit(o):
     if not Path(__file__).resolve().with_name("buy.py").exists(): return [f"{CMD} buy isn't installed here"]
     if not amount: why.append("no total on it")
     else:
-        b = buy_module(); cap = min(b.LINK_MAX_MINOR, round(b.cap_usd() * 100)); month = round(b.month_cap_usd() * 100)
-        if amount > cap: why.append(f"over the {fmt(cap, cur)} cap a purchase")
+        b = buy_module(); cap = round(b.cap_usd() * 100); month = round(b.month_cap_usd() * 100)
+        if amount > b.LINK_MAX_MINOR: why.append(f"over the {fmt(b.LINK_MAX_MINOR, cur)} Link lets an agent pay at once, whatever the cap is: the person pays there")
+        elif amount > cap: why.append(f"over the {fmt(cap, cur)} cap a purchase")
         elif b.month_spent() + amount > month: why.append(f"over what is left of this month's {fmt(month, cur)} cap")
         if short_of(o): why.append(f"its price is {short_of(o)}, not all in")
     host, seen = shop_of(o.get("url"))

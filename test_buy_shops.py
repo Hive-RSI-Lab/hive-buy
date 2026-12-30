@@ -231,7 +231,12 @@ assert "has a steps file that hive buy requote has never walked" in chk({**FRESH
 assert "Bolt Depot was quoted" in run(*ask("McMaster-Carr", "https://www.mcmaster.com/91290A113", "37.63", "8.50", "--check",
                                           "--shops", shops_file([wshop(), {**FRESH[1], "quoted": day(8)}]), test=False), code=1)
 assert "but --amount is $37.64" in chk(wshop(), amount="37.64")
-assert "over the hive's cap" in chk(wshop(), amount="9999")
+out = chk(wshop(), amount="250"); assert "over the hive's cap of $200.00" in out and "raise max" in out and "split" not in out, out
+for conf in (None, '{"max": 1000, "month_max": 2000}'):   # over Link's own limit a raise can't help, so nobody is told to ask for one
+    if conf: assert not (state / "buy.json").exists(); (state / "buy.json").write_text(conf)
+    out = chk(wshop(), amount="500.01"); assert "$500.01 is over the $500.00 Link lets an agent pay at once: raising max won't help, and don't split it" in out and "hive order new" in out and "hive's cap" not in out, out
+out = chk(wshop(), amount="500"); assert "Link lets" not in out and "hive's cap" not in out and "but --amount is $500.00" in out, out
+(state / "buy.json").unlink()
 assert "--shops FILE: a real ask names" in run(*ask("McMaster-Carr", "https://www.mcmaster.com/91290A113", "37.63", "8.50", "--check", test=False), code=1)
 # the best shop can't take Link: --check says the choice would be posted, and posts nothing
 out = run(*ask("McMaster-Carr", "https://www.mcmaster.com/91290A113", "37.63", "8.50", "--shops", S, "--check"), code=7)

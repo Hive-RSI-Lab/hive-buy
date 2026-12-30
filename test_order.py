@@ -235,7 +235,10 @@ for kw, says in ((dict(url=good, total="200.01"), "over the US$200.00 cap a purc
 out = fits(url=wall, total="300", why="x plus tax"); assert all(w in out for w in ("over the", "plus tax, not all in", "refuses the browser")), out
 assert "hive buy:" not in run("new", *[x for kv in {**BASE, "--state": "ordered"}.items() for x in kv]), "an order already placed isn't asked about"
 (state / "buy.json").write_text('{"max": 20, "month_max": 30}'); assert "over the US$20.00 cap" in fits(url=good), "the person's own cap counts"
-(state / "buy.json").write_text('{"max": 100, "month_max": 30}'); assert "this month's US$30.00 cap" in fits(url=good); (state / "buy.json").unlink()
+(state / "buy.json").write_text('{"max": 100, "month_max": 30}'); assert "this month's US$30.00 cap" in fits(url=good)
+(state / "buy.json").write_text('{"max": 1000, "month_max": 2000}'); assert fits(url=good, total="500").splitlines()[-1].startswith("hive buy: fits"), "500 is Link's limit itself"
+out = fits(url=good, total="500.01"); assert "can't take it: over the US$500.00 Link lets an agent pay at once, whatever the cap is: the person pays there" in out, out
+(state / "buy.json").unlink(); out = fits(url=good, total="608.07"); assert "Link lets an agent pay at once" in out and "cap a purchase" not in out, out
 a, b, c = new(url=good, state="waiting"), new(url=wall, state="waiting"), new(url=good, state="ordered")
 size = LEDGER.stat().st_size; out = run("fit")
 assert re.search(rf"{a} .*\n +hive buy: fits", out) and re.search(rf"{b} .*\n +hive buy: can't", out) and c not in out, out
