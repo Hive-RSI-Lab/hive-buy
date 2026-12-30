@@ -1,0 +1,2 @@
+<!doctype html><title>Dummy shop</title><p>Total $37.63</p><div id="b"><input class="b" id="b0" maxlength="4"> <input class="b" maxlength="4"> <input class="b" maxlength="4"></div><p id="out"></p>
+<script>const b = [...document.querySelectorAll('.b')]; b.forEach((x, i) => x.addEventListener('input', () => { if (x.value.length === 4 && b[i + 1]) b[i + 1].focus(); document.getElementById('out').textContent = b.map((y) => y.value).join('-'); }));</script>
