@@ -249,6 +249,11 @@ cmp.write_text(json.dumps({"why": "Cheapest all in, in stock, and arrives soones
 real = lambda item: asks(item, "--shops", str(cmp), real=True)
 r = got(run(*real("Practice first"))); assert f"{r} already asks for the same thing" in refused(*real("Practice first"))
 ledger_add(id=r, status="done", was_approved=True); got(run(*real("Practice first")))
+# a shop saved as NO after the ask (buy-rules.json) gets no second request either; a practice one still does
+r = got(run(*real("Barred later"))); ledger_add(id=r, status="expired", approve_by=ago(minutes=1)); host = json.loads(run("show", r))["url"].split("/")[2]
+rules = state / "buy-rules.json"; rules.write_text(json.dumps({host: {"verdict": "NO", "why": "robots.txt bars its checkout", "at": str(dt.date.today())}}))
+assert "no agent buys at" in refused("renew", r); p = got(run(*asks("Barred practice"))); ledger_add(id=p, status="expired", approve_by=ago(minutes=1)); got(run("renew", p))
+rules.unlink(); got(run("renew", r))
 # the watcher can't start: Link has the request, so the ask still ends well and its card is on the board
 state = tmp / "h2nowatch"; state.mkdir(mode=0o700); (state / "buy-watch").write_text("in the way"); env = {**ENV, "HIVE_BUY_HOME": str(state)}; env.pop("HIVE_BUY_NOWATCH"); env.pop("H2_BUY_NOWATCH", None)
 out = run(*own(), env=env); i = re.search(r"(lsrq_\w+)\s+pending_approval", out).group(1); assert card(last_post())["id"] == i and f"hive buy wait {i}" in out, out

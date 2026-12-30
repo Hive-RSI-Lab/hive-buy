@@ -114,7 +114,7 @@ NOPE = "isn't a clear pick"
 for t in ("good morning", "yes", "thanks, 1 more thing: order lunch", "10", "1-2 weeks is fine", "1.5 mm ones", "1/2", "2", "3", "linked it", "1 is too dear",
           "1. fix the page\n2. send the mail", "1?", "not 1", "no 1", "don’t use McMaster-Carr", "McMaster-Carr if it ships today", "why McMaster-Carr?", "no, wait",
           "I hate McMaster-Carr", "McMaster-Carr is too expensive", "option 3, McMaster-Carr is a rip-off", "Link is broken", "1: too pricey, 3 it is", "1, actually 3", "1 👎",
-          "~~1~~", "(no, the web app is broken) 1", "(web app, no don't) 1", "buy one", "get 1", "order one please", "I want one", "take one", "just the one", "McMaster-Carr or Bolt Depot", "", "?", "please order"): pick(said(t), want=NOPE)
+          "~~1~~", "(no, the web app is broken) 1", "(web app, no don't) 1", "buy one", "buy now one", "-1", "\u22121", "ok -1", "get 1", "order one please", "I want one", "take one", "just the one", "McMaster-Carr or Bolt Depot", "", "?", "please order"): pick(said(t), want=NOPE)
 pick(said("Bolt Depot"), want="names another shop, not McMaster-Carr"); pick(said("1, Bolt Depot"), BD, want="way 1 on that card was McMaster-Carr")
 pick(said("1"), BD, want="way 1 on that card was McMaster-Carr")
 pick(said("1", thread="t2"), want="is in thread t2"); pick(said("1", mins=-20), want="a newer shop choice")
@@ -240,6 +240,35 @@ assert "check: the best shop, Acme Fasteners" in out and "ask Link for nothing (
 assert "a test ask makes; it would ask Link for $37.63" in run(*ask("McMaster-Carr", "https://www.mcmaster.com/91290A113", "37.63", "8.50", "--shops", shops_file(FRESH), "--check"))
 assert len(creates()) == n and (state / "buys.jsonl").read_text() == ledger and posts.read_text() == nposts, "--check must not reach Link or post"
 assert (state / "buy-shops.jsonl").read_text() == shoplog, "--check writes no shop choice"
+
+# 6d. the shop's own rules (buy-rules.json): a real ask is refused at a shop saved as NO, and passes at a TRY. No answer, an old one or a file
+# that can't be read passes with a line that says to read them.
+rules, UNREAD = state / "buy-rules.json", "nobody has read McMaster-Carr's own rules"
+def ruled(verdict, host="mcmaster.com", at=None, why="robots.txt bars its checkout (Disallow: /cart)"): rules.write_text(json.dumps({host: {"verdict": verdict, "why": why, "at": at or day(1)}}))
+assert UNREAD in chk(wshop(), code=0)
+ruled("TRY"); out = chk(wshop(), code=0); assert "check: passes every refusal" in out and UNREAD not in out, out
+ruled("NO"); out = chk(wshop())
+assert f"no agent buys at McMaster-Carr: robots.txt bars its checkout (Disallow: /cart), read {day(1)}. The person pays there" in out and "check: passes" not in out, out
+real = ask("McMaster-Carr", "https://www.mcmaster.com/91290A113", "37.63", "8.50", "--shops", shops_file([wshop(), FRESH[1]]), test=False)
+assert "no agent buys at McMaster-Carr" in run(*real, code=1), "the ask itself, not only its --check"
+assert len(creates()) == n and (state / "buys.jsonl").read_text() == ledger and posts.read_text() == nposts, "a refused shop reaches neither Link nor the board"
+assert "no agent buys at McMaster-Carr" in run(*ask("McMaster-Carr", "https://mcmaster-parts.example/91290A113", "37.63", "8.50", "--shops", shops_file([wshop(), FRESH[1]]), "--check", test=False), code=1), "the shop's page in --shops counts too"
+ruled("NO", at=day(28)); assert "no agent buys at" in chk(wshop())   # a day off the 30 either way: day() counts in UTC, the reader in local time
+ruled("NO", at=day(31)); assert UNREAD in chk(wshop(), code=0)
+ruled("NO", host="notmcmaster.com"); assert UNREAD in chk(wshop(), code=0)
+ruled("NO", why="two\nlines " + "x" * 300); out = chk(wshop()); assert "McMaster-Carr: two lines xxx" in out and "x" * 201 not in out, out
+for junk in ("not json", "[]", '{"mcmaster.com": "NO"}', '{"mcmaster.com": {"verdict": "NO"}}'): rules.write_text(junk); assert UNREAD in chk(wshop(), code=0), junk
+# the best shop is the barred one and another is asked for: it says to put that one first, never to ask at the barred one
+ruled("NO", host="boltdepot.com"); out = run(*ask("McMaster-Carr", "https://www.mcmaster.com/91290A113", "37.63", "8.50", "--check",
+    "--shops", shops_file([{**FRESH[1], "total": "30.00"}, wshop()]), test=False), code=1)
+assert "no agent buys at Bolt Depot, the best shop in --shops" in out and "Put McMaster-Carr first" in out, out
+# a test ask spends nothing: not held to it
+ruled("NO"); run(*ask("McMaster-Carr", "https://www.mcmaster.com/91290A113", "37.63", "8.50", "--shops", shops_file(FRESH), "--check"))
+assert len(creates()) == n and (state / "buys.jsonl").read_text() == ledger and posts.read_text() == nposts, "a refused shop reaches neither Link nor the board"
+# the best shop can't take Link: the choice never offers the barred shop as the one to pay by Link
+run(*ask("McMaster-Carr", "https://www.mcmaster.com/91290A113", "37.63", "8.50", "--shops", shops_file([{**x, "quoted": day(2)} for x in CART]), test=False), code=7)
+assert "Bolt Depot" in last_card()[1]["ways"][0]["text"] and "McMaster" not in last_card()[1]["ways"][0]["text"], last_card()[1]["ways"]
+rules.unlink()
 
 # 6c2. (h2-buy rung "A charge that moves after the order") a shop that takes the money when the parcel ships can't be paid with a Link card, whatever
 # its "pays" says: the card is for one fixed total and lapses hours after the ask. As the best shop it gets the shop choice, picked it is refused

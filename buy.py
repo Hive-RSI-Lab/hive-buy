@@ -20,7 +20,8 @@ The rules, enforced here where code can (the hive's reviewer ruled them; `hive b
              [--line "name;qty;unit price"]... [--currency usd] [--test] --shops SHOPS.json [--chosen POST]
                                     SHOPS: the 2-4 best shops compared, best first (total, stock, arrival, how each pays, the day
                                     quoted: a real ask refuses a quote over 7 days old: re-quote with record --dry; "charges": at order,
-                                    or at shipping, which a Link card can't pay). If the
+                                    or at shipping, which a Link card can't pay). A real ask is refused at a shop whose own rules bar
+                                    agents (a NO under 30 days old in buy-rules.json: see order.py), and so is its renewal. If the
                                     best can't take a Link card, nothing is asked: the card offers the next Link shop, a quote by
                                     email, or the person paying it themselves, and exits 7; only the person's post (--chosen) that
                                     answers 1 there, or names the shop, lets the Link shop go ahead
@@ -535,6 +536,20 @@ def shop_open(url, merchant, test, quoted=False, skip=None):
                 name(b.get("merchant")) == name(merchant) or h and o and (h == o or h.endswith("." + o) or o.endswith("." + h))):
             if going: die(f"another order at {b.get('merchant')} ({b['id']}) {'has its checkout running' if st == STARTED else 'was placed and is not confirmed yet'}: nothing else at this shop until that one is closed")
             die(f"an order at {b.get('merchant')} ({b['id']}) still waits for the owner to look whether it went through: nothing else at this shop until they close it")
+def shop_rules(url):
+    """The saved answer on the shop's own rules for a robot at its checkout (buy-rules.json, order.py reads it), or None."""
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path: sys.path.insert(0, here)
+    import order
+    return order.rules_of(url)
+def shop_bars(url):
+    """Why no agent may buy at this shop: its saved answer is NO, in one line with the day it was read. "" when it isn't."""
+    r = shop_rules(url)
+    return f"{' '.join(str(r.get('why') or 'its own rules bar agents').split())[:200]}, read {r['at']}" if r and r["verdict"] == "NO" else ""
+def shop_barred(url, merchant, test):
+    """A real ask, and its renewal, stays out of a shop whose saved answer is NO. A test ask spends nothing and is not held to it."""
+    no = "" if test else shop_bars(url)
+    if no: die(f"no agent buys at {merchant}: {no}. The person pays there themselves, or put another shop you compared first in --shops and say why")
 @contextlib.contextmanager
 def starting(b):
     """One checkout starts at a time: around the look at the shop and the line that says this one runs, so of two started together the
@@ -732,7 +747,8 @@ SAID_HEAD = re.compile(r"^\s*(?:@[\w-]+\s+)*(?:reply to message (?P<re>[0-9a-f]+
 # A pick is a post with nothing else in it: 1, "Link" or a shop's name, and these words around it. One word more and the agent asks again.
 PICK_WORDS = frozenset("ok okay yes yep yeah sure please pls thanks thank you hi let s lets us i ll d would will like want go ahead going with for take use pick choose do"
                        " buy order get pay it the from by via at option way number choice now".split())
-COUNT = re.compile(r"\b(?:(?:buy|order|get|pay|want|like) (?:1|one)|(?:take|use|for|it|the) one)\b")
+COUNT = re.compile(r"\b(?:(?:buy|order|get|pay|want|like) (?:now )?(?:1|one)|(?:take|use|for|it|the) one)\b")
+MINUS = re.compile(r"(?<![\w])[-\u2010-\u2015\u2212]1(?!\w)")   # "-1" is a thumbs down, or a number; "- 1" and "option-1" still pick
 def pick_words(t):
     """Words to compare: one case, punctuation and dashes as spaces. Any other sign (an emoji, a strike-through) stays, so it is no pick."""
     t = "".join(" " if unicodedata.category(c)[0] in "PCZ" and c != "?" else c for c in unicodedata.normalize("NFKC", str(t or "")))
@@ -740,7 +756,7 @@ def pick_words(t):
 def picked(said, names):
     """What a post picks: ("way", None) for 1 or Link, ("shop", its name in pick_words), or None when it says anything more."""
     t, shops, way = f" {pick_words(said)} ", set(), False
-    if COUNT.search(t): return None   # "buy one", "get 1": how many, not which way
+    if COUNT.search(t) or MINUS.search(unicodedata.normalize("NFKC", str(said or ""))): return None   # "buy one", "buy now one", "get 1": how many, not which way
     for n in sorted({pick_words(x) for x in names} - {""}, key=len, reverse=True):   # the longest first: Amazon Business is not Amazon
         if f" {n} " in t: shops.add(n); t = t.replace(f" {n} ", "  ").replace(f" {n} ", "  ")
     rest = t.split(); one = "1" in rest; way = one or "link" in rest or "one" in rest
@@ -795,11 +811,11 @@ def not_picked(pid, spec, shops, mine):
         if mine["total"] > saw["total"] or mine["url"] != saw.get("url") or spec["currency"] != card.get("currency"):
             return f"{mine['name']} costs more now, or is another page, than on the shop choice {card['post']} they answered: run the ask without --chosen, so they see it"
     return None
-def next_link(shops):
-    return next((x for x in shops[1:] if x["pays"] == "link"), None)
+def next_link(shops, test=None):
+    return next((x for x in shops[1:] if x["pays"] == "link" and (test or not shop_bars(x["url"]))), None)   # never offer a shop the ask would then refuse
 def choose(a, spec, shops, why):
     """The best shop can't take a Link card: post the comparison and the three ways on, ask Link for nothing, exit 7."""
-    best, cur, alt = shops[0], spec["currency"], next_link(shops)
+    best, cur, alt = shops[0], spec["currency"], next_link(shops, spec.get("test"))
     ways = [{"way": "link", "text": (f"Pay by Link at {alt['name']}, the next best: {fmt(alt['total'], cur)}"
                                      + (f", {fmt(alt['total'] - best['total'], cur)} more" if alt["total"] > best["total"] else "")
                                      + (f", arrives {alt['arrives']}" if alt["arrives"] else "") + ". You still approve it in Link.")
@@ -970,7 +986,7 @@ def ask_quoted(a):
         if lock is None: busy(a.quote)
         spec = quote_spec(a); cur, total = spec["currency"], spec["amount"]; no = cap_no(total, cur)
         if no: die(no)
-        month_check(total, cur); no_card(spec); shop_open(spec["url"], spec["merchant"], a.test, True); one_ask(spec)
+        month_check(total, cur); no_card(spec); shop_barred(spec["url"], spec["merchant"], a.test); shop_open(spec["url"], spec["merchant"], a.test, True); one_ask(spec)
         if a.check: print(f"check: it would ask Link for {fmt(total, cur)} at {spec['merchant']}: {spec['detail']}. Nothing was asked, posted or recorded."); return
         return create_alone(spec)
 def drop_quotes():
@@ -1043,11 +1059,15 @@ def cmd_ask(a):
                       " and ask Link for nothing (exit 7)"); sys.exit(CHOOSE_EXIT)
             choose(a, spec, shops, why)
         if mine["pays"] != "link": die(f"{mine['name']} {pay_words(mine)}, so a Link card can't pay it: take one of the other ways on")
+        for u in (spec["url"], mine["url"]): shop_barred(u, mine["name"], a.test)
+        bars = "" if a.test or mine.get("best") or a.chosen else shop_bars(shops[0]["url"])
+        if bars: die(f"no agent buys at {shops[0]['name']}, the best shop in --shops: {bars}. Put {mine['name']} first and say why, with that in it")
         if not mine.get("best") and not a.chosen:
             die(f"the best shop in --shops is {shops[0]['name']}, which takes Link: ask for it, or put {mine['name']} first and say why it is best")
         if not a.test:
             walk_check(a.shops, mine["name"])   # its steps walked, unchanged, at this total and day
             if not mine.get("charges"): print(f"note: --shops doesn't say when {mine['name']} takes the money: read its terms or checkout page and set \"charges\" to one of {', '.join(CHARGES)}")
+            if not shop_rules(spec["url"]): print(f"note: nobody has read {mine['name']}'s own rules in the last 30 days: read its robots.txt and front page for whether an agent may use its checkout, and save the answer in buy-rules.json, before you send this ask")
         spec.update(shops=shops, shops_why=why, chosen=a.chosen or None)
     else: late, spec["deliver_to"] = (), right_place(None, False)
     shop_open(spec["url"], spec["merchant"], a.test); one_ask(spec, late)
@@ -1221,6 +1241,7 @@ def renew(a):
         until = renew_ends(b)
         if now() > until: die(f"{b['id']} is past its {RENEW_HOURS} h, so it can't be renewed: {anew}, from the agent")
         if b["amount"] > min(LINK_MAX_MINOR, round(cap_usd() * 100)): die(f"{fmt(b['amount'], b['currency'])} is now over the hive's cap")
+        shop_barred(b.get("url"), b.get("merchant"), b.get("test"))
         shop_open(b.get("url"), b.get("merchant"), b.get("test"), b.get("quote"), b["id"])
         month_check(b["amount"], b["currency"], skip=(b["id"],))
         if b.get("boxed"): box_month_check(b["amount"], b["currency"], skip=(b["id"],))
