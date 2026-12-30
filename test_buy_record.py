@@ -83,6 +83,14 @@ WALLS = [[403, "Access Denied", "Access Denied\nYou don't have permission to acc
 w = subprocess.run(["node", "--input-type=module", "-e", f"import {{ refusal }} from {json.dumps(str(CORE / 'buy_record.mjs'))}; console.log(JSON.stringify({json.dumps(WALLS)}.map((x) => refusal(x[0], x[1], x[2]))));"],
                    capture_output=True, text=True); assert w.returncode == 0, w.stderr
 for (st, ti, tx, want), got in zip(WALLS, json.loads(w.stdout), strict=True): assert (got is None) if want is None else (got and want in got), (st, ti, tx[:40], want, got)
+# --- a page that is no longer the shop's: by its title and description, or a small page that says it is parked ---
+TOOK = [[["Situs Judi Online"], "", "gambling"], [["Shop", "", "SBOBET login"], "", "gambling"], [["Shop"], "<p>This domain is parked</p>", "parked"],
+        [["Shop"], "<script>window.location.href = '/lander'</script>", "parked"], [["Shop"], "<p>This domain is parked</p>" + "x" * 60000, None],
+        [["Prints"], "<h1>Public domain for sale</h1>", None], [["Shop"], "<h1>Domain for sale</h1>", "parked"],
+        [["Poker chips", "for a casino night"], "<p>online casino</p>", None], [["Slotted extrusion", "T-slot rail"], "", None], [[], "", None]]
+w = subprocess.run(["node", "--input-type=module", "-e", f"import {{ taken }} from {json.dumps(str(CORE / 'buy_record.mjs'))}; console.log(JSON.stringify({json.dumps(TOOK)}.map((x) => taken(x[0], x[1]))));"],
+                   capture_output=True, text=True); assert w.returncode == 0, w.stderr
+for (h, src, want), got in zip(TOOK, json.loads(w.stdout), strict=True): assert (got is None) if want is None else (got and want in got), (h, src[:40], want, got)
 u = subprocess.run(["node", "--input-type=module", "-e", f"""
 import * as m from {json.dumps((CORE / "buy_record.mjs").as_uri())};
 const ok = (c, w) => {{ if (!c) {{ console.error('FAIL ' + w); process.exitCode = 1; }} }};
@@ -555,6 +563,24 @@ def live():
         # refused after the order button: the order may be placed, so never "cancel"
         out, o = run("reflate", FILL + [{"place": "#place"}, {"goto": "https://checkout.test/refused.html"}, {"shot": "after"}], code=4)
         assert "the shop refused this browser (a refusal page)" in o and "WAS pressed" in o and "do not cancel" in o and not (out / "after.png").exists(), o
+    def takenover():
+        # --- a shop's name that is a gambling or parked site now: the run ends there and nothing is typed (typing anything opens typed.html) ---
+        U = "https://checkout.test/"; mail = {"fill": "#email", "value": "someone@example.com"}
+        for name, l, want, at in (("tktitle", [{"goto": U + "taken-title.html"}, mail], 'a gambling site now ("Situs Slot")', "stopped at step 1, nothing typed"),
+                                  ("tkmeta", [{"goto": U + "taken-meta.html"}, mail], 'a gambling site now ("online casino")', "stopped at step 1, nothing typed"),
+                                  ("tkpark", [{"goto": U + "taken-parked.html"}, mail], "parked or its name is for sale", "stopped at step 1, nothing typed"),
+                                  # the click's page comes up 1.5 s later, while the next step waits for its field
+                                  ("tklater", [{"goto": U + "taken-later.html"}, {"click": "#next"}, mail, {"shot": "typed"}], "a gambling site now", "stopped before step 3, nothing typed"),
+                                  # the page it leaves has the same field hidden, the same button off, or another covered: none of them is the one to wait on
+                                  *((f"tkhid{i}", [{"goto": U + "taken-hidden.html"}, {"click": "#next"}, x, {"shot": "typed"}], "a gambling site now", "stopped before step 3, nothing typed")
+                                    for i, x in enumerate((mail, {"click": "#go"}, {"click": "#under"})))):
+            o = dryrun(name, l, code=4); r = res_of(o); assert want in r["stopped"] and at in r["stopped"] and "typed.html" not in o and not r["shots"], o
+        r = res_of(dryrun("tknot", [{"goto": U + "taken-not.html"}, mail, {"shot": "typed"}])); assert r["stopped"] is None and (tmp / "tknot" / "typed.png").is_file(), r
+        out, o = run("tkreal", [{"goto": U + "taken-later.html"}, {"click": "#next"}, {"type": "#cc", "value": "$card.number"}, {"place": "#go"}], code=4)   # a real run: the card is never typed
+        assert "a gambling site now" in o and "stopped before step 3" in o and not (out / "card-used.json").exists(), o
+        # the card went in on the shop's page and the order button is on the page that opens next, at the approved total: not pressed
+        out, o = run("tkplace", [{"goto": U + "taken-card.html"}, {"type": "#cc", "value": "$card.number"}, {"click": "#next"}, {"place": "#place"}], code=4)
+        assert "a gambling site now" in o and "WAS pressed" not in o and not json.loads((out / "card-used.json").read_text()).get("placed"), o
     def unread():
         # --- a frame tesseract can't read is read once more: read then, the recording is kept; failing twice deletes it ---
         real = shutil.which("tesseract")
@@ -746,7 +772,7 @@ def live():
     # and a few parts named on the command line; the part "after" is everything below live()
     from concurrent.futures import ThreadPoolExecutor
     with ThreadPoolExecutor(int(os.environ.get("BUY_TEST_JOBS") or 6)) as ex:
-        parts = (coupon, coupon2, whole, totals, totals2, button, pressing, mask, hosts, scans, dry, contact, session, noconf, refused, refused2, unread, tall,
+        parts = (coupon, coupon2, whole, totals, totals2, button, pressing, mask, hosts, scans, dry, contact, session, noconf, refused, refused2, takenover, unread, tall,
                  guards, savebox, savebox2, savebox3, cents, tds, tds2, orderpress, orderpress2, orderpress3, orderpress4, orderpress5, orderpress6, orderpress7); only = sys.argv[1:]
         assert not set(only) - {t.__name__ for t in parts}, f"parts: {' '.join(t.__name__ for t in parts)}"
         for f in [ex.submit(t) for t in parts if not only or t.__name__ in only]: f.result()
