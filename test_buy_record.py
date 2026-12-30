@@ -630,7 +630,7 @@ def live():
         out, o = run("lkhigher", L(U + "totals.html&at=19"), code=4); u = used(out); assert not u.get("placed") and u["at_button"] and "the order was not placed" in res_of(o)["stopped"], (o, u)
     def lastkey3():
         # --- a page that orders by its own script on the last digit and opens no other page: with no order button after it, it may have ordered ---
-        U = "https://checkout.test/typing.html?to="; MAY = "The card number was in and the order button did not show after that, so the page may have ordered: the owner looks at the shop"
+        U = "https://checkout.test/typing.html?to="; MAY = "The card number was in and the order button did not show, or could not be pressed, after that, so the page may have ordered: the owner looks at the shop"
         NUM = {"type": "#cc", "value": "$card.number"}; CODE = {"type": "#cvc", "value": "$card.cvc"}; PLACE = {"place": "#place"}
         used = lambda out: json.loads((out / "card-used.json").read_text())
         for name, at in (("lsnumber", 16), ("lscode", 19)):
@@ -645,6 +645,33 @@ def live():
         # a run that stops between the card and the button, with the button still there: nothing was ordered, and the buy can be canceled
         out, o = run("lsstop", [{"goto": U + "script&at=99&button"}, NUM, CODE, {"expect": "no such words"}, PLACE], code=4); u = used(out)
         assert "may have ordered" not in o and u["at_button"] and not u.get("after") and not u.get("placed"), (o, u)
+    def deadbutton():
+        # --- a page that orders by its own script on the last digit, then greys its button out or covers it: it may have ordered ---
+        U = "https://checkout.test/typing.html?at=19&button&to="; F = "https://checkout.test/dead-frame.html"
+        MAY = "the order button did not show, or could not be pressed, after that, so the page may have ordered: the owner looks at the shop"
+        NUM = {"type": "#cc", "value": "$card.number"}; CODE = {"type": "#cvc", "value": "$card.cvc"}; PLACE = {"place": "#place"}
+        used = lambda out: json.loads((out / "card-used.json").read_text())
+        for how in ("grey", "cover"):
+            for name, steps, want in ((f"db{how}", [PLACE], "is on the page but switched off or covered"), (f"db{how}2", [{"expect": "no such words"}, PLACE], "")):
+                out, o = run(name, [{"goto": U + how}, NUM, CODE, *steps], code=4); u = used(out); why = res_of(o)["stopped"]
+                assert want in why and MAY in why and "not placed" not in why and "nothing ordered" not in why, (name, o)
+                assert u["typed"] and not u["at_button"] and not u.get("placed"), (name, u)
+        # the same for a button in a frame that the page around it covers; not covered, nothing was ordered and the buy can be canceled
+        for name, url, there in (("dbframe", F + "#cover", False), ("dbframe2", F, True), ("dbframe3", F + "#bar", True)):
+            out, o = run(name, [{"goto": url}, NUM, CODE, {"expect": "no such words"}, {**PLACE, "in": "#pay"}], code=4); u = used(out)
+            assert u["at_button"] == there and (MAY in o) == (not there) and not u.get("placed"), (name, o, u)
+        # a button that is off for a moment while the page checks the card still gets pressed
+        out, o = run("dbback", [{"goto": U + "greyback"}, NUM, CODE, PLACE]); assert used(out)["placed"], o
+    def deadbutton2():
+        # --- a button that only needs scrolling clear is one a person can press: under a bar fixed to an edge of the screen, or taller than it ---
+        U = "https://checkout.test/typing.html?at=99&button&to=script&lay="
+        NUM = {"type": "#cc", "value": "$card.number"}; CODE = {"type": "#cvc", "value": "$card.cvc"}; PLACE = {"place": "#place"}
+        used = lambda out: json.loads((out / "card-used.json").read_text())
+        for lay in ("bar", "head", "tall"):
+            out, o = run(f"db{lay}", [{"goto": U + lay}, {"click": "#more"}, {"expect": "Details open"}, NUM, CODE, PLACE, {"expect": "Order placed"}]); assert used(out)["placed"], (lay, o)
+        for lay in ("bar", "tall"):
+            out, o = run(f"db{lay}2", [{"goto": U + lay}, NUM, CODE, {"expect": "no such words"}, PLACE], code=4); u = used(out)
+            assert u["at_button"] and "may have ordered" not in o and not u.get("placed"), (lay, o, u)
     def unread():
         # --- a frame tesseract can't read is read once more: read then, the recording is kept; failing twice deletes it ---
         real = shutil.which("tesseract")
@@ -836,7 +863,7 @@ def live():
     # and a few parts named on the command line; the part "after" is everything below live()
     from concurrent.futures import ThreadPoolExecutor
     with ThreadPoolExecutor(int(os.environ.get("BUY_TEST_JOBS") or 6)) as ex:
-        parts = (coupon, coupon2, whole, totals, totals2, button, pressing, mask, hosts, scans, dry, contact, session, noconf, refused, refused2, takenover, typing, lastkey, lastkey2, lastkey3, unread, tall,
+        parts = (coupon, coupon2, whole, totals, totals2, button, pressing, mask, hosts, scans, dry, contact, session, noconf, refused, refused2, takenover, typing, lastkey, lastkey2, lastkey3, deadbutton, deadbutton2, unread, tall,
                  guards, savebox, savebox2, savebox3, cents, tds, tds2, orderpress, orderpress2, orderpress3, orderpress4, orderpress5, orderpress6, orderpress7); only = sys.argv[1:]
         assert not set(only) - {t.__name__ for t in parts}, f"parts: {' '.join(t.__name__ for t in parts)}"
         for f in [ex.submit(t) for t in parts if not only or t.__name__ in only]: f.result()

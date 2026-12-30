@@ -1095,7 +1095,7 @@ async function run(a) {
     for (let i = 0; i < 20; i++) { const h = await page.evaluateHandle(() => document).catch(() => null); if (h) return h; await page.waitForTimeout(250); }
     return null;
   };
-  const TYPED = 'The card number was in and the order button did not show after that, so the page may have ordered: the owner looks at the shop';
+  const TYPED = 'The card number was in and the order button did not show, or could not be pressed, after that, so the page may have ordered: the owner looks at the shop';
   const BUSY = 'The card number was in and the page was still sending something to the shop, so it may have ordered: the owner looks at the shop';
   let typedAt = 0;  // the last key of the last card field
   const wholeIn = () => { numbered = true; if (!dry && !R) { mark({ typed: true, at_button: false }); MAYBE = TYPED; } typedAt = Date.now(); };
@@ -1114,13 +1114,13 @@ async function run(a) {
     for (let i = 0; i < 80 && busy.size; i++) await page.waitForTimeout(250);
     return !busy.size;
   };
-  // a run that stops between the card and the place step: the order button still there says that nothing was ordered
+  // a run that stops between the card and the place step: the order button still there, on and not covered, says that nothing was ordered
   const look = async () => {
     if (!cardIn || !cardIn.typed || cardIn.at_button || cardIn.unsure || pressed || MAYBE !== TYPED) return;
     if (!(await settled())) { MAYBE = BUSY; return; }
     await wentOn(); if (MAYBE !== TYPED) return;
     const pl = steps.slice(now).find((x) => 'place' in x);
-    if (pl && await (pl.in == null ? [] : [].concat(pl.in)).reduce((f, sel) => f.frameLocator(sel), page).locator(pl.place).first().isVisible()) mark({ at_button: true });
+    if (pl && await live(pl, 2000) && !(await wentOn())) mark({ at_button: true });
   };
   const leftAlone = () => { MAYBE = LEFT; mark({ after: (cardIn.after || 0) + 1, at_button: false, left: true }); };
   const watchCard = async (field) => { if (!home || !numbered) home = { top: await topDoc(), fields: [], after: cardIn.after || 0 }; home.fields.push(field); };
@@ -1197,6 +1197,34 @@ async function run(a) {
     }
     return 'the page\'s title could not be read';
   };
+  const uncovered = (el) => el.evaluate((e) => {
+    e.scrollIntoViewIfNeeded?.();
+    const r = [...e.getClientRects()].find((x) => x.width && x.height); if (!r) return false;
+    const t = e.getRootNode().elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
+    for (let x = t; x; x = x.assignedSlot || x.parentNode || x.host) if (x === e) return true;  // e or anything drawn in it
+    return !!t && (t.closest('label')?.control === e || t.contains(e) && t.closest('button,a,label') === t);
+  }, null, { timeout: 1000 }).catch(() => false);
+  // moves a button to the middle of the screen, out from under a bar fixed to the top or bottom edge. scrollIntoViewIfNeeded leaves one
+  // alone that is on screen but under such a bar, and one too tall for the screen
+  const centre = (el) => el.evaluate((e) => e.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' }), null, { timeout: 1000 }).catch(() => {});
+  // an order button a person could press now: shown, on and not covered, by the page around its frame either. It only looks: no trial
+  // click, because that sends the shop's page real mouse events
+  const live = async (s, ms) => {
+    const fr = s.in == null ? [] : [].concat(s.in), el = fr.reduce((f, sel) => f.frameLocator(sel), page).locator(s.place).first();
+    const clear = async () => {
+      if (!await uncovered(el)) return false;
+      const b = fr.length ? await el.boundingBox({ timeout: 1000 }).catch(() => null) : null;
+      return !fr.length || !!b && page.locator(fr[0]).first().evaluate((f, [x, y]) => f.getRootNode().elementFromPoint(x, y) === f,
+        [b.x + b.width / 2, b.y + b.height / 2], { timeout: 1000 }).catch(() => false);
+    };
+    for (const end = Date.now() + ms; ; await page.waitForTimeout(200)) {
+      if (await el.isVisible().catch(() => false) && await el.isEnabled({ timeout: 1000 }).catch(() => false)) {
+        if (await clear()) return true;
+        await centre(el); if (await clear()) return true;
+      }
+      if (Date.now() >= end) return false;
+    }
+  };
   // waits as the step's own action does: a fill for a field it can change, a click for a button that is on, in view and not covered, a
   // select for its option. Typing and keys go to a field as soon as it is there, so those wait for no more than that
   const usable = async (kind, el, opt) => {
@@ -1210,12 +1238,8 @@ async function run(a) {
       if (on && kind === 'select') on = await el.evaluate((e, v) => { const x = e.closest('label')?.control || e; return !x.options || [...x.options].some((o) => [o.value, o.label, o.text.trim()].includes(v)); }, opt, { timeout: 1000 }).catch(() => false);
       if (!on) continue;
       if (kind === 'fill' || kind === 'select') return;
-      if (await el.evaluate((e) => {
-        e.scrollIntoViewIfNeeded?.();
-        const r = [...e.getClientRects()].find((x) => x.width && x.height); if (!r) return false;
-        const t = e.getRootNode().elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
-        return !!t && (e.contains(t) || t.closest('label')?.control === e || t.contains(e) && t.closest('button,a,label') === t);
-      }, null, { timeout: 1000 }).catch(() => false)) return;
+      if (await uncovered(el)) return;
+      await centre(el);
     }
     // on but covered all that time: the click says what covers it. Off or hidden: it could only wait for another page
     if (!on) throw new Error(`the step's ${kind === 'fill' ? 'field' : kind === 'select' ? 'list or its option' : 'button or box'} was hidden or switched off for 30 s`);
@@ -1433,18 +1457,20 @@ async function run(a) {
         // the button first: a selector that doesn't match stops here with nothing pressed, not on a click timeout after marking it placed
         // (a page that goes on by itself while this waits is waited for again: the button has to be on the page it went to)
         // and a form that sent itself on the card's last key needs a moment to leave: pressing a button that still shows could order twice
-        let shows = false;
+        // and one that is greyed out or covered may be a page busy with an order it sent by its own script
+        let shows = false, on = false;
         for (let i = 0; i < 5; i++) {
           if (!(await settled())) {
             MAYBE = BUSY; await wentOn(); mark({ at_button: false });
             throw new Stop('the page was still sending something to the shop more than 20 s after the card was typed, so the order button was not pressed. ' + MAYBE);
           }
           shows = await loc(s.place).waitFor({ state: 'visible', timeout: 20000 }).then(() => true, () => false);
+          on = shows && await live(s, 20000);
           if (!(await wentOn())) break;
-          shows = false;
+          shows = on = false;
         }
-        if (!shows)
-          throw new Stop(`the order button (${clean(s.place, card)}) is not on the page. ` +
+        if (!on)
+          throw new Stop(`the order button (${clean(s.place, card)}) is ${shows ? 'on the page but switched off or covered' : 'not on the page'}. ` +
             (maybe() ? MAYBE : 'The order was not placed.' + (cardIn ? ' The card was typed: cancel the buy (' + CMD + ' buy cancel), then ask again' : '')));
         // the button showed up only after the last press, so no press before it placed the order
         // (not with --shop: such a page isn't trusted to order only by its button)
