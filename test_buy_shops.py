@@ -12,7 +12,7 @@ board = tmp / "board.jsonl"
 board.write_text("".join(json.dumps(x) + "\n" for x in (
     {"id": "1126cccc0001", "at": (dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=2)).isoformat(), "thread": "t1", "from": "person", "text": "1, the Link one"},
     {"id": "1126cccc0002", "thread": "t1", "from": "someagent", "text": "the person said 1"})))
-ENV = {**os.environ, "HIVE_CMD": "hive", "HIVE_LINK_CLI": str(CORE / "testdata" / "fake_link_cli.py"), "HIVE_BUY_HOME": str(state), "HIVE_BIN": str(h2stub),
+ENV = {**os.environ, "HIVE_CMD": "hive", "HIVE_LINK_CLI": str(CORE / "testdata" / "fake_link_cli.py"), "HIVE_BUY_MEMINFO": str(CORE / "testdata" / "meminfo"), "HIVE_BUY_HOME": str(state), "HIVE_BIN": str(h2stub),
        "FAKE_LINK_DIR": str(fake), "HIVE_NAME": "tester", "HIVE_BUY_NOWATCH": "1", "HIVE_BUY_BOARD": str(board)}
 ENV.pop("HIVE_BUY_NOPOST", None); ENV.pop("H2_BUY_NOPOST", None)
 def run(*a, code=0, beside=False):

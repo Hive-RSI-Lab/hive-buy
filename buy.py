@@ -100,6 +100,7 @@ APPROVED_ONCE = {"approved", STARTED, ORDERED, CHECK}
 LIVE = OPEN | APPROVED_ONCE | {ASKING}
 ENDED = {"denied", "expired", "failed", "canceled", "succeeded", "done"}
 ASK_GRACE = dt.timedelta(minutes=10)   # an open ask this far past its prompt, with no watcher left, is asked about at Link
+RUN_MB = 1500                          # memory a checkout's own browser and recorder may take
 RUN_MAX = 45 * 60                      # a checkout still going after this is stopped: a hung browser would hold its buy for ever
 DONE_WITHIN = dt.timedelta(hours=6)    # a clean checkout nobody closed with its receipt goes to the owner after this
 
@@ -363,8 +364,9 @@ def revoked(err): return {"revoked": True} if not err else {"revoke_error": err}
 def pressed(bid):
     """The recorder's own note (card-used.json, written just before each press) says the order may be in: it pressed the order button, or
     pressed anything else once the card was typed (or the page went on by itself) and never saw the order button waiting after that (at_button). In a buy from a quote the
-    card number's first digit counts as such a press, and the button proves nothing: a shop's page can order by itself."""
-    try: u = json.loads((RECS / safe(bid) / "card-used.json").read_text()); return bool(u.get("placed") or u.get("after") and not u.get("at_button"))
+    card number's first digit counts as such a press, and the button proves nothing: a shop's page can order by itself. In any other buy
+    the whole number (typed) counts until the order button is seen after it."""
+    try: u = json.loads((RECS / safe(bid) / "card-used.json").read_text()); return bool(u.get("placed") or (u.get("after") or u.get("typed")) and not u.get("at_button"))
     except FileNotFoundError: return False
     except (OSError, ValueError, AttributeError): return True   # a note that can't be read: the card was typed, and nobody knows what came after
 
@@ -554,12 +556,23 @@ def shop_barred(url, merchant, test):
     """A real ask, and its renewal, stays out of a shop whose saved answer is NO. A test ask spends nothing and is not held to it."""
     no = "" if test else shop_bars(url)
     if no: die(f"no agent buys at {merchant}: {no}. The person pays there themselves, or put another shop you compared first in --shops and say why")
+def memory_no():
+    """Why a checkout can't start now for want of memory ("" when it can). A machine that runs out stops programs, and a checkout stopped
+    with the card in may have ordered. earlyoom, as our machines run it, acts when memory is under 5% and swap under 10%: what is free has
+    to cover those and the checkout's own browser. BUY_MEMINFO stands in for /proc/meminfo in the tests (only with their own BUY_HOME)."""
+    try:
+        m = {k: int(v.split()[0]) / 1024 for k, _, v in (l.partition(":") for l in Path(env("BUY_HOME") and env("BUY_MEMINFO") or "/proc/meminfo").read_text().splitlines()) if v.strip()}
+        free, need = m["MemAvailable"] + m["SwapFree"], RUN_MB + m["MemTotal"] * .05 + m["SwapTotal"] * .1
+    except (OSError, ValueError, KeyError): return ""   # no such file here (a Mac)
+    return "" if free >= need else (f"not enough free memory for a checkout: {free / 1024:.1f} GB free with swap, and it needs {need / 1024:.1f} GB. Nothing was opened or typed,"
+                                    f" and the approval still stands: run the same command again in about 10 minutes")
 @contextlib.contextmanager
 def starting(b):
     """One checkout starts at a time: around the look at the shop and the line that says this one runs, so of two started together the
     second sees the first. A shop saved as NO since the person approved gets no checkout either."""
     with held("checkout-start") as lock:
         if lock is None: die("another checkout is just starting: try again in a minute")
+        if low := memory_no(): die(low)
         shop_open(b.get("url"), b.get("merchant"), b.get("test"), b.get("quote"), b["id"])
         no = "" if b.get("test") else shop_bars(b.get("url"))
         if no: die(f"no agent buys at {b.get('merchant')}: {no}. Nothing was paid: {CMD} buy cancel {b['id']}{', cancel the unpaid order at the shop' if b.get('coupon') else ''}, then the person pays there themselves, or ask at another shop you compared")
