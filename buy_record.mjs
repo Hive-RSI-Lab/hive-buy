@@ -414,6 +414,22 @@ export function refusal(status, title = '', text = '') {  // why the page isn't 
   if (!(status >= 400 && status < 500) && !bot && !wall) return null;
   return 'the shop refused this browser (' + [status >= 400 ? 'answered ' + status : '', bot ? 'a bot check' : wall ? 'a refusal page' : ''].filter(Boolean).join(', ') + ')';
 }
+// A shop's name that lapsed: a gambling site or a parked page answers there now, and can carry a form that looks like the shop's. Read
+// from the page's title and description only (a shop may sell poker chips), and a parked page only when it is a small one. The same words
+// as projects/h2-buy/tools/shopcheck.py, which looks at the front page before an ask; this looks at every page a run is about to act on.
+const TAKEN = /\b(?:togel|hondatoto|sbobet|slot gacor|judi (?:online|bola|slot)|(?:situs|agen|bandar) (?:slot|judi|toto|lotto|bola|casino)|(?:slot|toto) (?:online )?terpercaya|online casino|casino online)\b/i;
+const PARKED = /domain (?:name )?(?:is |may be )?for sale|buy this domain|this domain is parked|sedoparking|parkingcrew|window\.location\.href\s*=\s*["']\/lander/i;
+export function taken(heads, source = '') {  // why this page is no longer the shop's, or null
+  const hit = heads.map((h) => String(h || '').match(TAKEN)).find(Boolean);
+  if (hit) return `this page is a gambling site now ("${hit[0]}"), not the shop`;
+  return source.length < 60000 && PARKED.test(source) ? 'this page is parked or its name is for sale, there is no shop here' : null;
+}
+// Runs in the page: its title and descriptions, and its source when it is small enough to be a parked page
+const HEADS = () => {
+  const src = document.documentElement ? document.documentElement.outerHTML : '';
+  return [[document.title, ...[...document.querySelectorAll('meta')].filter((m) => ['name', 'property', 'itemprop'].some((k) => /^(?:og:|twitter:)?(?:title|description|site_name)$/i.test(m.getAttribute(k) || '')))
+    .map((m) => m.getAttribute('content') || '')], src.length < 60000 ? src : ''];
+};
 // Never tick "save this card", add balance or buy a coupon (rule 2: one card, one purchase). A click or check whose element reads like one stops.
 export const SAVECARD = /\b(?:save|remember|store|keep)\b[^.\n]{0,40}\b(?:card|payment|details|method|info|information)s?\b|\b(?:for|in) (?:future|later|next time) (?:use|purchases?|payments?|orders?|checkouts?)\b|\b(?:use|charge) this card (?:again|next time|for future)|\b1-?click checkout\b|\b(?:set|make) (?:it |this |as )*(?:my |the )?default (?:card|payment)|\bbind (?:this |the |a |my )?(?:bank )?card\b|\badd (?:it |this card )?to (?:my |your )?wallet\b/i;
 // a selector's words: "#saveCard", "save_card" and "save-card" all read "save card"
@@ -1111,6 +1127,14 @@ async function run(a) {
     // paying a buy with a coupon: the total alone could be another coupon's, so the approved one must be on the page too
     return judge(text, opts) || (coupon && opts.total === maxC ? couponNo(text, coupon) : null);
   };
+  // why the page on the screen is no longer the shop's, or null; a page on its way to another one is read again once it is there
+  const takenNow = async () => {
+    for (let i = 0; i < 20; i++) {
+      const r = await page.evaluate(HEADS).catch(() => null); if (r) return taken(...r);
+      await page.waitForTimeout(250);
+    }
+    return 'the page\'s title could not be read';
+  };
   let now = 0;
   try {
     for (const [n, s] of steps.entries()) {
@@ -1165,6 +1189,14 @@ async function run(a) {
         if (w && !opens) throw new Stop(`step ${n + 1} would press ${w}${only}`);
         if (opens) { const no = wallet(await pageText(page), 'no-card'); if (no) throw new Stop(no); payOpened = true; }
       }
+      // the last look before anything is typed or pressed. The field first: it may be on a page the last click is still opening, and that
+      // page is the one to read (the place step waits for its own button)
+      if (ACTIVE.includes(kind)) {
+        const on = kind === 'press' ? s.on : kind === 'place' ? null : s[kind];
+        if (on) await loc(on).waitFor({ state: 'attached', timeout: 30000 });
+        const no = await takenNow();
+        if (no) throw new Stop(`${no}: stopped before step ${n + 1}, nothing typed or pressed in it` + (maybe() ? '. ' + MAYBE : ''));
+      }
       // a press that ticks a save-card box on its own (a label, a toggle drawn with classes, a script) is caught right after it
       const ticksBefore = presses(kind, s) && kind !== 'place' ? await savedBoxes(page) : null;
       // a press while the order button already shows may be the one that orders (the button itself, its wrapper, a second button of the
@@ -1209,6 +1241,7 @@ async function run(a) {
         const [title, text] = await page.evaluate(() => [document.title, document.body ? document.body.innerText : '']).catch(() => ['', '']);
         const no = refusal(res ? res.status() : 0, title, text);
         if (no) throw new Stop(`${no}: stopped at step ${n + 1}. Don't try to get past it`);
+        const gone = await takenNow(); if (gone) throw new Stop(`${gone}: stopped at step ${n + 1}, nothing typed`);
       }
       else if (held && (kind === 'fill' || kind === 'type')) {
         if (kind === 'fill') await held.fill(isCard ? '' : valOf(val));
