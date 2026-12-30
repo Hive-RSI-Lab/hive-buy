@@ -86,6 +86,7 @@ for (st, ti, tx, want), got in zip(WALLS, json.loads(w.stdout), strict=True): as
 # --- a page that is no longer the shop's: by its title and description, or a small page that says it is parked ---
 TOOK = [[["Situs Judi Online"], "", "gambling"], [["Shop", "", "SBOBET login"], "", "gambling"], [["Shop"], "<p>This domain is parked</p>", "parked"],
         [["Shop"], "<script>window.location.href = '/lander'</script>", "parked"], [["Shop"], "<p>This domain is parked</p>" + "x" * 60000, None],
+        [["Prints"], "<h1>Public domain for sale</h1>", None], [["Shop"], "<h1>Domain for sale</h1>", "parked"],
         [["Poker chips", "for a casino night"], "<p>online casino</p>", None], [["Slotted extrusion", "T-slot rail"], "", None], [[], "", None]]
 w = subprocess.run(["node", "--input-type=module", "-e", f"import {{ taken }} from {json.dumps(str(CORE / 'buy_record.mjs'))}; console.log(JSON.stringify({json.dumps(TOOK)}.map((x) => taken(x[0], x[1]))));"],
                    capture_output=True, text=True); assert w.returncode == 0, w.stderr
@@ -569,11 +570,17 @@ def live():
                                   ("tkmeta", [{"goto": U + "taken-meta.html"}, mail], 'a gambling site now ("online casino")', "stopped at step 1, nothing typed"),
                                   ("tkpark", [{"goto": U + "taken-parked.html"}, mail], "parked or its name is for sale", "stopped at step 1, nothing typed"),
                                   # the click's page comes up 1.5 s later, while the next step waits for its field
-                                  ("tklater", [{"goto": U + "taken-later.html"}, {"click": "#next"}, mail, {"shot": "typed"}], "a gambling site now", "stopped before step 3, nothing typed")):
+                                  ("tklater", [{"goto": U + "taken-later.html"}, {"click": "#next"}, mail, {"shot": "typed"}], "a gambling site now", "stopped before step 3, nothing typed"),
+                                  # the page it leaves has the same field hidden, the same button off, or another covered: none of them is the one to wait on
+                                  *((f"tkhid{i}", [{"goto": U + "taken-hidden.html"}, {"click": "#next"}, x, {"shot": "typed"}], "a gambling site now", "stopped before step 3, nothing typed")
+                                    for i, x in enumerate((mail, {"click": "#go"}, {"click": "#under"})))):
             o = dryrun(name, l, code=4); r = res_of(o); assert want in r["stopped"] and at in r["stopped"] and "typed.html" not in o and not r["shots"], o
         r = res_of(dryrun("tknot", [{"goto": U + "taken-not.html"}, mail, {"shot": "typed"}])); assert r["stopped"] is None and (tmp / "tknot" / "typed.png").is_file(), r
         out, o = run("tkreal", [{"goto": U + "taken-later.html"}, {"click": "#next"}, {"type": "#cc", "value": "$card.number"}, {"place": "#go"}], code=4)   # a real run: the card is never typed
         assert "a gambling site now" in o and "stopped before step 3" in o and not (out / "card-used.json").exists(), o
+        # the card went in on the shop's page and the order button is on the page that opens next, at the approved total: not pressed
+        out, o = run("tkplace", [{"goto": U + "taken-card.html"}, {"type": "#cc", "value": "$card.number"}, {"click": "#next"}, {"place": "#place"}], code=4)
+        assert "a gambling site now" in o and "WAS pressed" not in o and not json.loads((out / "card-used.json").read_text()).get("placed"), o
     def unread():
         # --- a frame tesseract can't read is read once more: read then, the recording is kept; failing twice deletes it ---
         real = shutil.which("tesseract")

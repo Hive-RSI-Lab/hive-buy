@@ -418,7 +418,7 @@ export function refusal(status, title = '', text = '') {  // why the page isn't 
 // from the page's title and description only (a shop may sell poker chips), and a parked page only when it is a small one. The same words
 // as projects/h2-buy/tools/shopcheck.py, which looks at the front page before an ask; this looks at every page a run is about to act on.
 const TAKEN = /\b(?:togel|hondatoto|sbobet|slot gacor|judi (?:online|bola|slot)|(?:situs|agen|bandar) (?:slot|judi|toto|lotto|bola|casino)|(?:slot|toto) (?:online )?terpercaya|online casino|casino online)\b/i;
-const PARKED = /domain (?:name )?(?:is |may be )?for sale|buy this domain|this domain is parked|sedoparking|parkingcrew|window\.location\.href\s*=\s*["']\/lander/i;
+const PARKED = /(?<!public )domain (?:name )?(?:is |may be )?for sale|buy this domain|this domain is parked|sedoparking|parkingcrew|window\.location\.href\s*=\s*["']\/lander/i;
 export function taken(heads, source = '') {  // why this page is no longer the shop's, or null
   const hit = heads.map((h) => String(h || '').match(TAKEN)).find(Boolean);
   if (hit) return `this page is a gambling site now ("${hit[0]}"), not the shop`;
@@ -1135,6 +1135,29 @@ async function run(a) {
     }
     return 'the page\'s title could not be read';
   };
+  // waits as the step's own action does: a fill for a field it can change, a click for a button that is on, in view and not covered, a
+  // select for its option. Typing and keys go to a field as soon as it is there, so those wait for no more than that
+  const usable = async (kind, el, opt) => {
+    await el.waitFor({ state: 'attached', timeout: 30000 });
+    if (kind === 'type' || kind === 'press') return;
+    let on = false;
+    for (const end = Date.now() + 30000; Date.now() < end; await page.waitForTimeout(100)) {
+      if ((kind === 'check' || kind === 'uncheck') && await el.isChecked({ timeout: 1000 }).catch(() => null) === (kind === 'check')) return;
+      on = await el.isVisible().catch(() => false) && await el.isEnabled({ timeout: 1000 }).catch(() => false);
+      if (on && kind === 'fill') on = await el.isEditable({ timeout: 1000 }).catch((e) => !/timeout/i.test(e.message));
+      if (on && kind === 'select') on = await el.evaluate((e, v) => { const x = e.closest('label')?.control || e; return !x.options || [...x.options].some((o) => [o.value, o.label, o.text.trim()].includes(v)); }, opt, { timeout: 1000 }).catch(() => false);
+      if (!on) continue;
+      if (kind === 'fill' || kind === 'select') return;
+      if (await el.evaluate((e) => {
+        e.scrollIntoViewIfNeeded?.();
+        const r = [...e.getClientRects()].find((x) => x.width && x.height); if (!r) return false;
+        const t = e.getRootNode().elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
+        return !!t && (e.contains(t) || t.closest('label')?.control === e || t.contains(e) && t.closest('button,a,label') === t);
+      }, null, { timeout: 1000 }).catch(() => false)) return;
+    }
+    // on but covered all that time: the click says what covers it. Off or hidden: it could only wait for another page
+    if (!on) throw new Error(`the step's ${kind === 'fill' ? 'field' : kind === 'select' ? 'list or its option' : 'button or box'} was hidden or switched off for 30 s`);
+  };
   let now = 0;
   try {
     for (const [n, s] of steps.entries()) {
@@ -1189,11 +1212,11 @@ async function run(a) {
         if (w && !opens) throw new Stop(`step ${n + 1} would press ${w}${only}`);
         if (opens) { const no = wallet(await pageText(page), 'no-card'); if (no) throw new Stop(no); payOpened = true; }
       }
-      // the last look before anything is typed or pressed. The field first: it may be on a page the last click is still opening, and that
-      // page is the one to read (the place step waits for its own button)
+      // the last look before anything is typed or pressed. First the wait the step itself would do: its field or button may be on a page the
+      // last click is still opening, and that page is the one to read (the place step waits for its own button, and looks again there)
       if (ACTIVE.includes(kind)) {
         const on = kind === 'press' ? s.on : kind === 'place' ? null : s[kind];
-        if (on) await loc(on).waitFor({ state: 'attached', timeout: 30000 });
+        if (on) await usable(kind, loc(on), kind === 'select' ? String(valOf(val)) : '');
         const no = await takenNow();
         if (no) throw new Stop(`${no}: stopped before step ${n + 1}, nothing typed or pressed in it` + (maybe() ? '. ' + MAYBE : ''));
       }
@@ -1233,6 +1256,7 @@ async function run(a) {
         if (coupon && !cardIn) {  // the total and the coupon, before the card is typed: when they don't fit, the buy is canceled with its card unused
           const bad = await check({ max: maxC, total: maxC, currency }); if (bad) throw new Stop(`${bad}: the card was not typed, nothing pressed`);
         }
+        const no = await takenNow(); if (no) throw new Stop(`${no}: stopped before step ${n + 1}, nothing typed in it` + (maybe() ? '. ' + MAYBE : ''));  // the waits above take a while
         if (!cardIn) mark({ at: new Date().toISOString(), after: 0 });
       }
       if ('goto' in s) {
@@ -1272,6 +1296,7 @@ async function run(a) {
         if (bad) throw new Stop(`${bad} (the approved total plus the coupon)${end}`);
         if (!totals(text).length) throw new Stop(`the page has no labelled total to check against ${(before / 100).toFixed(2)}${end}`);
         if (no) throw new Stop(no);
+        const gone = await takenNow(); if (gone) throw new Stop(gone + end);
         stay(n);
         writeFileSync(sent, JSON.stringify({ at: new Date().toISOString(), total: (before / 100).toFixed(2) }) + '\n', { mode: 0o600, flush: true }); syncDir(out);
         await loc(s.click).click();
@@ -1317,6 +1342,7 @@ async function run(a) {
         if (bad) throw new Stop(bad + (maybe() ? '. ' + MAYBE : ': the order was not placed. If the cart came out different or higher, cancel it (' + CMD + ' buy cancel) and ask again'));
         if (await savedBoxes(page)) throw new Stop('a save-card box is ticked' + (maybe() ? '. ' + MAYBE : ': the order was not placed') + '. A run never saves the card: untick it (an uncheck step) and run again');
         const box = await boxedNo(); if (box) throw new Stop(box + (maybe() ? '. ' + MAYBE : ': the order was not placed'));
+        const gone = await takenNow(); if (gone) throw new Stop(gone + (maybe() ? '. ' + MAYBE : ': the order was not placed'));  // the button may be on a page that opened during the wait above
         stay(n);
         // on the books before the press, never after: from this line on nobody cancels the buy or runs it again. If it can't be written, nothing is pressed
         if (!dry && ledger) {
