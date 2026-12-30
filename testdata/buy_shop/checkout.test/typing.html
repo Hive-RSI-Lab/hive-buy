@@ -1,4 +1,5 @@
 <!doctype html><title>Dummy shop</title><p>Total $37.63</p><label>Note <input id="note"></label> <label>Card <input id="cc" autocomplete="cc-number"></label> <label>Code <input id="cvc" autocomplete="cc-csc"></label>
-<script>const to = new URLSearchParams(location.search).get('to'), at = +new URLSearchParams(location.search).get('at') || 4;
+<script>const to = new URLSearchParams(location.search).get('to'), at = +new URLSearchParams(location.search).get('at') || 4, late = +new URLSearchParams(location.search).get('late') || 0;
+if (new URLSearchParams(location.search).has('button')) document.write(`<button id="place" onclick="document.body.innerHTML='<h1>Order placed</h1><p>Total $37.63</p>'">Place order</button>`);
 let n = 0; addEventListener('keydown', () => { if (n > at) { const t = Date.now(); while (Date.now() - t < 200); } });
-addEventListener('input', () => { if (++n !== at) return; if (to === 'title') document.title = 'Situs Slot Gacor'; else location.href = to; });</script>
+addEventListener('input', () => { if (++n !== at) return; if (to === 'title') document.title = 'Situs Slot Gacor'; else if (late) setTimeout(() => { location.href = to; }, late); else location.href = to; });</script>

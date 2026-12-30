@@ -53,7 +53,7 @@ def env(name, default=None):
     """HIVE_<name>, or the older H2_<name>, from the environment."""
     return os.environ.get("HIVE_" + name) or os.environ.get("H2_" + name) or default
 CMD = env("CMD") or ("h2" if (HOME / "core" / "h2").exists() and not (HOME / "core" / "hive").exists() else "hive")   # the hive's own command
-HIVE_DIR = HOME / ".hive" if (HOME / ".hive").exists() or not (HOME / ".h2").exists() else HOME / ".h2"   # its state dir
+HIVE_DIR = HOME / ".h2" if (HOME / ".h2").exists() and (CMD == "h2" or not (HOME / ".hive").exists()) else HOME / ".hive"   # its state dir
 STATE = Path(env("ORDER_HOME") or HIVE_DIR)
 LEDGER = STATE / "orders.jsonl"
 BUYS = Path(env("BUY_HOME") or STATE) / "buys.jsonl"   # buy.py's ledger, read only here

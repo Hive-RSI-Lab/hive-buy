@@ -315,4 +315,27 @@ assert st(b)["status"] == "check the order" and not cancels(b)
 
 # --- the money: whatever Link approved stays on the month; nothing here ever printed or posted a card number ---
 assert "4242424242424242" not in posts.read_text() + (state / "buys.jsonl").read_text()
+# --- which folder holds the books: a stray ~/.hive never hides an h2 hive's ~/.h2; a hive with only ~/.hive uses that ---
+import datetime as _d
+def home(name, *dirs, core="h2", books=".h2"):
+    h = tmp / name; (h / "core").mkdir(parents=True); (h / "core" / core).write_text("#!/bin/sh\n"); (h / "core" / core).chmod(0o755)
+    for d in dirs: (h / d).mkdir()
+    b = h / books; now = ago(minutes=5)
+    (b / "buys.jsonl").write_text(json.dumps({"at": now, "ev": "ask", "id": "lsrq_books", "status": "pending_approval", "merchant": "Books", "url": "https://books.test/", "amount": 1234, "currency": "usd", "test": True, "thread": "t1", "by": "tester"}) + "\n"
+                                  + json.dumps({"at": now, "ev": "done", "id": "lsrq_books", "status": "done"}) + "\n")
+    (b / "buy-rules.json").write_text(json.dumps({"no.test": {"verdict": "NO", "why": "robots.txt bars its checkout", "at": str(_d.date.today())}}))
+    e = {k: v for k, v in ENV.items() if k not in ("HIVE_CMD", "HIVE_BUY_HOME", "HIVE_ORDER_HOME")}; e["HOME"] = str(h)
+    return e
+for name, dirs, core, books in (("both", (".hive", ".h2"), "h2", ".h2"), ("h2only", (".h2",), "h2", ".h2"), ("hiveonly", (".hive",), "hive", ".hive"), ("oldboth", (".hive", ".h2"), "hive", ".hive")):
+    e = home(name, *dirs, core=core, books=books)
+    o = run("audit", code=1, env=e); assert "test buys done 1" in o, (name, o)   # (exit 1: Link never approved this one)
+    q = tmp / f"{name}-shops.json"; q.write_text(json.dumps({"why": "The first shop has the lowest total and ships in two days.", "shops": [
+        {"name": n, "url": f"https://{h}/item", "total": tot, "shipping": "2.00", "stock": "in stock", "arrives": "in 2 days", "pays": "link", "quoted": str(_d.date.today())} for n, h, tot in (("No", "no.test", "12.34"), ("Other", "other.test", "13.34"))]}))
+    o = subprocess.run([sys.executable, "-I", str(CORE / "buy.py"), "ask", "--thread", "t1", "--merchant", "No", "--url", "https://no.test/item", "--item", "A part", "--amount", "12.34", "--shipping", "2.00", "--tax", "0.34",
+                        "--why", "A purchase that must be refused, because the shop's own rules bar agents.", "--shops", str(q), "--check"], env=e, capture_output=True, text=True)
+    assert o.returncode and "robots.txt bars its checkout" in o.stdout + o.stderr, (name, o.stdout, o.stderr)
+    for m in ("order", "drafts"):
+        d = subprocess.run([sys.executable, "-c", f"import sys; sys.path.insert(0, {str(CORE)!r}); import {m}; print({m}.HIVE_DIR)"], env=e, capture_output=True, text=True).stdout.strip()
+        assert d == str(tmp / name / books), (name, m, d)
+
 shutil.rmtree(tmp); print("ok")
