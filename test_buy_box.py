@@ -219,6 +219,11 @@ def flow():
     # the checkout: nothing about it is the agent's, and it closes itself at exactly the approved total
     bid = approved(q); po = last_post(); assert "record " + bid in po and "steps" not in po, po
     for x in (["--steps", str(cardf)], ["--contact", str(contactf)]): assert "takes only the id" in run("record", bid, *x, code=1)
+    # its shop was saved as NO after the approval: the checkout doesn't start, a real one that is
+    def real(v): (state / "buys.jsonl").open("a").write(json.dumps({"at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"), "ev": "x", "id": bid, "test": v}) + "\n")
+    (state / "buy-rules.json").write_text(json.dumps({"box.test": {"verdict": "NO", "why": "robots.txt bars its checkout", "at": str(datetime.date.today())}})); (tmp / "seen").unlink(missing_ok=True); real(False)
+    o = run("record", bid, code=1); assert "no agent buys at" in o and "Nothing was paid" in o and not (tmp / "seen").exists() and buy(bid)["status"] == "approved", o
+    real(True); (state / "buy-rules.json").unlink()
     put(max_total=140); assert "changed since" in run("record", bid, code=1) and buy(bid)["status"] == "approved"; put()
     paid(); o = run("record", bid); v = seen(); b = buy(bid); po = last_post()
     assert "--dry" not in v["argv"] and v["steps"][-1] == {"shot": "receipt"} and v["argv"][v["argv"].index("--max-total") + 1] == "19.77" and "--session" not in v["argv"], v

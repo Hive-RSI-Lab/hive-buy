@@ -536,6 +536,10 @@ def shop_open(url, merchant, test, quoted=False, skip=None):
                 name(b.get("merchant")) == name(merchant) or h and o and (h == o or h.endswith("." + o) or o.endswith("." + h))):
             if going: die(f"another order at {b.get('merchant')} ({b['id']}) {'has its checkout running' if st == STARTED else 'was placed and is not confirmed yet'}: nothing else at this shop until that one is closed")
             die(f"an order at {b.get('merchant')} ({b['id']}) still waits for the owner to look whether it went through: nothing else at this shop until they close it")
+def plain_url(u):
+    """An https page whose host reads the same here and in a browser: letters, digits, dashes and dots only. "shop.com.", "shop.com\\x" and
+    "shop%2ecom" open shop.com in a browser and would miss the shop's saved answer and its waiting orders."""
+    return bool(re.fullmatch(r"https://[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+(:\d{1,5})?([/?#][^\s,\\]*)?", u))
 def shop_rules(url):
     """The saved answer on the shop's own rules for a robot at its checkout (buy-rules.json, order.py reads it), or None."""
     here = str(Path(__file__).resolve().parent)
@@ -553,10 +557,13 @@ def shop_barred(url, merchant, test):
 @contextlib.contextmanager
 def starting(b):
     """One checkout starts at a time: around the look at the shop and the line that says this one runs, so of two started together the
-    second sees the first."""
+    second sees the first. A shop saved as NO since the person approved gets no checkout either."""
     with held("checkout-start") as lock:
         if lock is None: die("another checkout is just starting: try again in a minute")
-        shop_open(b.get("url"), b.get("merchant"), b.get("test"), b.get("quote"), b["id"]); yield
+        shop_open(b.get("url"), b.get("merchant"), b.get("test"), b.get("quote"), b["id"])
+        no = "" if b.get("test") else shop_bars(b.get("url"))
+        if no: die(f"no agent buys at {b.get('merchant')}: {no}. Nothing was paid: {CMD} buy cancel {b['id']}{', cancel the unpaid order at the shop' if b.get('coupon') else ''}, then the person pays there themselves, or ask at another shop you compared")
+        yield
 def parse_t(s):
     try: t = dt.datetime.fromisoformat(str(s).replace("Z", "+00:00")) if s else None
     except ValueError: return None
@@ -638,7 +645,7 @@ def load_shops(path, cur, real=False):
         if not name or name.lower() in seen: die(f"--shops: shop {i + 1} needs a name of its own")
         seen.add(name.lower())
         url = str(x.get("url") or "")
-        if not re.fullmatch(r"https://[^\s,/]+\.[^\s,]+", url): die(f"--shops: {name}'s url must be its https:// page")
+        if not plain_url(url): die(f"--shops: {name}'s url must be its https:// page, with the shop's name written plainly (no backslash, no dot after it)")
         pays = str(x.get("pays") or "").strip().lower()
         if pays not in PAYS: die(f"--shops: {name}'s \"pays\" must be one of {', '.join(PAYS)}")
         odd = next((k for k in x if k != "charges" and k.strip().lower() in ("charge", "charges", "charged")), None)
@@ -1023,7 +1030,7 @@ def cmd_ask(a):
     month_check(amount, cur)
     coupon = coupon_of(a.coupon, cur); before = amount + (coupon["amount"] if coupon else 0)   # what the checkout says before the coupon comes off
     if ship + tax >= before: die("--shipping plus --tax leave nothing for the goods: --amount is the whole checkout total")
-    if not re.fullmatch(r"https://[^\s,/]+\.[^\s,]+", a.url): die("--url must be the merchant's https:// page for the item (no commas or spaces)")
+    if not plain_url(a.url): die("--url must be the merchant's https:// page for the item, with the shop's name written plainly (no commas, spaces or backslash, no dot after the name)")
     lines = []
     for raw in a.line or []:
         parts = [x.strip() for x in raw.split(";")]

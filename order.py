@@ -330,7 +330,8 @@ def shops(path=MET):
     return {h: v for h, v in got.items() if isinstance(v, dict)} if isinstance(got, dict) else {}
 
 def host_of(url):
-    try: return (urllib.parse.urlsplit(str(url or "")).hostname or "").lower()
+    """The host a browser opens for this address: it takes "\\" for "/", and "shop.com." is shop.com."""
+    try: return (urllib.parse.urlsplit(str(url or "").replace("\\", "/")).hostname or "").lower().removesuffix(".")
     except ValueError: return ""
 
 def rules_of(url):

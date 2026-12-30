@@ -268,6 +268,17 @@ assert len(creates()) == n and (state / "buys.jsonl").read_text() == ledger and 
 # the best shop can't take Link: the choice never offers the barred shop as the one to pay by Link
 run(*ask("McMaster-Carr", "https://www.mcmaster.com/91290A113", "37.63", "8.50", "--shops", shops_file([{**x, "quoted": day(2)} for x in CART]), test=False), code=7)
 assert "Bolt Depot" in last_card()[1]["ways"][0]["text"] and "McMaster" not in last_card()[1]["ways"][0]["text"], last_card()[1]["ways"]
+# an address a browser opens as mcmaster.com and this would read as another shop: refused, as --url and in --shops, with a NO saved or not
+for odd in ("www.mcmaster.com.", "www.mcmaster.com..", "www.mcmaster.com\\", "www.mcmaster.com\\.evil.example", "www.mcmaster%2ecom", "www.mcmaster\u3002com", "evil.example\\@www.mcmaster.com", "me@www.mcmaster.com", ".mcmaster.com"):
+    u = f"https://{odd}/91290A113"
+    for t in (False, True):
+        assert "--url must be the merchant's https:// page" in run(*ask("McMaster-Carr", u, "37.63", "8.50", "--shops", shops_file([wshop(), FRESH[1]]), "--check", test=t), code=1), odd
+        assert "McMaster-Carr's url must be its https:// page" in run(*ask("McMaster-Carr", "https://www.mcmaster.com/91290A113", "37.63", "8.50", "--shops", shops_file([{**wshop(), "url": u}, FRESH[1]]), "--check", test=t), code=1), odd
+assert "--url must be" in run(*ask("McMaster-Carr", "https://www.mcmaster.com/a\\b", "37.63", "8.50", "--shops", shops_file([wshop(), FRESH[1]]), "--check"), code=1)
+ruled("TRY")   # an ordinary address with a port, a query or capitals still passes
+for u in ("https://www.mcmaster.com", "https://WWW.McMaster.com/91290A113?a=1&b=x.y#z", "https://www.mcmaster.com:443/91290A113", "https://www.mcmaster.com?p=1"):
+    assert "check: passes every refusal" in run(*ask("McMaster-Carr", u, "37.63", "8.50", "--shops", shops_file([{**wshop(), "url": u}, FRESH[1]]), "--check", test=False)), u
+assert len(creates()) == n and (state / "buys.jsonl").read_text() == ledger and posts.read_text() == nposts, "none of these reaches Link or the board"
 rules.unlink()
 
 # 6c2. (h2-buy rung "A charge that moves after the order") a shop that takes the money when the parcel ships can't be paid with a Link card, whatever

@@ -240,7 +240,20 @@ b = approved(); (tmp / "seen").unlink(); np = tmp / "noplace.json"
 for form in (lambda l: l, lambda l: {"mask_css": [], "steps": l}):
     np.write_text(json.dumps(form([{"type": "#cc", "value": "$card.number"}, {"click": "#buy"}])))
     assert "no place step" in run("record", b, "--steps", str(np), code=1) and not (tmp / "seen").exists() and st(b)["status"] == "approved"
+# a shop saved as NO after the person approved (buy-rules.json): a real buy's checkout doesn't start and its card stays unused; a test one does
+(state / "buy.json").write_text('{"month_max": 5000}')   # the buys here add up; test_buy_caps.py has the cap
+def ruled(b, verdict): (state / "buy-rules.json").write_text(json.dumps({re.search(r"//([^/]+)", st(b)["url"])[1]: {"verdict": verdict, "why": "robots.txt bars its checkout", "at": str(dt.date.today())}}))
+b = approved(); add(id=b, test=False); ruled(b, "NO"); (tmp / "seen").unlink(missing_ok=True); plan(); n = len(ledger(b)); out = record(b, 1)
+assert "no agent buys at Shop" in out and "robots.txt bars its checkout, read" in out and f"buy cancel {b}" in out and "unpaid order" not in out, out
+assert not (tmp / "seen").exists() and st(b)["status"] == "approved" and len(ledger(b)) == n, "nothing started, nothing written"
+add(id=b, coupon={"name": "x", "amount": 100}); assert "cancel the unpaid order at the shop" in record(b, 1) and not (tmp / "seen").exists()
+add(id=b, coupon=None); url = st(b)["url"]
+for odd in (url.replace(".example/", ".example./"), url.replace(".example/", ".example\\")): add(id=b, url=odd); assert "no agent buys at Shop" in record(b, 1) and not (tmp / "seen").exists(), odd   # an address from before asks refused these
+add(id=b, url=url); ruled(b, "TRY"); record(b, 0); assert (tmp / "seen").exists(), "a TRY starts"
+b = approved(); ruled(b, "NO"); (tmp / "seen").unlink(); record(b, 0); assert (tmp / "seen").exists(), "a test buy starts"
+(state / "buy-rules.json").unlink()
 # a hung checkout is stopped, and its buy is free again
+b = approved()
 plan(sleep=60); out = run("record", b, "--steps", str(steps), code=1, env={**ENV, "HIVE_BUY_RUN_MAX": "2"}); assert "still going" in out and st(b)["status"] == "approved"
 plan(press=True, sleep=60); run("record", b, "--steps", str(steps), code=1, env={**ENV, "HIVE_BUY_RUN_MAX": "2"}); assert st(b)["status"] == "check the order"
 # the owner's post didn't go out: every sweep tries again until one does, then no more
