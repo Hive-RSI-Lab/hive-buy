@@ -73,6 +73,7 @@ def env(name, default=None):
 CMD = env("CMD") or ("h2" if (HOME / "core" / "h2").exists() and not (HOME / "core" / "hive").exists() else "hive")   # the hive's own command
 HIVE_DIR = HOME / ".h2" if (HOME / ".h2").exists() and (CMD == "h2" or not (HOME / ".hive").exists()) else HOME / ".hive"   # its state dir
 STATE = Path(env("BUY_HOME") or HIVE_DIR)
+OLD_LEDGER = None if env("BUY_HOME") else HIVE_DIR.with_name({".h2": ".hive", ".hive": ".h2"}[HIVE_DIR.name]) / "buys.jsonl"   # books kept in the other folder: only the month's total reads them
 LEDGER, CARDS, CONF, RECS = STATE / "buys.jsonl", STATE / "buy-cards", STATE / "buy.json", STATE / "buy-recordings"
 CONTACT = STATE / "buy-contact.json"  # the person's email, phone, name and delivery address (0600, filled by the person)
 LINK = env("LINK_CLI") or str(HOME / ".local" / "bin" / "link-cli")
@@ -143,9 +144,10 @@ def month_set():
 def month_spent(skip=(), boxed=False):
     """Minor units asked for this calendar month (UTC, by first ask) by every buy still open or done, and by every buy Link ever approved:
     once a card is handed out it may have been charged, so a later cancel, sweep or expiry doesn't take it off the month.
-    One not bought yet counts at the most its card can be charged. skip: ids left out; boxed: only what agents in the sandbox asked for."""
+    One not bought yet counts at the most its card can be charged. Buys in a state folder this hive used before count too.
+    skip: ids left out; boxed: only what agents in the sandbox asked for."""
     ym = now().strftime("%Y-%m")
-    return sum(int(b.get("amount") or 0) + (int(b.get("buffer") or 0) if b.get("status") != "done" else 0) for bid, b in buys().items() if bid not in skip and (b.get("boxed") or not boxed)
+    return sum(int(b.get("amount") or 0) + (int(b.get("buffer") or 0) if b.get("status") != "done" else 0) for bid, b in {**(buys(OLD_LEDGER) if OLD_LEDGER else {}), **buys()}.items() if bid not in skip and (b.get("boxed") or not boxed)
                and (b.get("was_approved") or b.get("status") not in {"denied", "expired", "failed", "canceled"})
                and str(b.get("first_asked") or b.get("updated") or "")[:7] == ym)
 def month_no(amount, cur, skip=()):
@@ -223,8 +225,8 @@ def kv(s):
     return re.sub(r"\s*,\s*", "; ", str(s)).replace("\n", " ").strip()
 
 # ---- the ledger ----
-def events():
-    try: lines = LEDGER.read_text(errors="replace").splitlines()
+def events(ledger=None):
+    try: lines = (ledger or LEDGER).read_text(errors="replace").splitlines()
     except OSError: return []
     out = []
     for l in lines:
@@ -240,11 +242,11 @@ def record(ev):
     with LEDGER.open("ab+") as f:   # on the disk before anything acts on it; a line a crash cut short gets its own end first
         end = f.seek(0, os.SEEK_END); torn = bool(end) and (f.seek(end - 1), f.read(1))[1] != b"\n"
         f.write(b"\n" * torn + json.dumps(ev).encode() + b"\n"); f.flush(); os.fsync(f.fileno())
-def buys():
+def buys(ledger=None):
     """Every buy, its events merged in order. was_approved stays once Link approved it. An ask's own line (ASKING) goes when Link's
     answer names it (asked_from) or Link refused it."""
     st, answered = {}, set()
-    for e in events():
+    for e in events(ledger):
         if not e.get("id"): continue
         b = st.setdefault(e["id"], {}); b.update({k: v for k, v in e.items() if k not in ("at", "ev")}, updated=e.get("at"))
         if e.get("status") in APPROVED_ONCE or e.get("unfetched"): b["was_approved"] = True
@@ -365,8 +367,8 @@ def pressed(bid):
     """The recorder's own note (card-used.json, written just before each press) says the order may be in: it pressed the order button, or
     pressed anything else once the card was typed (or the page went on by itself) and never saw the order button waiting after that (at_button). In a buy from a quote the
     card number's first digit counts as such a press, and the button proves nothing: a shop's page can order by itself. In any other buy
-    the whole number (typed) counts until the order button is seen after it."""
-    try: u = json.loads((RECS / safe(bid) / "card-used.json").read_text()); return bool(u.get("placed") or (u.get("after") or u.get("typed")) and not u.get("at_button"))
+    the number's first digit (begun) and the whole of it (typed) count until the order button is seen after them."""
+    try: u = json.loads((RECS / safe(bid) / "card-used.json").read_text()); return bool(u.get("placed") or (u.get("after") or u.get("typed") or u.get("begun")) and not u.get("at_button"))
     except FileNotFoundError: return False
     except (OSError, ValueError, AttributeError): return True   # a note that can't be read: the card was typed, and nobody knows what came after
 
@@ -556,15 +558,43 @@ def shop_barred(url, merchant, test):
     """A real ask, and its renewal, stays out of a shop whose saved answer is NO. A test ask spends nothing and is not held to it."""
     no = "" if test else shop_bars(url)
     if no: die(f"no agent buys at {merchant}: {no}. The person pays there themselves, or put another shop you compared first in --shops and say why")
+def account_room():
+    """(MB free, MB needed) under the tightest memory limit set on this account or on anything this process runs in; None when there is none.
+    A checkout's browser runs under the same limits. What a limit can take back by itself (file cache) counts as free, and so does its swap.
+    BUY_CGROUP, a folder standing in for this process's place under /sys/fs/cgroup, is for the tests, like BUY_MEMINFO."""
+    top = Path("/sys/fs/cgroup"); at = env("BUY_HOME") and env("BUY_CGROUP")
+    if at: top, at = Path(at).parent, Path(at)
+    elif env("BUY_HOME") and env("BUY_MEMINFO"): return None
+    else:
+        try: at = Path(os.path.normpath(f"{top}/{next(l[3:] for l in Path('/proc/self/cgroup').read_text().splitlines() if l.startswith('0::'))}"))
+        except (OSError, StopIteration): return None   # no such thing here (a Mac)
+    def num(d, f):
+        try: return int((d / f).read_text()) / 2 ** 20
+        except (OSError, ValueError): return math.inf   # "max", or no such file at the top
+    rooms = []
+    for d in (at, *at.parents):
+        if d != top and top not in d.parents: break
+        most, used = min(num(d, "memory.high"), num(d, "memory.max")), num(d, "memory.current")
+        if math.isinf(most) or math.isinf(used): continue
+        try: st = dict(l.split() for l in (d / "memory.stat").read_text().splitlines())
+        except (OSError, ValueError): st = {}
+        back = sum(int(st.get(k, 0)) for k in ("inactive_file", "active_file", "slab_reclaimable")) / 2 ** 20
+        swap = num(d, "memory.swap.max") - num(d, "memory.swap.current") if (d / "memory.swap.current").exists() else 0
+        rooms.append((most - used + back, max(swap, 0), RUN_MB + most * .05))
+    return min(rooms, key=lambda r: r[0] + r[1] - r[2], default=None)
 def memory_no():
     """Why a checkout can't start now for want of memory ("" when it can). A machine that runs out stops programs, and a checkout stopped
     with the card in may have ordered. earlyoom, as our machines run it, acts when memory is under 5% and swap under 10%: what is free has
-    to cover those and the checkout's own browser. BUY_MEMINFO stands in for /proc/meminfo in the tests (only with their own BUY_HOME)."""
+    to cover those and the checkout's own browser. A limit on this account alone can run out first, so that is looked at too. BUY_MEMINFO stands in for /proc/meminfo in the tests (only with their own BUY_HOME)."""
     try:
         m = {k: int(v.split()[0]) / 1024 for k, _, v in (l.partition(":") for l in Path(env("BUY_HOME") and env("BUY_MEMINFO") or "/proc/meminfo").read_text().splitlines()) if v.strip()}
         free, need = m["MemAvailable"] + m["SwapFree"], RUN_MB + m["MemTotal"] * .05 + m["SwapTotal"] * .1
     except (OSError, ValueError, KeyError): return ""   # no such file here (a Mac)
-    return "" if free >= need else (f"not enough free memory for a checkout: {free / 1024:.1f} GB free with swap, and it needs {need / 1024:.1f} GB. Nothing was opened or typed,"
+    where = ""
+    if room := account_room():
+        f, n = room[0] + min(room[1], m["SwapFree"]), room[2]
+        if f - n < free - need: free, need, where = f, n, " under this account's own memory limit"
+    return "" if free >= need else (f"not enough free memory for a checkout: {max(free, 0) / 1024:.1f} GB free with swap{where}, and it needs {need / 1024:.1f} GB. Nothing was opened or typed,"
                                     f" and the approval still stands: run the same command again in about 10 minutes")
 @contextlib.contextmanager
 def starting(b):

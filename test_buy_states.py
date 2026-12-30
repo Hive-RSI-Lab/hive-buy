@@ -247,6 +247,21 @@ b = approved(); (tmp / "seen").unlink(missing_ok=True); plan(); n = len(ledger(b
 assert "not enough free memory for a checkout: 1.5 GB free" in out and "again in about 10 minutes" in out and "the approval still stands" in out, out
 assert not (tmp / "seen").exists() and st(b)["status"] == "approved" and len(ledger(b)) == n and card(b).is_file(), "nothing started, nothing written"
 mem(6); record(b, 0); assert (tmp / "seen").exists(), "6 GB is room enough"
+# the account's own limit, tighter than the machine's: what its file cache holds is free, its swap counts only as far as the machine has any
+def limit(used, cache=0, high=20480, swap=0, inner="max"):
+    for d, h, u in ((tmp / "cg" / "acct", high, used), (tmp / "cg" / "acct" / "agent", inner, 900)):
+        d.mkdir(parents=True, exist_ok=True)
+        for f, v in (("high", h), ("max", "max"), ("current", u), ("swap.max", swap), ("swap.current", 0)): (d / f"memory.{f}").write_text(f"{v if v == 'max' else int(v) << 20}\n")
+        (d / "memory.stat").write_text(f"anon 5\ninactive_file {cache << 20}\nactive_file 0\nslab_reclaimable 0\n")
+mem(12); ENV["HIVE_BUY_CGROUP"] = str(tmp / "cg" / "acct" / "agent")
+for kw, free in (({"used": 19456}, "1.0"), ({"used": 21504}, "0.0"), ({"used": 18432, "swap": 4096}, "2.0"), ({"used": 5000, "inner": 2048}, "1.1")):
+    (tmp / "seen").unlink(missing_ok=True); b = approved(); plan(); limit(**kw); out = record(b, 1)
+    assert f"{free} GB free with swap under this account's own memory limit" in out and "the approval still stands" in out, (kw, out)
+    assert not (tmp / "seen").exists() and st(b)["status"] == "approved", kw
+for kw in ({"used": 19456, "cache": 6000}, {"used": 5000}, {"used": 30000, "high": "max"}):
+    (tmp / "seen").unlink(missing_ok=True); b = approved(); plan(); limit(**kw); record(b, 0); assert (tmp / "seen").exists(), kw
+mem(12, 4); limit(used=18432, swap=4096); (tmp / "seen").unlink(); b = approved(); plan(); record(b, 0); assert (tmp / "seen").exists(), "swap the machine has"
+del ENV["HIVE_BUY_CGROUP"]
 ENV["HIVE_BUY_MEMINFO"] = was
 # a shop saved as NO after the person approved (buy-rules.json): a real buy's checkout doesn't start and its card stays unused; a test one does
 (state / "buy.json").write_text('{"month_max": 5000}')   # the buys here add up; test_buy_caps.py has the cap
@@ -337,6 +352,12 @@ def home(name, *dirs, core="h2", books=".h2"):
 for name, dirs, core, books in (("both", (".hive", ".h2"), "h2", ".h2"), ("h2only", (".h2",), "h2", ".h2"), ("hiveonly", (".hive",), "hive", ".hive"), ("oldboth", (".hive", ".h2"), "hive", ".hive")):
     e = home(name, *dirs, core=core, books=books)
     o = run("audit", code=1, env=e); assert "test buys done 1" in o, (name, o)   # (exit 1: Link never approved this one)
+    # what the other folder's books hold for this month still counts, once: the same buy in both is one buy
+    if len(dirs) == 2:
+        old = tmp / name / next(d for d in dirs if d != books); at = ago(minutes=5)
+        (old / "buys.jsonl").write_text("".join(json.dumps({"at": at, "ev": "ask", "id": i, "status": "done", "amount": n, "currency": "usd", "first_asked": at}) + "\n" for i, n in (("lsrq_old", 5000), ("lsrq_books", 1234))))
+        assert "$62.34 asked so far this month" in run("caps", "show", env=e), name
+        (old / "buys.jsonl").unlink(); assert "$12.34 asked so far this month" in run("caps", "show", env=e), name
     q = tmp / f"{name}-shops.json"; q.write_text(json.dumps({"why": "The first shop has the lowest total and ships in two days.", "shops": [
         {"name": n, "url": f"https://{h}/item", "total": tot, "shipping": "2.00", "stock": "in stock", "arrives": "in 2 days", "pays": "link", "quoted": str(_d.date.today())} for n, h, tot in (("No", "no.test", "12.34"), ("Other", "other.test", "13.34"))]}))
     o = subprocess.run([sys.executable, "-I", str(CORE / "buy.py"), "ask", "--thread", "t1", "--merchant", "No", "--url", "https://no.test/item", "--item", "A part", "--amount", "12.34", "--shipping", "2.00", "--tax", "0.34",
