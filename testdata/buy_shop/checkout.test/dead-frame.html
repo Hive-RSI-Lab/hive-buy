@@ -1,3 +1,4 @@
 <!doctype html><title>Dummy shop</title><p>Total $37.63</p><label>Card <input id="cc" autocomplete="cc-number"></label> <label>Code <input id="cvc" autocomplete="cc-csc"></label>
 <iframe id="pay" srcdoc="<button id='place'>Place order</button>" width="600" height="120"></iframe>
-<script>let n = 0; addEventListener('input', () => { if (++n === 19 && location.hash === '#cover') document.body.insertAdjacentHTML('beforeend', '<div style="position:fixed;inset:0;background:#fffc">Processing</div>'); });</script>
+<script>if (location.hash === '#bar') document.body.insertAdjacentHTML('beforeend', '<style>body{height:300vh} #pay{position:absolute;left:0;top:calc(100vh - 80px)}</style><div style="position:fixed;left:0;right:0;bottom:0;height:90px;background:#ccc">We use cookies</div>');
+let n = 0; addEventListener('input', () => { if (++n === 19 && location.hash === '#cover') document.body.insertAdjacentHTML('beforeend', '<div style="position:fixed;inset:0;background:#fffc">Processing</div>'); });</script>

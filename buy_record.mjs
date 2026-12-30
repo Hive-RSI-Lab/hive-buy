@@ -1204,15 +1204,23 @@ async function run(a) {
     for (let x = t; x; x = x.assignedSlot || x.parentNode || x.host) if (x === e) return true;  // e or anything drawn in it
     return !!t && (t.closest('label')?.control === e || t.contains(e) && t.closest('button,a,label') === t);
   }, null, { timeout: 1000 }).catch(() => false);
+  // moves a button to the middle of the screen, out from under a bar fixed to the top or bottom edge. scrollIntoViewIfNeeded leaves one
+  // alone that is on screen but under such a bar, and one too tall for the screen
+  const centre = (el) => el.evaluate((e) => e.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' }), null, { timeout: 1000 }).catch(() => {});
   // an order button a person could press now: shown, on and not covered, by the page around its frame either. It only looks: no trial
   // click, because that sends the shop's page real mouse events
   const live = async (s, ms) => {
     const fr = s.in == null ? [] : [].concat(s.in), el = fr.reduce((f, sel) => f.frameLocator(sel), page).locator(s.place).first();
+    const clear = async () => {
+      if (!await uncovered(el)) return false;
+      const b = fr.length ? await el.boundingBox({ timeout: 1000 }).catch(() => null) : null;
+      return !fr.length || !!b && page.locator(fr[0]).first().evaluate((f, [x, y]) => f.getRootNode().elementFromPoint(x, y) === f,
+        [b.x + b.width / 2, b.y + b.height / 2], { timeout: 1000 }).catch(() => false);
+    };
     for (const end = Date.now() + ms; ; await page.waitForTimeout(200)) {
-      if (await el.isVisible().catch(() => false) && await el.isEnabled({ timeout: 1000 }).catch(() => false) && await uncovered(el)) {
-        const b = fr.length ? await el.boundingBox({ timeout: 1000 }).catch(() => null) : null;
-        if (!fr.length || b && await page.locator(fr[0]).first().evaluate((f, [x, y]) => f.getRootNode().elementFromPoint(x, y) === f,
-          [b.x + b.width / 2, b.y + b.height / 2], { timeout: 1000 }).catch(() => false)) return true;
+      if (await el.isVisible().catch(() => false) && await el.isEnabled({ timeout: 1000 }).catch(() => false)) {
+        if (await clear()) return true;
+        await centre(el); if (await clear()) return true;
       }
       if (Date.now() >= end) return false;
     }
@@ -1231,6 +1239,7 @@ async function run(a) {
       if (!on) continue;
       if (kind === 'fill' || kind === 'select') return;
       if (await uncovered(el)) return;
+      await centre(el);
     }
     // on but covered all that time: the click says what covers it. Off or hidden: it could only wait for another page
     if (!on) throw new Error(`the step's ${kind === 'fill' ? 'field' : kind === 'select' ? 'list or its option' : 'button or box'} was hidden or switched off for 30 s`);

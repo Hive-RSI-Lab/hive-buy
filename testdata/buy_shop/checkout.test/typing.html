@@ -1,6 +1,9 @@
 <!doctype html><title>Dummy shop</title><p>Total $37.63</p><label>Note <input id="note"></label> <label>Card <input id="cc" autocomplete="cc-number"></label> <label>Code <input id="cvc" autocomplete="cc-csc"></label>
 <script>const to = new URLSearchParams(location.search).get('to'), at = +new URLSearchParams(location.search).get('at') || 4, late = +new URLSearchParams(location.search).get('late') || 0;
 if (new URLSearchParams(location.search).has('button')) document.write(`<button id="place" onclick="document.body.innerHTML='<h1>Order placed</h1><p>Total $37.63</p>'">Place order</button>`);
+// where the button sits: under a bar fixed to the bottom of the screen, below the fold with a bar fixed to the top, or taller than the screen
+const lay = new URLSearchParams(location.search).get('lay'), bar = (edge) => `<div style="position:fixed;left:0;right:0;${edge}:0;height:90px;background:#ccc">We use cookies</div>`;
+if (lay) document.body.insertAdjacentHTML('beforeend', `<button id="more" onclick="this.after(' Details open')">Details</button><style>body{height:300vh} #place,#more{position:absolute;height:24px;left:20px} #more{left:200px} ${{ bar: '#place,#more{top:calc(100vh - 74px)}', head: '#place,#more{top:150vh}', tall: '#place{top:150px;height:2500px} #more{top:120px}' }[lay]}</style>${{ bar: bar('bottom'), head: bar('top'), tall: '' }[lay]}`);
 let n = 0; addEventListener('keydown', () => { if (n > at) { const t = Date.now(); while (Date.now() - t < 200); } });
 addEventListener('input', () => { if (++n !== at) return; if (to === 'script') { document.getElementById('place')?.remove(); document.body.append(' Thank you'); } else if (to === 'send') fetch('/order?hang', { method: 'POST', body: 'x' });
 else if (to.startsWith('grey')) { const b = document.getElementById('place'); b.disabled = true; if (to === 'greyback') setTimeout(() => { b.disabled = false; }, 9000); }
