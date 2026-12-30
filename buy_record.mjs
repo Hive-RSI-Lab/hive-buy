@@ -1006,7 +1006,7 @@ async function run(a) {
   const used = join(out, 'card-used.json');
   if (!dry && (usesCard || steps.some((s) => 'place' in s)) && existsSync(used)) {
     let u = {}; try { u = JSON.parse(readFileSync(used, 'utf8')); } catch {}
-    if (u.after || u.placed) die('an earlier run of this buy already entered the card and went on from there (' + (u.placed ? 'it pressed the order button' : u.after + ' presses after the card') + ') at ' + u.at + ': one card, one purchase. '
+    if (u.after || u.placed) die('an earlier run of this buy already entered the card and went on from there (' + (u.placed ? 'it pressed the order button' : u.left ? 'the page went on by itself' : u.after + ' presses after the card') + ') at ' + u.at + ': one card, one purchase. '
       + (u.placed || !u.at_button ? 'The order may be in: only the owner closes this buy, once they have looked at the shop (' + CMD + ' buy checked)' : 'Nothing was ordered: ' + CMD + ' buy cancel, then ask again'), 2);
   }
   // a buy with a coupon: the total before it is worked out here, from the ledger, for the one press that only makes the unpaid order
@@ -1078,7 +1078,38 @@ async function run(a) {
   const mark = (x) => { if (dry) return; cardIn = { ...cardIn, ...x }; writeFileSync(used + '.tmp', JSON.stringify(cardIn) + '\n', { mode: 0o600, flush: true }); renameSync(used + '.tmp', used); syncDir(out); };
   // something pressed after the card was typed may have ordered it, and nothing has shown since that it didn't
   const maybe = () => !!cardIn && cardIn.after > 0 && !cardIn.at_button;
-  const MAYBE = R ? 'The card number was being typed, and a page can order without its button: the owner looks at the shop' : 'This step pressed nothing, but something was pressed after the card was typed, and that may have ordered it: the owner looks at the shop';
+  let MAYBE = R ? 'The card number was being typed, and a page can order without its button: the owner looks at the shop' : 'This step pressed nothing, but something was pressed after the card was typed, and that may have ordered it: the owner looks at the shop';
+  // A page can also go on by itself once the whole card number is in: a form that sends itself on its last key. So from the first card
+  // field on, the page's document and the frame of each card field are remembered, and wentOn() says whether one of them has been replaced
+  // since. If none of the run's own presses did that, the page may have ordered. A page that then shows the order button was only the
+  // review page (the place step looks); a page that orders without opening another one can't be seen here.
+  // Not for --shop: there the number's first digit counts already
+  let numbered = false, home = null;  // numbered: the whole card number is in
+  const LEFT = 'The card number was in, and the page went on by itself, so it may have ordered: the owner looks at the shop';
+  const same = (x) => x ? x.evaluate((e) => (e.ownerDocument || e).defaultView === window).catch(() => false) : false;
+  const topDoc = async () => {
+    for (let i = 0; i < 20; i++) { const h = await page.evaluateHandle(() => document).catch(() => null); if (h) return h; await page.waitForTimeout(250); }
+    return null;
+  };
+  const leftAlone = () => { MAYBE = LEFT; mark({ after: (cardIn.after || 0) + 1, at_button: false, left: true }); };
+  const watchCard = async (field) => { if (!home || !numbered) home = { top: await topDoc(), fields: [], after: cardIn.after || 0 }; home.fields.push(field); };
+  const wentOn = async () => {
+    if (dry || R || pressed || !cardIn || !numbered || !home) return false;
+    const top = await same(home.top), alive = await Promise.all(home.fields.map(same));
+    const own = home.goto || (cardIn.after || 0) !== home.after;  // the run opened a page or pressed something since the last look: noted already
+    const gone = !top || alive.includes(false);
+    if (gone) {
+      home.fields = top ? home.fields.filter((_, i) => alive[i]) : []; if (!top) home.top = await topDoc();
+      if (!own) {
+        leftAlone();
+        // only a frame went on, on a page that shows its order button all along: seeing the button proves nothing then
+        const pl = top && steps.slice(now).find((x) => 'place' in x);
+        if (pl && await (pl.in == null ? [] : [].concat(pl.in)).reduce((f, sel) => f.frameLocator(sel), page).locator(pl.place).first().isVisible().catch(() => true)) mark({ unsure: true });
+      }
+    }
+    home.after = cardIn.after || 0; home.goto = false;
+    return gone;
+  };
   // after the order button the same thing may be the bank's page: exit 6, as below
   const stay = (n) => { if (away) throw new Stop(`${away}: stopped at step ${n + 1}${pressed ? '. That may be the bank\'s check, the person\'s step: do not answer it, cancel or run again' : maybe() ? '. ' + MAYBE : ', nothing ordered'}`, pressed ? 6 : 4); };
   // a boxed order at the button: the cart is exactly the order, and the page doesn't already show what only an order's page shows
@@ -1169,7 +1200,6 @@ async function run(a) {
       try { if (first === undefined) await h.focus(); else await h.type(first, { delay: 40 }); break; }  // a field drawn again before its first key: find it again
       catch (e) { if (i >= 5 || !/not attached/i.test(e.message)) throw e; }
     }
-    const same = (x) => x.evaluate((e) => (e.ownerDocument || e).defaultView === window).catch(() => false);
     for (const c of rest) {
       if (!(await same(top)) || !(await same(h))) return await takenNow() || 'the page changed to another one';
       const no = await takenNow(); if (no) return no;
@@ -1177,11 +1207,10 @@ async function run(a) {
     }
     return null;
   };
-  let numbered = false;  // the whole card number is in: from here on a page that goes on by itself may have ordered
   let now = 0;
   try {
     for (const [n, s] of steps.entries()) {
-      now = n; stay(n); heldBack(n);
+      now = n; await wentOn(); stay(n); heldBack(n);
       if (dry && cartPage(page.url())) for (const w of await stockNow()) stockSeen.add(w);  // the page the last step left
       const ins = s.in == null ? [] : [].concat(s.in);
       const at = ins.reduce((f, sel) => f.frameLocator(sel), page), loc = (sel) => at.locator(sel).first();
@@ -1254,6 +1283,7 @@ async function run(a) {
       }
       // at_button: no press since the card can have ordered it, because the order button is still there (the place step looks)
       if (cardIn && presses(kind, s)) mark({ after: (cardIn.after || 0) + 1, at_button: kind === 'place' && !!(cardIn.at_button || !cardIn.after) });
+      if (home && kind === 'place') home.after = cardIn.after;  // counted, but nothing is pressed yet: a page that leaves during its wait went by itself
       // --shop: nothing is pressed or typed outside the shop's own frames and its payment host's; the field checked is the one typed into
       const hit = kind === 'press' ? s.on : ['click', 'fill', 'type', 'select', 'check', 'uncheck'].includes(kind) ? s[kind] : null;
       const held = R && hit ? await loc(hit).elementHandle({ timeout: 30000 }) : null;
@@ -1278,8 +1308,10 @@ async function run(a) {
         }
         const no = await takenNow(); if (no) throw new Stop(`${no}: stopped before step ${n + 1}, nothing typed in it` + (maybe() ? '. ' + MAYBE : ''));  // the waits above take a while
         if (!cardIn) mark({ at: new Date().toISOString(), after: 0 });
+        if (!dry && !R) await watchCard(await el.elementHandle({ timeout: 30000 }));
       }
       if ('goto' in s) {
+        if (home) home.goto = true;
         const res = await page.goto(s.goto, { waitUntil: 'domcontentloaded' });  // null when only the #part changed
         await page.waitForTimeout(300);
         const [title, text] = await page.evaluate(() => [document.title, document.body ? document.body.innerText : '']).catch(() => ['', '']);
@@ -1322,12 +1354,15 @@ async function run(a) {
         await loc(s.click).click();
       }
       else if ('click' in s) await loc(s.click).click();
-      else if ('fill' in s) await loc(s.fill).fill(valOf(val));
+      else if ('fill' in s) {
+        if (val === '$card.number' && cardIn) numbered = true;  // a fill puts it in whole
+        await loc(s.fill).fill(valOf(val));
+      }
       else if ('type' in s) {
         const no = await typeHere(loc(s.type), String(valOf(val)));
         if (no) {
-          if (cardIn && numbered) mark({ after: (cardIn.after || 0) + 1, at_button: false });
-          throw new Stop(`${no}: stopped while typing in step ${n + 1}, the rest was not typed` + (maybe() ? '. The card number was in, and the page went on by itself, so it may have ordered: the owner looks at the shop' : ', nothing ordered'));
+          if (cardIn && numbered && !(await wentOn())) leftAlone();
+          throw new Stop(`${no}: stopped while typing in step ${n + 1}, the rest was not typed` + (maybe() ? '. ' + MAYBE : ', nothing ordered'));
         }
       }
       else if ('select' in s) await loc(s.select).selectOption(valOf(val));
@@ -1358,17 +1393,27 @@ async function run(a) {
       }
       else if ('place' in s) {
         // the button first: a selector that doesn't match stops here with nothing pressed, not on a click timeout after marking it placed
-        if (!(await loc(s.place).waitFor({ state: 'visible', timeout: 20000 }).then(() => true, () => false)))
+        // (a page that goes on by itself while this waits is waited for again: the button has to be on the page it went to)
+        // and a form that sent itself on the card's last key needs a moment to leave: pressing a button that still shows could order twice
+        if (numbered && !R) await page.waitForTimeout(2500);
+        let shows = false;
+        for (let i = 0; i < 5; i++) {
+          shows = await loc(s.place).waitFor({ state: 'visible', timeout: 20000 }).then(() => true, () => false);
+          if (!(await wentOn())) break;
+          shows = false;
+        }
+        if (!shows)
           throw new Stop(`the order button (${clean(s.place, card)}) is not on the page. ` +
             (maybe() ? MAYBE : 'The order was not placed.' + (cardIn ? ' The card was typed: cancel the buy (' + CMD + ' buy cancel), then ask again' : '')));
         // the button showed up only after the last press, so no press before it placed the order
         // (not with --shop: such a page isn't trusted to order only by its button)
         if (!R && cardIn && !cardIn.at_button && !cardIn.unsure) mark({ at_button: true });
         const total = cents(s.total ?? max), bad = await check({ max: maxC, total, currency });
+        await wentOn();
         if (bad) throw new Stop(bad + (maybe() ? '. ' + MAYBE : ': the order was not placed. If the cart came out different or higher, cancel it (' + CMD + ' buy cancel) and ask again'));
         if (await savedBoxes(page)) throw new Stop('a save-card box is ticked' + (maybe() ? '. ' + MAYBE : ': the order was not placed') + '. A run never saves the card: untick it (an uncheck step) and run again');
         const box = await boxedNo(); if (box) throw new Stop(box + (maybe() ? '. ' + MAYBE : ': the order was not placed'));
-        const gone = await takenNow(); if (gone) throw new Stop(gone + (maybe() ? '. ' + MAYBE : ': the order was not placed'));  // the button may be on a page that opened during the wait above
+        const gone = await takenNow(); await wentOn(); if (gone) throw new Stop(gone + (maybe() ? '. ' + MAYBE : ': the order was not placed'));  // the button may be on a page that opened during the wait above
         stay(n);
         // on the books before the press, never after: from this line on nobody cancels the buy or runs it again. If it can't be written, nothing is pressed
         if (!dry && ledger) {
@@ -1397,7 +1442,7 @@ async function run(a) {
       }
       if (val === '$card.number' && cardIn) numbered = true;
       await page.waitForTimeout(300);  // let each step reach a frame
-      heldBack(n + 1);
+      heldBack(n + 1); await wentOn();
       // a box this step ticked (or a page it opened with the box pre-ticked): the next acting step must be the uncheck that clears it
       if (ticksBefore != null && (await savedBoxes(page)) > ticksBefore) { ticked = n + 1; console.log('  a save-card box is ticked now: the next acting step must untick it'); }
       else if (ticked && kind === 'uncheck' && !(await savedBoxes(page))) ticked = 0;
@@ -1409,9 +1454,13 @@ async function run(a) {
       if (t.length === 1) charged = (t[0] / 100).toFixed(2);
     }
   } catch (e) {
+    await wentOn().catch(() => {});
     if (away && !(e instanceof Stop)) try { stay(now); } catch (w) { e = w; }  // a step that failed because the page had left: say that
     // or because the page went on by itself with the card in it
     if (R && !pressed && maybe() && !(e instanceof Stop)) e = new Stop(`step ${now + 1}: ${e.message.split('\n')[0].replace(/\.$/, '')}. ${MAYBE}`);
+    // the same outside --shop: the next field never came, or the page left just as another stop was being put into words
+    if (cardIn && cardIn.left && !pressed && maybe() && !(e instanceof Stop && (e.code !== 4 || e.message.includes(MAYBE))))
+      e = new Stop((e instanceof Stop ? e.message.replace(/(?:, nothing ordered|[:.,] [Tt]he order was not placed.*)$/s, '') : `step ${now + 1}: ${e.message.split('\n')[0].replace(/\.$/, '')}`) + '. ' + MAYBE);
     code = e instanceof Stop ? e.code : 4; why = clean(e instanceof Stop ? e.message : e.message.split('\n')[0], card);
     // a stop after the order button was pressed: the order may exist, and a cancel would only hide it
     if (pressed && code === 4) why += '. The order button WAS pressed, so the order may be placed: do not cancel it or run it again; the owner looks at the shop and closes it (' + CMD + ' buy checked)';

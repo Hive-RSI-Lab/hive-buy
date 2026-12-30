@@ -42,6 +42,8 @@ An agent can't cancel, close or run a buy again once the button was pressed, and
 
 **A shop's name that lapsed.** `record` reads the title and description of every page it opens, and reads them again right before it types or presses anything. If they are a gambling site's, or the page says its name is parked or for sale, the run stops there (exit 4) with nothing typed on that page. A practice run stops the same way. If the page changes while a field is being typed, the rest of it isn't typed: keys go to whatever page is showing.
 
+**A page that goes on by itself.** Some checkouts send themselves on the card's last digit. Once the whole card number is in, `record` watches whether the page, or the frame a card field sits in, is replaced by another one without a press of its own. If so, the order may be in, and the buy can only be closed by the owner after a look at the shop, unless the new page still shows the order button (a review page): then the run goes on. A page that orders without opening another page isn't noticed this way.
+
 ## Caps (`hive buy caps`)
 
 **Who approves what.** Two different yeses, each for one thing. The person's approval in their Link app is the go for each purchase: one request names the merchant, the items and the full total (goods, shipping, tax), and the place-order button is pressed only when the checkout shows exactly that total; a cent off either way stops the run before it pays (exit 4). An Approve card in the hive sets the caps: the most one order and one calendar month may come to. The card never approves a purchase, and Link's yes never lifts a cap. So the person is asked once per purchase, in Link, and once when the caps change, on a card.

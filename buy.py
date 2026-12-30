@@ -62,7 +62,7 @@ checked; until then no agent asks at that shop. Nothing Link ever approved can b
 
 Ledger: ~/.hive/buys.jsonl, one event per line; a buy's state is its events merged in order. HIVE_LINK_CLI, HIVE_BUY_HOME and HIVE_BIN
 override the link-cli binary, the state dir and the hive command used to post (the tests use stubs; H2_ names work too).
-The state dir is ~/.hive (~/.h2 on a hive that has only that)."""
+The state dir is ~/.hive (~/.h2 on a hive that has only that, or whose command is h2: a stray ~/.hive must not hide its books)."""
 import argparse, contextlib, datetime as dt, fcntl, hashlib, json, math, os, re, secrets, shutil, subprocess, sys, tempfile, threading, time, unicodedata, urllib.parse
 from pathlib import Path
 
@@ -71,7 +71,7 @@ def env(name, default=None):
     """HIVE_<name>, or the older H2_<name>, from the environment."""
     return os.environ.get("HIVE_" + name) or os.environ.get("H2_" + name) or default
 CMD = env("CMD") or ("h2" if (HOME / "core" / "h2").exists() and not (HOME / "core" / "hive").exists() else "hive")   # the hive's own command
-HIVE_DIR = HOME / ".hive" if (HOME / ".hive").exists() or not (HOME / ".h2").exists() else HOME / ".h2"   # its state dir
+HIVE_DIR = HOME / ".h2" if (HOME / ".h2").exists() and (CMD == "h2" or not (HOME / ".hive").exists()) else HOME / ".hive"   # its state dir
 STATE = Path(env("BUY_HOME") or HIVE_DIR)
 LEDGER, CARDS, CONF, RECS = STATE / "buys.jsonl", STATE / "buy-cards", STATE / "buy.json", STATE / "buy-recordings"
 CONTACT = STATE / "buy-contact.json"  # the person's email, phone, name and delivery address (0600, filled by the person)
@@ -362,7 +362,7 @@ def buffer_no(b, extra, skip=()):
 def revoked(err): return {"revoked": True} if not err else {"revoke_error": err}
 def pressed(bid):
     """The recorder's own note (card-used.json, written just before each press) says the order may be in: it pressed the order button, or
-    pressed anything else once the card was typed and never saw the order button waiting after that (at_button). In a buy from a quote the
+    pressed anything else once the card was typed (or the page went on by itself) and never saw the order button waiting after that (at_button). In a buy from a quote the
     card number's first digit counts as such a press, and the button proves nothing: a shop's page can order by itself."""
     try: u = json.loads((RECS / safe(bid) / "card-used.json").read_text()); return bool(u.get("placed") or u.get("after") and not u.get("at_button"))
     except FileNotFoundError: return False

@@ -599,6 +599,35 @@ def live():
         # with the number in, a page that leaves by itself may have ordered: the owner looks (17 keys: the number and the code's first)
         out, o = run("tycode", L(17, {"type": "#cvc", "value": "$card.cvc"}), code=4); u = json.loads((out / "card-used.json").read_text())
         assert "stopped while typing in step 3" in o and "it may have ordered: the owner looks at the shop" in o and u["after"] == 1 and not u["at_button"], (o, u)
+    def lastkey():
+        # --- a page that goes on by itself on the last key of the card's code or number: it may have ordered, and no run says otherwise ---
+        U = "https://checkout.test/typing.html?to="; MAY = "The card number was in, and the page went on by itself, so it may have ordered: the owner looks at the shop"
+        CODE = {"type": "#cvc", "value": "$card.cvc"}
+        L = lambda url, inn={}: [{"goto": url}, {"type": "#cc", "value": "$card.number", **inn}, {**CODE, **inn}, {"place": "#place"}]
+        used = lambda out: json.loads((out / "card-used.json").read_text())
+        for name, url, want in (("lkcode", U + "lastkey-next.html&at=19", "the order button (#place) is not on the page"),
+                                ("lktaken", U + "typing-taken.html&at=19", "a gambling site now"),
+                                ("lknumber", U + "lastkey-next.html&at=16", "step 3: "),
+                                ("lklate", U + "lastkey-next.html&at=19&late=1500", "the order button (#place) is not on the page"),
+                                ("lkbutton", U + "lastkey-next.html&at=19&late=1500&button", "the order button (#place) is not on the page"),  # its button showed until then
+                                ("lkaway", U + "https://pay.test/card.html&at=19", "pay.test")):
+            out, o = run(name, L(url), code=4); u = used(out); why = res_of(o)["stopped"]
+            assert want in why and MAY in why and "not placed" not in why and "nothing ordered" not in why, (name, o)
+            assert u["after"] and not u["at_button"] and not u.get("placed"), (name, u)
+        assert "the page went on by itself" in run("lkcode", L(U + "lastkey-next.html&at=19"), code=2)[1]  # one card, one purchase
+        # a frame of the card's own that goes on, with no order button on the page
+        F = "https://checkout.test/lastkey-frame.html"
+        out, o = run("lkframe", L(F, {"in": "#pay"}), code=4); u = used(out); assert MAY in res_of(o)["stopped"] and u["after"] and not u["at_button"], (o, u)
+    def lastkey2():
+        U = "https://checkout.test/typing.html?to="; F = "https://checkout.test/lastkey-frame.html"
+        CODE = {"type": "#cvc", "value": "$card.cvc"}
+        L = lambda url, inn={}: [{"goto": url}, {"type": "#cc", "value": "$card.number", **inn}, {**CODE, **inn}, {"place": "#place"}]
+        used = lambda out: json.loads((out / "card-used.json").read_text())
+        # still bought: a review page after the last digit, at once or a moment later, and a card frame that goes on under a waiting button
+        for name, url, inn in (("lkreview", U + "lastkey-review.html&at=19", {}), ("lkreview2", U + "lastkey-review.html&at=19&late=1500", {}), ("lkframe2", F + "#button", {"in": "#pay"})):
+            out, o = run(name, L(url, inn)); u = used(out); assert u["placed"] and bool(u.get("unsure")) == (name == "lkframe2"), (name, o, u)
+        # a review page with another total: the button is there, so nothing was ordered and the buy can be canceled
+        out, o = run("lkhigher", L(U + "totals.html&at=19"), code=4); u = used(out); assert not u.get("placed") and u["at_button"] and "the order was not placed" in res_of(o)["stopped"], (o, u)
     def unread():
         # --- a frame tesseract can't read is read once more: read then, the recording is kept; failing twice deletes it ---
         real = shutil.which("tesseract")
@@ -790,7 +819,7 @@ def live():
     # and a few parts named on the command line; the part "after" is everything below live()
     from concurrent.futures import ThreadPoolExecutor
     with ThreadPoolExecutor(int(os.environ.get("BUY_TEST_JOBS") or 6)) as ex:
-        parts = (coupon, coupon2, whole, totals, totals2, button, pressing, mask, hosts, scans, dry, contact, session, noconf, refused, refused2, takenover, typing, unread, tall,
+        parts = (coupon, coupon2, whole, totals, totals2, button, pressing, mask, hosts, scans, dry, contact, session, noconf, refused, refused2, takenover, typing, lastkey, lastkey2, unread, tall,
                  guards, savebox, savebox2, savebox3, cents, tds, tds2, orderpress, orderpress2, orderpress3, orderpress4, orderpress5, orderpress6, orderpress7); only = sys.argv[1:]
         assert not set(only) - {t.__name__ for t in parts}, f"parts: {' '.join(t.__name__ for t in parts)}"
         for f in [ex.submit(t) for t in parts if not only or t.__name__ in only]: f.result()

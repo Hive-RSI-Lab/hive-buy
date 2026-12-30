@@ -16,7 +16,7 @@ def env(name, default=None):
     """HIVE_<name>, or the older H2_<name>, from the environment."""
     return os.environ.get("HIVE_" + name) or os.environ.get("H2_" + name) or default
 CMD = env("CMD") or ("h2" if (HOME / "core" / "h2").exists() and not (HOME / "core" / "hive").exists() else "hive")   # the hive's own command
-HIVE_DIR = HOME / ".hive" if (HOME / ".hive").exists() or not (HOME / ".h2").exists() else HOME / ".h2"   # its state dir
+HIVE_DIR = HOME / ".h2" if (HOME / ".h2").exists() and (CMD == "h2" or not (HOME / ".hive").exists()) else HOME / ".hive"   # its state dir
 
 AGENT = re.compile(r"^a[0-9a-f]{4}$")
 PRICE = re.compile(r"(?:(?:CA|US|C|A)?[$€£]\s?\d[\d,]*(?:\.\d\d)?|\b\d[\d,]*(?:\.\d\d)?\s?(?:usd|eur|cad|gbp)\b)", re.I)
