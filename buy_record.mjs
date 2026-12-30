@@ -1158,6 +1158,26 @@ async function run(a) {
     // on but covered all that time: the click says what covers it. Off or hidden: it could only wait for another page
     if (!on) throw new Error(`the step's ${kind === 'fill' ? 'field' : kind === 'select' ? 'list or its option' : 'button or box'} was hidden or switched off for 30 s`);
   };
+  // Types into a field one key at a time, on the page and in the frame it started in. Keys go to whatever page is showing, so before each
+  // one after the first both must still be there and still the shop's; if not, the rest isn't typed. The keyboard may move on to the next
+  // box of the same page, as it does in a card number split in four. Returns why it stopped, or null
+  const typeHere = async (el, text) => {
+    const [first, ...rest] = [...text]; let top, h;
+    for (let i = 0; ; i++) {
+      top = await page.evaluateHandle(() => document); h = await el.elementHandle({ timeout: 30000 });
+      const no = await takenNow(); if (no) return no;
+      try { if (first === undefined) await h.focus(); else await h.type(first, { delay: 40 }); break; }  // a field drawn again before its first key: find it again
+      catch (e) { if (i >= 5 || !/not attached/i.test(e.message)) throw e; }
+    }
+    const same = (x) => x.evaluate((e) => (e.ownerDocument || e).defaultView === window).catch(() => false);
+    for (const c of rest) {
+      if (!(await same(top)) || !(await same(h))) return await takenNow() || 'the page changed to another one';
+      const no = await takenNow(); if (no) return no;
+      await page.keyboard.type(c, { delay: 40 });
+    }
+    return null;
+  };
+  let numbered = false;  // the whole card number is in: from here on a page that goes on by itself may have ordered
   let now = 0;
   try {
     for (const [n, s] of steps.entries()) {
@@ -1303,7 +1323,13 @@ async function run(a) {
       }
       else if ('click' in s) await loc(s.click).click();
       else if ('fill' in s) await loc(s.fill).fill(valOf(val));
-      else if ('type' in s) await loc(s.type).pressSequentially(valOf(val), { delay: 40 });
+      else if ('type' in s) {
+        const no = await typeHere(loc(s.type), String(valOf(val)));
+        if (no) {
+          if (cardIn && numbered) mark({ after: (cardIn.after || 0) + 1, at_button: false });
+          throw new Stop(`${no}: stopped while typing in step ${n + 1}, the rest was not typed` + (maybe() ? '. The card number was in, and the page went on by itself, so it may have ordered: the owner looks at the shop' : ', nothing ordered'));
+        }
+      }
       else if ('select' in s) await loc(s.select).selectOption(valOf(val));
       else if ('check' in s) await loc(s.check).check();
       else if ('uncheck' in s) await loc(s.uncheck).uncheck();
@@ -1369,6 +1395,7 @@ async function run(a) {
         const after = judge(await pageText(page), { max: maxC, currency });
         if (after) throw new Stop('after the order button ' + after + '. The order may be charged more than approved: check the order and say so in the thread', 5);
       }
+      if (val === '$card.number' && cardIn) numbered = true;
       await page.waitForTimeout(300);  // let each step reach a frame
       heldBack(n + 1);
       // a box this step ticked (or a page it opened with the box pre-ticked): the next acting step must be the uncheck that clears it

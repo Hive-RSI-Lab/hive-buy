@@ -581,6 +581,24 @@ def live():
         # the card went in on the shop's page and the order button is on the page that opens next, at the approved total: not pressed
         out, o = run("tkplace", [{"goto": U + "taken-card.html"}, {"type": "#cc", "value": "$card.number"}, {"click": "#next"}, {"place": "#place"}], code=4)
         assert "a gambling site now" in o and "WAS pressed" not in o and not json.loads((out / "card-used.json").read_text()).get("placed"), o
+    def typing():
+        # --- a page that changes after a field's fourth key gets no more of it (the page it goes to opens typed.test on any key) ---
+        U = "https://checkout.test/typing.html?to="; text = "leave it at the back door"
+        for name, l, want in (("tytaken", [{"goto": U + "typing-taken.html"}, {"type": "#note", "value": text}, {"shot": "typed"}], "a gambling site now"),
+                              ("tynext", [{"goto": U + "typing-next.html"}, {"type": "#note", "value": text}, {"shot": "typed"}], "the page changed to another one"),
+                              ("tytitle", [{"goto": U + "title"}, {"type": "#note", "value": text}, {"shot": "typed"}], "a gambling site now"),
+                              ("tyframe", [{"goto": "https://checkout.test/typing-frame.html"}, {"type": "#note", "value": text, "in": "#pay"}, {"shot": "typed"}], "the page changed to another one")):
+            o = dryrun(name, l, code=4); r = res_of(o)
+            assert want in r["stopped"] and "stopped while typing in step 2, the rest was not typed, nothing ordered" in r["stopped"] and "typed.test" not in o and not r["shots"], o
+        # the keyboard may move to the next box of the same page: all twelve keys land
+        dryrun("tyboxes", [{"goto": "https://checkout.test/typing-boxes.html"}, {"type": "#b0", "value": "abcdefghijkl"}, {"expect": "abcd-efgh-ijkl"}])
+        # the card number, in a real run: four digits on the shop's page can't have ordered, so the buy can still be canceled
+        L = lambda at, *l: [{"goto": U + f"typing-taken.html&at={at}"}, {"type": "#cc", "value": "$card.number"}, *l, {"place": "#place"}]
+        out, o = run("tycard", L(4), code=4); u = json.loads((out / "card-used.json").read_text())
+        assert "stopped while typing in step 2, the rest was not typed, nothing ordered" in o and "typed.test" not in o and not u.get("after") and not u.get("placed"), (o, u)
+        # with the number in, a page that leaves by itself may have ordered: the owner looks (17 keys: the number and the code's first)
+        out, o = run("tycode", L(17, {"type": "#cvc", "value": "$card.cvc"}), code=4); u = json.loads((out / "card-used.json").read_text())
+        assert "stopped while typing in step 3" in o and "it may have ordered: the owner looks at the shop" in o and u["after"] == 1 and not u["at_button"], (o, u)
     def unread():
         # --- a frame tesseract can't read is read once more: read then, the recording is kept; failing twice deletes it ---
         real = shutil.which("tesseract")
@@ -772,7 +790,7 @@ def live():
     # and a few parts named on the command line; the part "after" is everything below live()
     from concurrent.futures import ThreadPoolExecutor
     with ThreadPoolExecutor(int(os.environ.get("BUY_TEST_JOBS") or 6)) as ex:
-        parts = (coupon, coupon2, whole, totals, totals2, button, pressing, mask, hosts, scans, dry, contact, session, noconf, refused, refused2, takenover, unread, tall,
+        parts = (coupon, coupon2, whole, totals, totals2, button, pressing, mask, hosts, scans, dry, contact, session, noconf, refused, refused2, takenover, typing, unread, tall,
                  guards, savebox, savebox2, savebox3, cents, tds, tds2, orderpress, orderpress2, orderpress3, orderpress4, orderpress5, orderpress6, orderpress7); only = sys.argv[1:]
         assert not set(only) - {t.__name__ for t in parts}, f"parts: {' '.join(t.__name__ for t in parts)}"
         for f in [ex.submit(t) for t in parts if not only or t.__name__ in only]: f.result()
