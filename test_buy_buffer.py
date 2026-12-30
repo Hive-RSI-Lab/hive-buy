@@ -13,7 +13,7 @@ def fresh(n=itertools.count(1), **conf):
     """A ledger and a stand-in Link of their own, with these caps."""
     global state, fake
     state, fake = (tmp / f"{k}{next(n)}" for k in ("h2", "link")); state.mkdir(mode=0o700); fake.mkdir(); posts.write_text("")
-    ENV.update(HIVE_BUY_HOME=str(state), FAKE_LINK_DIR=str(fake)); (state / "buy.json").write_text(json.dumps(conf))
+    ENV.update(HIVE_BUY_MEMINFO=str(HERE / "testdata" / "meminfo"), HIVE_BUY_HOME=str(state), FAKE_LINK_DIR=str(fake)); (state / "buy.json").write_text(json.dumps(conf))
 def run(*a, code=0):
     p = subprocess.run([sys.executable, "-I", str(HERE / "buy.py"), *a], env=ENV, capture_output=True, text=True)
     assert p.returncode == code, f"{a}: exit {p.returncode}, want {code}\n{p.stdout}\n{p.stderr}"

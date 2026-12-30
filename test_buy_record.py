@@ -293,7 +293,7 @@ def live():
         assert '"stopped": null' in o.replace('"stopped":null', '"stopped": null') and json.loads((out / "card-used.json").read_text())["placed"], o
         # --- no order button: stop with nothing pressed, keep the clean recording, say to cancel the (used) card ---
         out, o = run("nobutton", FILL + [{"place": "text=Submit Order"}, {"shot": "after"}], code=4)
-        assert "is not on the page" in o and "hive buy cancel" in o and "order was not placed" in o, o
+        assert "is not on the page" in o and "may have ordered" in o and "order was not placed" not in o, o   # a page can order by its own script
         assert (out / "checkout.webm").stat().st_size > 10000 and not (out / "after.png").exists(), "the recording is kept; no step after the stop"
         assert '"card_number_seen": false' in o.replace('"card_number_seen":false', '"card_number_seen": false'), o
         assert not json.loads((out / "card-used.json").read_text()).get("placed"), "a button never found is never marked pressed"
@@ -407,7 +407,7 @@ def live():
         o = rec("run", "--steps", steps("limit", confirmed(FILL + [{"wait": 30000}, {"place": "#place"}])), "--card", str(cardf), "--out", str(out), "--allow-host", "checkout.test",
                 "--max-total", "37.63", "--ledger", str(led), "--buy-id", "lsrq_p", "--limit", "8", code=1)
         assert time.time() - t < 28 and "killed" in o and not list(out.glob(".stage-*")) and not (out / "checkout.webm").exists(), o
-        out, o = go("onlytyped", FILL + [{"place": "text=Submit Order"}], led, 4); assert used(out)["at_button"] and "was not placed" in o, o
+        out, o = go("onlytyped", FILL + [{"place": "text=Submit Order"}], led, 4); u = used(out); assert u["typed"] and not u["at_button"] and "may have ordered" in o and "was not placed" not in o, (u, o)
         assert "go together" in rec("run", "--steps", steps("half", []), "--card", str(cardf), "--out", str(tmp / "half"), "--allow-host", "checkout.test", "--max-total", "1", "--ledger", str(led), code=2)
 
     def mask():
@@ -628,6 +628,23 @@ def live():
             out, o = run(name, L(url, inn)); u = used(out); assert u["placed"] and bool(u.get("unsure")) == (name == "lkframe2"), (name, o, u)
         # a review page with another total: the button is there, so nothing was ordered and the buy can be canceled
         out, o = run("lkhigher", L(U + "totals.html&at=19"), code=4); u = used(out); assert not u.get("placed") and u["at_button"] and "the order was not placed" in res_of(o)["stopped"], (o, u)
+    def lastkey3():
+        # --- a page that orders by its own script on the last digit and opens no other page: with no order button after it, it may have ordered ---
+        U = "https://checkout.test/typing.html?to="; MAY = "The card number was in and the order button did not show after that, so the page may have ordered: the owner looks at the shop"
+        NUM = {"type": "#cc", "value": "$card.number"}; CODE = {"type": "#cvc", "value": "$card.cvc"}; PLACE = {"place": "#place"}
+        used = lambda out: json.loads((out / "card-used.json").read_text())
+        for name, at in (("lsnumber", 16), ("lscode", 19)):
+            out, o = run(name, [{"goto": U + f"script&at={at}&button"}, NUM, CODE, PLACE], code=4); u = used(out); why = res_of(o)["stopped"]
+            assert MAY in why and "not placed" not in why and "nothing ordered" not in why and u["typed"] and not u["at_button"] and not u.get("placed"), (name, o, u)
+        assert "the whole card number was typed" in run("lscode", [{"goto": U + "script&at=19&button"}, NUM, CODE, PLACE], code=2)[1]  # one card, one purchase
+        # a page that leaves 4 s after the last digit, its button showing until then, and one still sending to the shop: the button isn't pressed
+        out, o = run("lsslow", [{"goto": U + "lastkey-next.html&at=19&late=4000&button"}, NUM, CODE, PLACE], code=4); u = used(out)
+        assert "went on by itself" in res_of(o)["stopped"] and u["left"] and not u["at_button"] and not u.get("placed"), (o, u)
+        out, o = run("lssend", [{"goto": U + "send&at=19&button"}, NUM, CODE, PLACE], code=4); u = used(out)
+        assert "was still sending something to the shop" in res_of(o)["stopped"] and u["typed"] and not u["at_button"] and not u.get("placed"), (o, u)
+        # a run that stops between the card and the button, with the button still there: nothing was ordered, and the buy can be canceled
+        out, o = run("lsstop", [{"goto": U + "script&at=99&button"}, NUM, CODE, {"expect": "no such words"}, PLACE], code=4); u = used(out)
+        assert "may have ordered" not in o and u["at_button"] and not u.get("after") and not u.get("placed"), (o, u)
     def unread():
         # --- a frame tesseract can't read is read once more: read then, the recording is kept; failing twice deletes it ---
         real = shutil.which("tesseract")
@@ -819,7 +836,7 @@ def live():
     # and a few parts named on the command line; the part "after" is everything below live()
     from concurrent.futures import ThreadPoolExecutor
     with ThreadPoolExecutor(int(os.environ.get("BUY_TEST_JOBS") or 6)) as ex:
-        parts = (coupon, coupon2, whole, totals, totals2, button, pressing, mask, hosts, scans, dry, contact, session, noconf, refused, refused2, takenover, typing, lastkey, lastkey2, unread, tall,
+        parts = (coupon, coupon2, whole, totals, totals2, button, pressing, mask, hosts, scans, dry, contact, session, noconf, refused, refused2, takenover, typing, lastkey, lastkey2, lastkey3, unread, tall,
                  guards, savebox, savebox2, savebox3, cents, tds, tds2, orderpress, orderpress2, orderpress3, orderpress4, orderpress5, orderpress6, orderpress7); only = sys.argv[1:]
         assert not set(only) - {t.__name__ for t in parts}, f"parts: {' '.join(t.__name__ for t in parts)}"
         for f in [ex.submit(t) for t in parts if not only or t.__name__ in only]: f.result()
@@ -832,7 +849,7 @@ if sys.argv[1:] not in ([], ["after"]): shutil.rmtree(tmp, ignore_errors=True); 
 
 # --- through hive buy: an approved buy at checkout.test is recorded under its own 0700 dir ---
 st = tmp / "h2"; fake = tmp / "fake"; fake.mkdir(); stub = tmp / "h2stub"; stub.write_text("#!/bin/sh\ncat >/dev/null\necho posted\n"); stub.chmod(0o755)
-BENV = {**ENV, "HIVE_LINK_CLI": str(CORE / "testdata" / "fake_link_cli.py"), "HIVE_BUY_HOME": str(st), "HIVE_BIN": str(stub), "FAKE_LINK_DIR": str(fake), "HIVE_NAME": "tester"}
+BENV = {**ENV, "HIVE_LINK_CLI": str(CORE / "testdata" / "fake_link_cli.py"), "HIVE_BUY_MEMINFO": str(CORE / "testdata" / "meminfo"), "HIVE_BUY_HOME": str(st), "HIVE_BIN": str(stub), "FAKE_LINK_DIR": str(fake), "HIVE_NAME": "tester"}
 def buy(*a, code=0):
     p = subprocess.run([sys.executable, "-I", str(CORE / "buy.py"), *a], env=BENV, capture_output=True, text=True, timeout=280)
     assert p.returncode == code, f"{a[:1]}: exit {p.returncode}\n{p.stdout}\n{p.stderr}"; assert CARD not in p.stdout + p.stderr; return p.stdout + p.stderr

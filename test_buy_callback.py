@@ -13,7 +13,7 @@ def creates_with(web=None, host=None):
     tmp = Path(tempfile.mkdtemp(prefix="buycb-")); fake = tmp / "fake"; fake.mkdir(); state = tmp / "h2"; state.mkdir()
     stub = tmp / "h2stub"; stub.write_text("#!/bin/sh\ncat >/dev/null\necho posted\n"); stub.chmod(0o755)
     if web is not None: (state / "web.json").write_text(json.dumps(web))
-    env = {**os.environ, "HIVE_CMD": "hive", "HIVE_LINK_CLI": str(CORE / "testdata" / "fake_link_cli.py"), "HIVE_BUY_HOME": str(state), "HIVE_BIN": str(stub),
+    env = {**os.environ, "HIVE_CMD": "hive", "HIVE_LINK_CLI": str(CORE / "testdata" / "fake_link_cli.py"), "HIVE_BUY_MEMINFO": str(CORE / "testdata" / "meminfo"), "HIVE_BUY_HOME": str(state), "HIVE_BIN": str(stub),
            "FAKE_LINK_DIR": str(fake), "HIVE_NAME": "tester", "HIVE_BUY_NOWATCH": "1"}
     env.pop("HIVE_BUY_CALLBACK_HOST", None); env.pop("H2_BUY_CALLBACK_HOST", None)
     if host is not None: env["HIVE_BUY_CALLBACK_HOST"] = host

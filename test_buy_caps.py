@@ -17,7 +17,7 @@ if [ "$1 $2" = "approve status" ]; then cat {answer}; exit 0; fi
 exit 9
 """)
 h2stub.chmod(0o755)
-ENV = {**os.environ, "HIVE_CMD": "hive", "HIVE_BUY_HOME": str(state), "HIVE_BIN": str(h2stub), "HIVE_NAME": "tester",
+ENV = {**os.environ, "HIVE_CMD": "hive", "HIVE_BUY_MEMINFO": str(HERE / "testdata" / "meminfo"), "HIVE_BUY_HOME": str(state), "HIVE_BIN": str(h2stub), "HIVE_NAME": "tester",
        "HIVE_LINK_CLI": str(HERE / "testdata" / "fake_link_cli.py"), "FAKE_LINK_DIR": str(tmp), "HIVE_BUY_NOWATCH": "1", "HIVE_BUY_NOPOST": "1"}
 CONF = state / "buy.json"
 

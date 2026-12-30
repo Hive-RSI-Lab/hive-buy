@@ -23,7 +23,7 @@ if plan.get('used'): json.dump(plan['used'], open(os.path.join(o('--out'), 'card
 open({str(tmp / 'up')!r}, 'w').close()
 time.sleep(plan.get('sleep', 0)); sys.exit(plan.get('exit', 0))
 """); (bin_ / "node").chmod(0o755)
-ENV = {**os.environ, "HIVE_CMD": "hive", "HIVE_LINK_CLI": str(CORE / "testdata" / "fake_link_cli.py"), "HIVE_BUY_HOME": str(state), "HIVE_BIN": str(h2stub),
+ENV = {**os.environ, "HIVE_CMD": "hive", "HIVE_LINK_CLI": str(CORE / "testdata" / "fake_link_cli.py"), "HIVE_BUY_MEMINFO": str(CORE / "testdata" / "meminfo"), "HIVE_BUY_HOME": str(state), "HIVE_BIN": str(h2stub),
        "FAKE_LINK_DIR": str(fake), "HIVE_NAME": "tester", "HIVE_BUY_NOWATCH": "1", "PATH": f"{bin_}:{os.environ['PATH']}", "HIVE_POST_TMP": str(tmp / "stage")}
 for k in ("HIVE_BUY_NOPOST", "H2_BUY_NOPOST", "H2_NAME"): ENV.pop(k, None)
 OWNER = {k: v for k, v in ENV.items() if k != "HIVE_NAME"}
@@ -230,7 +230,8 @@ assert "rename the file" in run("done", b, "--recording", str(video), "--receipt
 run("done", b, "--recording", str(video), "--receipt", str(receipt), "--charged", "12.34")
 assert st(b)["status"] == "done" and not card(b).exists() and cancels(b) == 1
 # a press after the card, and the order button never seen again: it may have ordered. Seen again: it didn't
-for used, ends in (({"after": 1}, "check the order"), ({"after": 1, "at_button": False}, "check the order"), ({"after": 2, "at_button": True}, "approved"), ({"after": 0}, "approved")):
+for used, ends in (({"after": 1}, "check the order"), ({"after": 1, "at_button": False}, "check the order"), ({"after": 2, "at_button": True}, "approved"), ({"after": 0}, "approved"),
+                   ({"typed": True, "at_button": False}, "check the order"), ({"after": 0, "typed": True}, "check the order"), ({"typed": True, "at_button": True}, "approved")):
     b = approved(); plan(used=used, exit=4); record(b, 4); assert st(b)["status"] == ends, used
 # the recorder's note cut to nothing: the card was typed and nobody knows more, so the owner looks
 for cut in ("", '{"at"', "[]"):
@@ -240,6 +241,13 @@ b = approved(); (tmp / "seen").unlink(); np = tmp / "noplace.json"
 for form in (lambda l: l, lambda l: {"mask_css": [], "steps": l}):
     np.write_text(json.dumps(form([{"type": "#cc", "value": "$card.number"}, {"click": "#buy"}])))
     assert "no place step" in run("record", b, "--steps", str(np), code=1) and not (tmp / "seen").exists() and st(b)["status"] == "approved"
+# too little free memory: a machine that runs out stops programs, and a checkout stopped with the card in may have ordered. Nothing starts
+def mem(free, swap=0): p = tmp / "meminfo"; p.write_text(f"MemTotal: {30 << 20} kB\nMemAvailable: {int(free * 1024) << 10} kB\nSwapTotal: {8 << 20} kB\nSwapFree: {int(swap * 1024) << 10} kB\n"); ENV["HIVE_BUY_MEMINFO"] = str(p)
+b = approved(); (tmp / "seen").unlink(missing_ok=True); plan(); n = len(ledger(b)); was = ENV["HIVE_BUY_MEMINFO"]; mem(1.5); out = record(b, 1)
+assert "not enough free memory for a checkout: 1.5 GB free" in out and "again in about 10 minutes" in out and "the approval still stands" in out, out
+assert not (tmp / "seen").exists() and st(b)["status"] == "approved" and len(ledger(b)) == n and card(b).is_file(), "nothing started, nothing written"
+mem(6); record(b, 0); assert (tmp / "seen").exists(), "6 GB is room enough"
+ENV["HIVE_BUY_MEMINFO"] = was
 # a shop saved as NO after the person approved (buy-rules.json): a real buy's checkout doesn't start and its card stays unused; a test one does
 (state / "buy.json").write_text('{"month_max": 5000}')   # the buys here add up; test_buy_caps.py has the cap
 def ruled(b, verdict): (state / "buy-rules.json").write_text(json.dumps({re.search(r"//([^/]+)", st(b)["url"])[1]: {"verdict": verdict, "why": "robots.txt bars its checkout", "at": str(dt.date.today())}}))

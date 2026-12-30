@@ -113,7 +113,7 @@ if plan.get('press'):
 if plan.get('shot'): open(os.path.join(out, 'receipt.png'), 'w').write('png')
 print('words before'); print(json.dumps(plan.get('says') or {{}}), flush=True); time.sleep(plan.get('sleep', 0)); sys.exit(plan.get('exit', 0))
 """); (bin_ / "node").chmod(0o755)
-FLOW = {**os.environ, "HIVE_CMD": "hive", "HIVE_LINK_CLI": str(CORE / "testdata" / "fake_link_cli.py"), "HIVE_BUY_HOME": str(state), "HIVE_BIN": str(hive), "FAKE_LINK_DIR": str(fake), "HIVE_NAME": "tester",
+FLOW = {**os.environ, "HIVE_CMD": "hive", "HIVE_LINK_CLI": str(CORE / "testdata" / "fake_link_cli.py"), "HIVE_BUY_MEMINFO": str(CORE / "testdata" / "meminfo"), "HIVE_BUY_HOME": str(state), "HIVE_BIN": str(hive), "FAKE_LINK_DIR": str(fake), "HIVE_NAME": "tester",
         "HIVE_BUY_NOWATCH": "1", "PATH": f"{bin_}:{os.environ['PATH']}", "HIVE_POST_TMP": str(tmp / "stage"), "HIVE_BUY_SHOPS": str(shops)}
 for k in ("HIVE_BUY_NOPOST", "H2_BUY_NOPOST", "H2_NAME", "H2_BUY_HOME", "H2_BUY_SHOPS"): FLOW.pop(k, None)
 def run(*a, code=0, **env):
