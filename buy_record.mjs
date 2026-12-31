@@ -863,6 +863,15 @@ export function judge(text, { max, total = null, currency = 'usd' }) {
 // another site's frame shows was read under 3 s ago. It decides on the pointer's way down, and the rest of that press goes the same way.
 // Amounts that change between the way down and the click hold back the click alone (late): the page has seen part of a press by then.
 // With max (a click that may only be opening a menu with prices in it) that takes a new amount of money above max, in cents
+// FIRST puts its listeners in every document before the page's own scripts run, so no listener of the page sees a press before it does.
+// A page that writes itself anew (document.open) drops them: they are then put back when the button is armed, and a listener the page set
+// in between may have seen a press that is held back (first: false). Every touch the page may have seen is told to the run (say)
+const FIRST = (e, key) => {
+  if (window[key]) return;
+  const g = e ? { first: false } : {}, say = console.debug.bind(console), see = (ev) => g.see && g.see(ev); Object.defineProperty(window, key, { value: g });
+  g.say = () => say(key); g.put = () => { for (const t of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) window.addEventListener(t, see, true); };  // one that is still there keeps its place
+  g.put(); window.addEventListener(key, () => { g.there = true; });
+};
 const GATE = (e, [key, money, max]) => {
   const figures = () => {
     const out = [], go = (w) => { try { out.push(...((w.document.body && w.document.body.innerText) || '').match(new RegExp(money, 'g')) || []); } catch {} for (let i = 0; i < w.length; i++) go(w[i]); };
@@ -873,17 +882,18 @@ const GATE = (e, [key, money, max]) => {
     if (!/[^\d.,\s]|[.,]\d{2}$/.test(x)) return false;
     const n = x.replace(/[^\d.,]/g, ''), d = /[.,]\d{2}$/.test(n); return +n.replace(/\D/g, '') * (d ? 1 : 100) > max;
   });
-  let g = window[key];
-  if (!g) {
-    Object.defineProperty(window, key, { value: g = {} });
-    for (const t of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) window.addEventListener(t, (ev) => {
-      if (!g.on || !ev.isTrusted) return;
-      if (t === 'pointerdown') g.held = figures() !== g.was || performance.now() - g.at > 3000;
-      if (t === 'click' && !g.held) { const now = figures(); g.late = now !== g.was && (g.max == null || over(now, g.was.split('|'), g.max)); }
-      if (g.held || g.late) { ev.preventDefault(); ev.stopImmediatePropagation(); }
-    }, true);
-  }
-  Object.assign(g, { on: true, held: false, late: false, max, at: performance.now(), was: figures() });
+  const g = window[key];
+  if (g.first !== false) { g.there = false; window.dispatchEvent(new Event(key)); g.first = g.there; }  // dropped once, never first again
+  g.see = (ev) => {
+    if (!g.on || !ev.isTrusted) return;
+    if (ev.type === 'pointerdown') g.held = figures() !== g.was || performance.now() - g.at > 3000;
+    if (ev.type === 'pointerdown' && !(g.held && g.first)) { g.seen = true; g.say(); }
+    if (ev.type === 'click' && !g.held) { const now = figures(); g.late = now !== g.was && (g.max == null || over(now, g.was.split('|'), g.max)); }
+    if (g.held || g.late) { ev.preventDefault(); ev.stopImmediatePropagation(); }
+  };
+  g.put();
+  Object.assign(g, { on: true, held: false, late: false, seen: false, max, at: performance.now(), was: figures() });
+  return g.first;
 };
 
 class Stop extends Error { constructor(why, code = 4) { super(why); this.code = code; } }
@@ -1060,6 +1070,8 @@ async function run(a) {
   // stops rather than go on toward the order button with nobody watching
   const watch = +envv('BUY_WATCH_PID') || 0;
   if (watch > 1) setInterval(() => { try { process.kill(watch, 0); } catch (e) { if (e.code === 'ESRCH') { wipe(); console.error('buy record: the caller (pid ' + watch + ') is gone; stopped and the unscanned recording is deleted'); process.exit(1); } } }, 1000).unref();
+  const gateKey = 'gate-' + randomBytes(12).toString('hex');
+  let touched = false;  // the page may have seen a touch of the button that is being pressed: it can order on that, before any click
   let holdKey = '', heldBtn = '';  // a dry run: what the order button said that a step, or the page itself, tried to press
   let browser, ctx, page, proxy = null, away = '';  // away: why a --shop run must stop, looked at before and after every step
   const off = (w) => { away = away || w; };
@@ -1069,6 +1081,8 @@ async function run(a) {
     browser = await chromium.launch({ executablePath: chrome(), headless: true, handleSIGINT: false, handleSIGTERM: false, handleSIGHUP: false,
       ...held, args: ['--disable-features=AutofillServerCommunication', ...held.args] });
     ctx = await browser.newContext({ viewport: { width: 1280, height: 800 }, recordVideo: { dir: stage, size: { width: 1280, height: 800 } }, ...(R ? { serviceWorkers: 'block', acceptDownloads: false } : {}) });
+    if (!dry) ctx.on('console', (m) => { if (m.text() === gateKey) touched = true; });
+    if (!dry) await ctx.addInitScript(`(${FIRST})(null, ${JSON.stringify(gateKey)})`);
     await ctx.addInitScript(MASK(hide, extraCss));
     if (session) { try { await ctx.addCookies(session); } catch { throw new Error('--session: the browser refused the cookies'); } console.log(`signed in: ${session.length} cookies for ${allow} from --session`); }
     if (dry) {
@@ -1178,23 +1192,40 @@ async function run(a) {
   // presses that page's own button, never one of a page that comes up meanwhile, and only beside the total that opts asks for: the page
   // holds back a press whose amounts are no longer the ones just read, and then the total is read again. A button the page has drawn again
   // is found again, for up to 30 s: a page may draw it many times a second
-  const gateKey = 'gate-' + randomBytes(12).toString('hex');
+  const restless = async (l) => {  // true too when it is gone or its page is: the next look says so
+    const b = await l.elementHandle({ timeout: 5000 }).catch(() => null);
+    return !b || b.evaluate((e) => new Promise((done) => { const t = performance.now(), i = setInterval(() => { const gone = !e.isConnected; if (gone || performance.now() - t > 1500) { clearInterval(i); done(gone); } }, 10); })).catch(() => true);
+  };
   const pressHeld = async (read, l, opts) => {
-    const open = () => read.btn.evaluate((e, k) => { const g = window[k]; if (g) g.on = false; return g ? { held: g.held, late: g.late } : {}; }, gateKey).catch(() => ({}));
+    const open = () => read.btn.evaluate((e, k) => { const g = window[k]; if (g) g.on = false; return g ? { held: g.held, late: g.late, seen: g.seen } : {}; }, gateKey).catch(() => ({})).then((r) => { if (r.seen) touched = true; return r; });
+    const late = (why) => Object.assign(new Stop(why), { late: true }), SAW = ', and the page had already seen a press of it';
+    // the mouse goes there first: a page may draw its button again when the mouse comes over it, and that must not look like the answer to a
+    // touch. Always the button whose total was read, never one of a page that comes up; the total is read again below
+    await read.btn.hover({ timeout: 3000 }).catch(() => {});
+    touched = false;
     for (let end = Date.now() + 30000, lost = null; ;) {
-      await read.btn.evaluate(GATE, [gateKey, MONEY.source, opts.total == null ? opts.max : null]);
+      await read.btn.evaluate(FIRST, gateKey);  // only for a document that somehow came up without it
+      const first = await read.btn.evaluate(GATE, [gateKey, MONEY.source, opts.total == null ? opts.max : null]);
       const bad = judged(await pageText(page), opts);
-      if (bad) { await open(); throw unpressed(`${bad}: the page changed it just as the order button was to be pressed`); }
+      if (bad) { const w = `${bad}: the page changed it just as the order button was to be pressed`; await open(); throw touched ? late(w + SAW) : unpressed(w); }
       if (lost) {
         // found first, then the old button's page and frame looked at: a page that comes up in between is seen before its button is taken
-        const again = await l.elementHandle({ timeout: 5000 }); if (!(await read.kept())) throw lost;
+        const again = await l.elementHandle({ timeout: 5000 }).catch((e) => { throw touched ? late('the order button was gone' + SAW) : e; }); if (!(await read.kept())) throw lost;
         read.btn = again; lost = null;
       }
       try { await read.btn.click(); }
-      catch (e) { if (Date.now() > end || !/not attached/i.test(e.message)) { await open(); throw e; } lost = e; continue; }
-      const { held, late } = await open();
-      if (late) throw Object.assign(new Stop('the amounts on the page changed while its order button was being pressed, so the click was held back'), { late: true });
-      if (!held) return;
+      catch (e) {
+        if (!first) touched = true;  // the page may have seen it before anything here did
+        if (Date.now() > end || !/not attached/i.test(e.message)) { await open(); throw touched && await read.kept() ? late(`the order button could not be pressed to the end (${e.message.split('\n')[0]})${SAW}`) : e; }
+        // drawn again after a touch: a button that is also drawn again with nobody touching it is pressed again. One that then stays may
+        // have been drawn again because the page took the touch as an order, and a second press could order twice
+        if (touched && await read.kept() && !(await restless(l))) throw late('the page drew its order button again as it was being pressed' + SAW);
+        lost = e; continue;
+      }
+      const r = await open();
+      if (r.late) throw late('the amounts on the page changed while its order button was being pressed, so the click was held back');
+      if (r.held && touched) throw late('the amounts on the page changed just as its order button was to be pressed, so the press was held back' + SAW);
+      if (!r.held) return;
       if (Date.now() > end) throw unpressed('the amounts on the page kept changing for 30 s');
     }
   };
@@ -1499,7 +1530,8 @@ async function run(a) {
           const read = await pin(loc(s.click), fromCard(n)); if (!read.btn && i < 2) { await loc(s.click).waitFor({ timeout: 30000 }); continue; }
           if (!read.btn) throw new Stop(`step ${n + 1}: ${clean(s.click, card)} could not be held to press it. Nothing pressed` + (maybe() ? '. ' + MAYBE : ''));
           try { await pressHeld(read, loc(s.click), { max: maxC, currency }); break; }
-          catch (e) { if ((e.unpressed || e.late) && maybe()) e.message += '. ' + MAYBE; if (i === 2 || e instanceof Stop || await read.kept()) throw e; }  // another page came up before the press: its own button, its own total
+          catch (e) { if ((e.unpressed || e.late) && maybe()) e.message += '. ' + MAYBE; if (i === 2 || e instanceof Stop || await read.kept()) throw e;
+            if (touched) throw new Stop('the page changed to another one after it had seen the press of its button' + (maybe() ? '. ' + MAYBE : '')); }  // another page came up before the press: its own button, its own total
         }
       }
       else if ('click' in s) await loc(s.click).click();

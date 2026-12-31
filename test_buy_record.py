@@ -402,6 +402,34 @@ def live():
         out, o = go("cclicktwice", [{"goto": page + "pay&fee=down&more=Express option $160.61"}, {"wallet": "no-card"}, card, {"click": "#pay"}, {"shot": "clicked"}, {"place": "#none"}, CONFIRM], 4, why)
         assert not (out / "clicked.png").exists(), o
         out, o = go("csubdown", first("&fee=down"), 4, (why, "An unpaid order may still have been made")); assert not (out / "made.png").exists(), o
+    opened = lambda o: len(res_of(o)["popups"])
+    def touch():
+        # a page that orders the moment its button is touched: never told as "Nothing was pressed"
+        plain = lambda h: [{"goto": page + "pay" + h}, {"wallet": "no-card"}, card, {"click": "#pay"}, {"shot": "clicked"}, {"place": "#none"}, CONFIRM]
+        for t in ("first", "rewritten"):
+            for name, l, says in (("sub", first("&touch=" + t), "n unpaid order may still have been made"), ("pay", pay("&touch=" + t), "WAS pressed"), ("click", plain("&touch=" + t), "may have ordered")):
+                out, o = go(f"ct{name}{t}", l, 4, says); assert opened(o) == 1 and "othing was pressed" not in o, (name, t, o)
+    def touch2():
+        # one whose total changed just before that never sees the press, so nothing is ordered. If it wrote itself anew, it may have seen it
+        out, o = go("ctmoved1", first("&move=2&touch=first"), 4, ("160.61", "Nothing was pressed")); assert opened(o) == 0, o
+        out, o = go("ctmoved2", first("&move=2&touch=rewritten"), 4, "n unpaid order may still have been made"); assert opened(o) == 1 and "othing was pressed" not in o, o
+        # changed as the mouse came over the button: read again before anything is pressed
+        for t in ("first", "rewritten"):
+            out, o = go("ctover" + t, first("&move=1&touch=" + t), 4, ("160.61", "Nothing was pressed")); assert opened(o) == 0, (t, o)
+    def touch3():
+        # one that shows no change and draws its button again isn't pressed twice
+        out, o = go("ctsame1", first("&touch=first&same"), 4, "n unpaid order may still have been made"); assert opened(o) == 1 and "othing was pressed" not in o, o
+        out, o = go("ctsame2", pay("&touch=first&same"), 4, "WAS pressed"); assert opened(o) == 1 and "othing was pressed" not in o, o
+        # one that goes on to another page after it ordered: that page's button isn't pressed too
+        for ms in (0, 200):
+            out, o = go(f"ctnext{ms}", [{"goto": page + f"pay&touch=first&next={ms}"}, {"wallet": "no-card"}, card, {"click": "#pay"}, {"place": "#none"}, CONFIRM], 4, "may have ordered"); assert opened(o) == 1, o
+    def hover():
+        # a button the page draws again when the mouse comes over it still gets its press: the order buttons, and a plain click with the card in
+        for a in ("", "&each"):
+            out, o = go("chsub" + a[1:], first("&hover=submit" + a), 0); assert made(out) and (out / "made.png").exists(), o
+            out, o = go("chpay" + a[1:], pay("&hover=pay" + a), 0); assert json.loads((out / "card-used.json").read_text())["placed"], o
+        out, o = go("chpick", [{"goto": page + "pay&menu=in&hover=pick"}, {"wallet": "no-card"}, card, {"type": "#addr", "value": "12 Ex"}, {"click": "#pick"}, {"place": "#pay"}, CONFIRM], 0)
+        assert json.loads((out / "card-used.json").read_text())["placed"], o
     def coupon2():
         # --- the run that pays, after run 1 left its note in the buy's folder ---
         sub = {"click": "#submit"}; out, o = go("cmade3", first(), 0); assert made(out), o
@@ -933,7 +961,7 @@ def live():
     # and a few parts named on the command line; the part "after" is everything below live()
     from concurrent.futures import ThreadPoolExecutor
     with ThreadPoolExecutor(int(os.environ.get("BUY_TEST_JOBS") or 6)) as ex:
-        parts = (coupon, redrawn, moved, moved2, moved3, fee, fee2, menus, coupon2, whole, totals, totals2, button, pressing, mask, hosts, scans, dry, contact, session, noconf, refused, refused2, takenover, typing, reread, lastkey, lastkey2, lastkey3, deadbutton, deadbutton2, unread, tall,
+        parts = (coupon, redrawn, moved, moved2, moved3, fee, fee2, menus, touch, touch2, touch3, hover, coupon2, whole, totals, totals2, button, pressing, mask, hosts, scans, dry, contact, session, noconf, refused, refused2, takenover, typing, reread, lastkey, lastkey2, lastkey3, deadbutton, deadbutton2, unread, tall,
                  guards, savebox, savebox2, savebox3, cents, tds, tds2, orderpress, orderpress2, orderpress3, orderpress4, orderpress5, orderpress6, orderpress7); only = sys.argv[1:]
         assert not set(only) - {t.__name__ for t in parts}, f"parts: {' '.join(t.__name__ for t in parts)}"
         for f in [ex.submit(t) for t in parts if not only or t.__name__ in only]: f.result()
