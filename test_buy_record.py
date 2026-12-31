@@ -346,6 +346,9 @@ def live():
                               ("cearly", [{"goto": page + "submit"}, {"click": "text=Submit Order"}, *first()[1:]], "presses it once"),
                               ("cwrong", first()[:3] + [{"click": "#next"}], "doesn't read as an order button")):
             l = [x for x in l if x != {"expect": "60.61"}]; out, o = go(name, l, 4, says); assert not made(out), (name, o)
+        # the page is replaced after its total was read: between the last look and the press (the 2nd look, at the button), or at the look before
+        for name, n, says, note in (("cswap", 2, "just as its order button was to be pressed", True), ("cswap1", 1, "changed to another one after its total was read", False)):
+            out, o = go(name, first(f"&swap={n}"), 4, says); assert made(out) == note and res_of(o)["popups"] == [] and not (out / "made.png").exists(), (name, o)
     def coupon2():
         # --- the run that pays, after run 1 left its note in the buy's folder ---
         sub = {"click": "#submit"}; out, o = go("cmade3", first(), 0); assert made(out), o
