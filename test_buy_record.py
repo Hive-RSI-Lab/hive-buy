@@ -14,6 +14,11 @@ tmp = Path(tempfile.mkdtemp(prefix="buyrec-")); CARD = "4242424242424242"; CVC =
 cardf = tmp / "card.json"; cardf.write_text(json.dumps({"id": "lsrq_t", "card": {"number": CARD, "cvc": CVC, "exp_month": 12, "exp_year": 2029,
                                                          "billing_address": {"postal_code": "94107"}}})); cardf.chmod(0o600)
 ENV = {**os.environ, "HIVE_CMD": "hive", "HIVE_BUY_RECORD_FIXTURE": str(SHOP)}
+ENV.pop("HIVE_BUY_BANK_LOOKS", None); ENV.pop("H2_BUY_BANK_LOOKS", None)
+# After the order button a run watches 20 s for a bank's check. The test shop's pages do all they do within 2 s, so most parts here watch
+# 5 s. The bank-check pages (3ds.html), the whole checkout ("ok") and the run through hive buy keep the full 20 s
+SHORT = {"HIVE_BUY_BANK_LOOKS": "10"}
+def watch(a): return {} if any(x.endswith(("/ok.json", "/tds.json", "/tdsf.json", "/tdsaway.json", "/tdsnew.json", "/tdshid.json")) for x in a) else SHORT
 # the person's contact file (placeholder values): typed only through $contact.* tokens, masked in page text, looked for by the OCR
 CONTACT = {"email": "jane.tester@example.com", "phone": "+1 415 555 0123", "name": "Jane Q Tester",
            "address": {"line1": "77 Mission Rock Street", "city": "San Francisco", "state": "CA", "postal_code": "94107", "country": "US"}}
@@ -26,7 +31,7 @@ CSTEPS = [{"goto": "https://checkout.test/contact.html"}, {"fill": "#email", "va
 def private(o): return [v for v in ("jane", "Tester", "Mission", "555 0123", "555-0123", "5550123") if v.lower() in o.lower()]
 
 def rec(*a, code=0, env=None):
-    p = subprocess.run(["node", str(CORE / "buy_record.mjs"), *a], env={**ENV, **(env or {})}, capture_output=True, text=True, timeout=240)
+    p = subprocess.run(["node", str(CORE / "buy_record.mjs"), *a], env={**ENV, **watch(a), **(env or {})}, capture_output=True, text=True, timeout=240)
     o = p.stdout + p.stderr
     assert p.returncode == code, f"{a[:1]}: exit {p.returncode}, wanted {code}\n{o}"
     assert CARD not in o and " ".join([CARD[i:i + 4] for i in range(0, 16, 4)]) not in o and f'"{CVC}"' not in o and f"={CVC}" not in o, "card reached the terminal"
@@ -204,6 +209,12 @@ ok(m.SAVECARD.test('Save my info for 1-click checkout') && m.SAVECARD.test('Use 
    && m.SAVECARD.test(m.selWords('#saveCard')) && !m.SAVECARD.test('Continue to payment') && !m.SAVECARD.test('Save shipping address'), 'SAVECARD: Link, future use, camelCase');
 ok(J('Total $37.63\\nTotal payable $30.00', {{total: 3763}}) && J('Total $37.63\\nOrder total $37.63', {{total: 3763}}) === null, 'judge: every labelled total is the approved one');
 ok(m.TOPUP.test('Recharge') && m.TOPUP.test('Top up balance') && m.TOPUP.test('Buy coupons') && !m.TOPUP.test('Apply coupon'), 'TOPUP');
+// the bank watch after the order button: 20 s, shorter only beside the tests' own shop
+const looks = (v, fx, hosts = ['checkout.test']) => {{ for (const [k, x] of [['HIVE_BUY_BANK_LOOKS', v], ['HIVE_BUY_RECORD_FIXTURE', fx]]) x == null ? delete process.env[k] : process.env[k] = x; return m.bankLooks(hosts); }};
+const was = process.env.HIVE_BUY_RECORD_FIXTURE; delete process.env.H2_BUY_RECORD_FIXTURE; delete process.env.H2_BUY_BANK_LOOKS;
+ok(looks('10', null) === 40 && looks('10', '') === 40 && looks(null, '/x') === 40 && looks('10', '/x') === 10, 'the bank watch is cut only with the test shop');
+ok([['jlcpcb.com'], ['checkout.test', 'pay.example.com'], ['checkout.test.com'], ['test'], [''], [], null].every((h) => looks('10', '/x', h) === 40), 'a real address, or one real one beside the test shop, keeps the full bank watch');
+ok(['0', '-1', '1.5', 'x', '', '99'].every((v) => looks(v, '/x') === 40), 'a bank watch of 0, below 0 or over 20 s is the full one'); looks(null, was);
 // mask_css: selectors only
 ok(m.maskCss(null) === '' && /:is\\(#acct\\)/.test(m.maskCss(['#acct'])) && m.maskCss(['a{{}}']) === null && m.maskCss(['a;b']) === null
    && m.maskCss(['a/*x*/']) === null && m.maskCss('a') === null && m.maskCss(['']) === null, 'maskCss');
@@ -430,54 +441,70 @@ def live():
             out, o = go("chpay" + a[1:], pay("&hover=pay" + a), 0); assert json.loads((out / "card-used.json").read_text())["placed"], o
         out, o = go("chpick", [{"goto": page + "pay&menu=in&hover=pick"}, {"wallet": "no-card"}, card, {"type": "#addr", "value": "12 Ex"}, {"click": "#pick"}, {"place": "#pay"}, CONFIRM], 0)
         assert json.loads((out / "card-used.json").read_text())["placed"], o
+    sub, tail = {"click": "#submit"}, [{"goto": page + "pay"}, card, {"place": "#pay"}, CONFIRM]
     def coupon2():
         # --- the run that pays, after run 1 left its note in the buy's folder ---
-        sub = {"click": "#submit"}; out, o = go("cmade3", first(), 0); assert made(out), o
+        out, o = go("cmade3", first(), 0); assert made(out), o
         # run 2 never makes an order: Submit Order before the card is typed is refused, whatever the page shows and whether run 1 was done
-        bad, tail = [{"goto": page + "submit&total=160.61&w=card"}, sub], [{"goto": page + "pay"}, card, {"place": "#pay"}, CONFIRM]
+        bad = [{"goto": page + "submit&total=160.61&w=card"}, sub]
         for name, l, o2 in (("crun2", bad + tail, None), ("crun2b", bad + tail[:1] + tail[2:], None), ("crun2c", [{"goto": page + "submit"}, sub] + tail, tmp / "cmade3"),
                             ("crun2d", [{"goto": page + "submit"}, {"press": "Enter", "on": "#next"}] + tail, tmp / "cmade3")):
             out, o = go(name, l, 4, "only the run without the card makes the order", out=o2); assert not (out / "card-used.json").exists() and (o2 or not made(out)), (name, o)
+
+    def coupon3():
+        out, o = go("cmade5", first(), 0); assert made(out), o   # its own run 1: the parts run at the same time
         # its one "Pay" on the order's row opens the payment page: after run 1 only, once, saying no more than that, with no saved card
         row, opened = lambda h="": [{"goto": page + "list" + h}, {"click": "#topay"}], {"waitFor": "text=Amount due"}
         go("cpay0", row() + tail[1:], 4, "only the run without the card makes the order")
         for name, l, says in (("cpaytwice", [*row(), opened, *row()] + tail[1:], "only the run without"), ("cpaysum", row("&words=Pay $60.61") + tail[1:], "only the run without"),
                               ("cpayword", row("&words=Submit order <b>Pay</b>")[:1] + [{"click": "#topay b"}] + tail[1:], "only the run without"),
                               ("cpaysaved", row("&w=card") + tail[1:], "saved card"), ("cpayplace", [{"goto": page + "pay"}, {"click": "#pay"}] + tail[1:], "only the run without")):
-            out, o = go(name, l, 4, says, out=tmp / "cmade3"); assert not (out / "card-used.json").exists(), (name, o)
-        out, o = go("cpayrow", [*row(), opened] + tail[1:], 0, out=tmp / "cmade3"); assert json.loads((out / "card-used.json").read_text())["placed"], o
+            out, o = go(name, l, 4, says, out=tmp / "cmade5"); assert not (out / "card-used.json").exists(), (name, o)
+        out, o = go("cpayrow", [*row(), opened] + tail[1:], 0, out=tmp / "cmade5"); assert json.loads((out / "card-used.json").read_text())["placed"], o
+
+    def coupon4():
         # run 2: exactly 50.61, with the approved coupon named; nothing typed otherwise
         out, o = go("cpay", pay(), 0); assert json.loads((out / "card-used.json").read_text())["placed"], o
         for name, h, says in (("cgone", "&nocoupon=1&total=60.61", "60.61"), ("cless", "&off=5.00&total=55.61", "55.61"), ("cmore", "&off=20.00&total=40.61", "40.61"),
                               ("cname", "&coupon=NEW100", "doesn't name the approved coupon"), ("cunnamed", "&nocoupon=1", "doesn't name the approved coupon"),
                               ("coff", "&off=9.00", "coupon's 10.00"), ("cstill", "&more=Grand total $60.61", "60.61")):
             out, o = go(name, pay(h), 4, says); assert not (out / "card-used.json").exists(), (name, o)
+
+    def coupon5():
         out, o = go("clate", pay("&late=1"), 4, "60.61"); assert not json.loads((out / "card-used.json").read_text()).get("placed"), o
         # no coupon in the ask: as before, a run without the card isn't held to any of this
         plain = {k: v for k, v in ask.items() if k != "coupon"}
         out, o = go("cplain", [{"goto": page + "submit&total=70.00"}, sub, {"goto": page + "pay"}], 0, ledger=plain); assert not made(out), o
         go("cplainpay", pay("&nocoupon=1"), 0, ledger=plain)
 
+    # what the pressing parts use: a ledger file of the part's own, and a run that writes to it
+    def ledger_of(part): f = tmp / f"{part}.jsonl"; f.write_text(""); return f
+    def gol(name, l, ledger, code, top="37.63"):
+        out = tmp / name
+        return out, rec("run", "--steps", steps(name, confirmed(l)), "--card", str(cardf), "--out", str(out), "--allow-host", "checkout.test", "--max-total", top,
+                        "--ledger", str(ledger), "--buy-id", "lsrq_p", code=code)
+    used = lambda out: json.loads((out / "card-used.json").read_text())
     def pressing():
         # --- the ledger's line is written before the press; a ledger that can't be written stops it with nothing pressed ---
-        led = tmp / "pressing.jsonl"; led.write_text(""); shut = tmp / "nodir" / "buys.jsonl"
-        def go(name, l, ledger, code, top="37.63"):
-            out = tmp / name
-            return out, rec("run", "--steps", steps(name, confirmed(l)), "--card", str(cardf), "--out", str(out), "--allow-host", "checkout.test", "--max-total", top,
-                            "--ledger", str(ledger), "--buy-id", "lsrq_p", code=code)
+        go, led, shut = gol, ledger_of("pressing"), tmp / "nodir" / "buys.jsonl"
         go("pressno", FILL + [{"place": "text=Submit Order"}], led, 4); assert led.read_text() == "", "no button, no line"
         out, o = go("pressyes", FILL + [{"place": "#place"}], led, 0); l = [json.loads(x) for x in led.read_text().splitlines()]
         assert len(l) == 1 and (l[0]["ev"], l[0]["id"], l[0]["status"]) == ("pressing", "lsrq_p", "ordered, not confirmed") and l[0]["at"].endswith("+00:00"), l
         out, o = go("pressshut", FILL + [{"place": "#place"}], shut, 4)
         assert "ledger could not be written" in o and "nothing pressed" in o and not json.loads((out / "card-used.json").read_text()).get("placed"), o
         led.write_text('{"torn'); go("presstorn", FILL + [{"place": "#place"}], led, 0); l = led.read_text().splitlines(); assert l[0] == '{"torn' and json.loads(l[1])["ev"] == "pressing", l
+
+    def pressing2():
+        go, led = gol, ledger_of("pressing2")
         # --- pressed after the card and no order button after it: the order may be in. The button still there: it isn't ---
-        used = lambda out: json.loads((out / "card-used.json").read_text())
         out, o = go("clickgone", FILL + [{"press": "Tab"}, {"place": "text=Submit Order"}], led, 4); u = used(out)
         assert u["after"] == 2 and not u["at_button"] and "may have ordered" in o and "was not placed" not in o, (u, o)
         out, o = go("clickthere", FILL + [{"press": "Tab"}, {"place": "#place"}], led, 4, "40.00"); assert used(out)["at_button"] and not used(out).get("placed"), o
         for i, x in enumerate(({"press": "Enter", "on": "#zip"}, {"click": "text=Place order"})):   # a press that may be the order button itself
             out, o = go(f"unsure{i}", FILL + [x, {"place": "#place"}], led, 4, "40.00"); assert used(out)["unsure"] and not used(out)["at_button"], (x, o)
+
+    def pressing3():
+        go, led = gol, ledger_of("pressing3")
         # the order button already shows: a click on its wrapper or on a second button, or a typed newline, may have ordered it
         cc = lambda h: [{"goto": "https://checkout.test/buttons.html" + h}, {"type": "#cc", "value": "$card.number"}]
         for i, x in enumerate(({"click": "#wrap"}, {"click": "#second"}, {"type": "#zip", "value": "10001\n"})):
@@ -486,6 +513,9 @@ def live():
         # the button only showed up after the last press: that press can't have ordered it
         out, o = go("stepthere", cc("#step") + [{"click": "#go"}, {"place": "#place"}], led, 4, "40.00"); u = used(out)
         assert u["at_button"] and not u.get("unsure") and "was not placed" in o and "may have ordered" not in o, (u, o)
+
+    def pressing4():
+        go, led = gol, ledger_of("pressing4")
         # its own time limit: the run ends and leaves nothing unscanned behind
         t = time.time(); out = tmp / "limit"
         o = rec("run", "--steps", steps("limit", confirmed(FILL + [{"wait": 30000}, {"place": "#place"}])), "--card", str(cardf), "--out", str(out), "--allow-host", "checkout.test",
@@ -961,7 +991,7 @@ def live():
     # and a few parts named on the command line; the part "after" is everything below live()
     from concurrent.futures import ThreadPoolExecutor
     with ThreadPoolExecutor(int(os.environ.get("BUY_TEST_JOBS") or 6)) as ex:
-        parts = (coupon, redrawn, moved, moved2, moved3, fee, fee2, menus, touch, touch2, touch3, hover, coupon2, whole, totals, totals2, button, pressing, mask, hosts, scans, dry, contact, session, noconf, refused, refused2, takenover, typing, reread, lastkey, lastkey2, lastkey3, deadbutton, deadbutton2, unread, tall,
+        parts = (coupon, redrawn, moved, moved2, moved3, fee, fee2, menus, touch, touch2, touch3, hover, coupon2, coupon3, coupon4, coupon5, whole, totals, totals2, button, pressing, pressing2, pressing3, pressing4, mask, hosts, scans, dry, contact, session, noconf, refused, refused2, takenover, typing, reread, lastkey, lastkey2, lastkey3, deadbutton, deadbutton2, unread, tall,
                  guards, savebox, savebox2, savebox3, cents, tds, tds2, orderpress, orderpress2, orderpress3, orderpress4, orderpress5, orderpress6, orderpress7); only = sys.argv[1:]
         assert not set(only) - {t.__name__ for t in parts}, f"parts: {' '.join(t.__name__ for t in parts)}"
         for f in [ex.submit(t) for t in parts if not only or t.__name__ in only]: f.result()
