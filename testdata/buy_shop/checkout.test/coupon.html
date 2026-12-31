@@ -2,6 +2,8 @@
 <body><div id="v"></div>
 <script>
 // #list, #submit or #pay, then key=value: total, label, coupon, off, more (another line), w=card|balance (a saved card or a balance)
+// swap=N: at the Nth look at which page this is, another page comes up in its place: its total is $160.61 and its button opens a window
+// redraw=MS: the order button is drawn again every MS milliseconds
 const v = document.getElementById('v'), h = new URLSearchParams(location.hash.slice(1)), g = (k, d) => h.get(k) ?? d;
 const w = g('w') === 'card' ? '<p>Visa ending in 4242</p>' : g('w') === 'balance' ? '<p>Account balance: $12.50</p>' : '';
 const more = h.has('more') ? '<p>' + h.get('more') + '</p>' : '';
@@ -11,11 +13,14 @@ if (h.has('list')) {  // the order history: its Pay button (words=...) opens the
 } else if (h.has('submit')) {
   v.innerHTML = '<h1>Checkout (test fixture)</h1>' + w + '<p>Merchandise Total $23.04</p><p>' + g('label', 'Order total') + ' <b>$' + g('total', '60.61') + '</b></p>' + more
     + '<input id="cc" autocomplete="cc-number"><button id="next">Next</button> <button id="submit">Submit Order</button>';
-  document.getElementById('submit').onclick = () => { v.innerHTML = '<h1>Order made, not paid</h1>'; };
+  document.getElementById('submit').onclick = () => { if (h.has('pop')) open('?new#list'); v.innerHTML = '<h1>Order made, not paid</h1>'; };
 } else {
   v.innerHTML = '<h1>Payment (test fixture)</h1>' + w + '<p>Merchandise Total $23.04</p>' + (h.has('nocoupon') ? '' : '<p>Coupon ' + g('coupon', 'NEW10') + ' -$' + g('off', '10.00') + '</p>')
     + '<p>Amount due <b>$' + g('total', '50.61') + '</b></p>' + more + '<input id="cc" autocomplete="cc-number"><button id="pay">Pay now</button>';
   document.getElementById('cc').oninput = () => { if (h.has('late')) document.querySelector('b').textContent = '$60.61'; };
-  document.getElementById('pay').onclick = () => { v.innerHTML = '<h1>Order placed</h1>'; };
+  document.getElementById('pay').onclick = () => { if (h.has('pop')) open('?new#list'); v.innerHTML = '<h1>Order placed</h1>'; };
 }
+let looks = 0; if (h.has('swap')) Object.defineProperty(document, 'defaultView', { configurable: true, get() {
+  if (++looks === +h.get('swap')) { location.href = `?swapped#${h.has('submit') ? 'submit' : 'pay'}&pop&total=160.61`; for (const t = Date.now(); Date.now() - t < 500;); } return window; } });
+if (h.has('redraw')) setInterval(() => { const b = document.querySelector('#submit, #pay'); if (b) { const c = b.cloneNode(true); c.onclick = b.onclick; b.replaceWith(c); } }, +h.get('redraw'));
 </script></body></html>

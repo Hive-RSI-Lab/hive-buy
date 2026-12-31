@@ -1132,10 +1132,24 @@ async function run(a) {
     const top = await topDoc(), btn = await l.elementHandle({ timeout: 5000 }).catch(() => null);
     return { btn, kept: async () => await same(top) && await same(btn) };
   };
+  // presses that page's own button, never one of a page that comes up meanwhile. One the page has drawn again is found again,
+  // for up to 30 s: a page may draw it many times a second
+  const pressHeld = async (read, l) => {
+    for (const end = Date.now() + 30000; ;) {
+      try { return await read.btn.click(); }
+      catch (e) {
+        if (Date.now() > end || !/not attached/i.test(e.message)) throw e;
+        // found first, then the old button's page and frame looked at: a page that comes up in between is seen before its button is taken
+        const again = await l.elementHandle({ timeout: 5000 }); if (!(await read.kept())) throw e;
+        read.btn = again;
+      }
+    }
+  };
   const watchCard = async (field) => { if (!home || !numbered) home = { top: await topDoc(), fields: [], after: cardIn.after || 0 }; home.fields.push(field); };
   const wentOn = async () => {
     if (dry || R || pressed || !cardIn || !numbered || !home) return false;
-    const top = await same(home.top), alive = await Promise.all(home.fields.map(same));
+    // the fields first, the page last: a page replaced between the two looks is then a page that went on, never only a frame of it
+    const alive = await Promise.all(home.fields.map(same)), top = await same(home.top);
     const own = home.goto || (cardIn.after || 0) !== home.after;  // the run opened a page or pressed something since the last look: noted already
     const gone = !top || alive.includes(false);
     if (gone) {
@@ -1420,7 +1434,11 @@ async function run(a) {
         if (!(await read.kept())) throw new Stop(`the page changed to another one after its total was read${end}`);
         stay(n);
         writeFileSync(sent, JSON.stringify({ at: new Date().toISOString(), total: (before / 100).toFixed(2) }) + '\n', { mode: 0o600, flush: true }); syncDir(out);
-        await loc(s.click).click();
+        try { await pressHeld(read, loc(s.click)); }
+        catch (e) {
+          if (await read.kept()) throw e;
+          throw new Stop('the page changed to another one just as its order button was to be pressed. Nothing was pressed on the new page, but an unpaid order may have been made on the old one: look at the orders at the shop, then ' + CMD + ' buy cancel');
+        }
       }
       else if ('click' in s) await loc(s.click).click();
       else if ('fill' in s) {
@@ -1511,11 +1529,7 @@ async function run(a) {
         pressed = true;
         if (cardIn) mark({ placed: true });
         const pops = popups.length, framesBefore = new Set((await frameUrls()).filter((u) => !ok(u)));
-        // on that page's own button, never on one of a page that comes up meanwhile. One the page has drawn again is found again
-        for (let i = 0; ; i++) {
-          try { await read.btn.click(); break; }
-          catch (e) { if (i >= 5 || !/not attached/i.test(e.message) || !(await read.kept())) throw e; read.btn = await loc(s.place).elementHandle({ timeout: 5000 }); }
-        }
+        await pressHeld(read, loc(s.place));
         // a bank's 3-D Secure challenge within 20 s, in the page, a frame, a new window or a redirect to another host: the person's
         // step, never the agent's
         for (let i = 0; i < 40; i++) {
