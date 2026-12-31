@@ -857,7 +857,37 @@ export function judge(text, { max, total = null, currency = 'usd' }) {
   return big ? `the page shows ${(big.cents / 100).toFixed(2)}, more than the approved ${(max / 100).toFixed(2)}` : null;
 }
 
+// Put in the page of an order button just before it is pressed: a press only gets through while every amount the page shows is the one
+// it showed when the total was read, under 3 s ago. A shop can switch its button off after that reading, work out another total, and
+// switch the button on again; a click waits for the button, not for the total. It sees the frames of the button's own site; what
+// another site's frame shows was read under 3 s ago. It decides on the pointer's way down, and the rest of that press goes the same way.
+// Amounts that change between the way down and the click hold back the click alone (late): the page has seen part of a press by then.
+// With max (a click that may only be opening a menu with prices in it) that takes a new amount of money above max, in cents
+const GATE = (e, [key, money, max]) => {
+  const figures = () => {
+    const out = [], go = (w) => { try { out.push(...((w.document.body && w.document.body.innerText) || '').match(new RegExp(money, 'g')) || []); } catch {} for (let i = 0; i < w.length; i++) go(w[i]); };
+    go(window.top); return out.join('|');
+  };
+  const over = (now, was, max) => now.split('|').some((x) => {  // new: shown more times than before
+    const i = was.indexOf(x); if (i >= 0) { was.splice(i, 1); return false; }
+    if (!/[^\d.,\s]|[.,]\d{2}$/.test(x)) return false;
+    const n = x.replace(/[^\d.,]/g, ''), d = /[.,]\d{2}$/.test(n); return +n.replace(/\D/g, '') * (d ? 1 : 100) > max;
+  });
+  let g = window[key];
+  if (!g) {
+    Object.defineProperty(window, key, { value: g = {} });
+    for (const t of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) window.addEventListener(t, (ev) => {
+      if (!g.on || !ev.isTrusted) return;
+      if (t === 'pointerdown') g.held = figures() !== g.was || performance.now() - g.at > 3000;
+      if (t === 'click' && !g.held) { const now = figures(); g.late = now !== g.was && (g.max == null || over(now, g.was.split('|'), g.max)); }
+      if (g.held || g.late) { ev.preventDefault(); ev.stopImmediatePropagation(); }
+    }, true);
+  }
+  Object.assign(g, { on: true, held: false, late: false, max, at: performance.now(), was: figures() });
+};
+
 class Stop extends Error { constructor(why, code = 4) { super(why); this.code = code; } }
+const unpressed = (why) => Object.assign(new Stop(why + '. Nothing was pressed'), { unpressed: true });
 // The coupon the person approved with this buy, from its lines in the ledger: {coupon} or {} when it has none, {no} when it can't be trusted.
 export function couponOf(file, id, maxC) {
   let text; try { text = readFileSync(file, 'utf8'); } catch (e) { return e.code === 'ENOENT' ? {} : { no: `the buy ledger can't be read (${e.code || 'error'})` }; }
@@ -1128,21 +1158,44 @@ async function run(a) {
   const leftAlone = () => { MAYBE = LEFT; mark({ after: (cardIn.after || 0) + 1, at_button: false, left: true }); };
   // the page and the frame a button is in, held from before its total is read until it is pressed: kept() says whether both are still
   // there. A button the page draws again is still the same page's
-  const pin = async (l) => {
+  // The field typed in last is left first, as the press would do anyway: a page may add a fee or work out the total again when it is
+  const leave = async () => {
+    const out = (f) => f.evaluate(() => {
+      let e = document.activeElement; while (e && e.shadowRoot && e.shadowRoot.activeElement) e = e.shadowRoot.activeElement;
+      if (!e || e === document.body || e === document.documentElement || /^I?FRAME$/.test(e.tagName) || !e.blur) return false;
+      e.blur(); return true;
+    }).catch(() => false);
+    const left = await Promise.race([Promise.all(page.frames().map(out)), page.waitForTimeout(2000).then(() => [true])]);
+    if (left.some(Boolean)) await page.waitForTimeout(50);
+  };
+  // (a click after another field stays in it: a menu under an address field closes when that field is left)
+  const fromCard = (n) => /^\$card\./.test(steps.slice(0, n).findLast((x) => !['wait', 'waitFor', 'shot', 'expect', 'wallet'].some((k) => k in x))?.value ?? '');
+  const pin = async (l, first = true) => {
+    if (first) await leave();
     const top = await topDoc(), btn = await l.elementHandle({ timeout: 5000 }).catch(() => null);
     return { btn, kept: async () => await same(top) && await same(btn) };
   };
-  // presses that page's own button, never one of a page that comes up meanwhile. One the page has drawn again is found again,
-  // for up to 30 s: a page may draw it many times a second
-  const pressHeld = async (read, l) => {
-    for (const end = Date.now() + 30000; ;) {
-      try { return await read.btn.click(); }
-      catch (e) {
-        if (Date.now() > end || !/not attached/i.test(e.message)) throw e;
+  // presses that page's own button, never one of a page that comes up meanwhile, and only beside the total that opts asks for: the page
+  // holds back a press whose amounts are no longer the ones just read, and then the total is read again. A button the page has drawn again
+  // is found again, for up to 30 s: a page may draw it many times a second
+  const gateKey = 'gate-' + randomBytes(12).toString('hex');
+  const pressHeld = async (read, l, opts) => {
+    const open = () => read.btn.evaluate((e, k) => { const g = window[k]; if (g) g.on = false; return g ? { held: g.held, late: g.late } : {}; }, gateKey).catch(() => ({}));
+    for (let end = Date.now() + 30000, lost = null; ;) {
+      await read.btn.evaluate(GATE, [gateKey, MONEY.source, opts.total == null ? opts.max : null]);
+      const bad = judged(await pageText(page), opts);
+      if (bad) { await open(); throw unpressed(`${bad}: the page changed it just as the order button was to be pressed`); }
+      if (lost) {
         // found first, then the old button's page and frame looked at: a page that comes up in between is seen before its button is taken
-        const again = await l.elementHandle({ timeout: 5000 }); if (!(await read.kept())) throw e;
-        read.btn = again;
+        const again = await l.elementHandle({ timeout: 5000 }); if (!(await read.kept())) throw lost;
+        read.btn = again; lost = null;
       }
+      try { await read.btn.click(); }
+      catch (e) { if (Date.now() > end || !/not attached/i.test(e.message)) { await open(); throw e; } lost = e; continue; }
+      const { held, late } = await open();
+      if (late) throw Object.assign(new Stop('the amounts on the page changed while its order button was being pressed, so the click was held back'), { late: true });
+      if (!held) return;
+      if (Date.now() > end) throw unpressed('the amounts on the page kept changing for 30 s');
     }
   };
   const watchCard = async (field) => { if (!home || !numbered) home = { top: await topDoc(), fields: [], after: cardIn.after || 0 }; home.fields.push(field); };
@@ -1206,11 +1259,11 @@ async function run(a) {
     for (const f of w ? [] : page.frames()) w = w || await f.locator('html').first().evaluate(ORDERAT, [ORDER.source, 'any'], { timeout: 2000 }).catch(() => '');
     return w ? `a key with ${DRYNO(w)} on the page` : null;
   };
+  // paying a buy with a coupon: the total alone could be another coupon's, so the approved one must be on the page too
+  const judged = (text, opts) => judge(text, opts) || (coupon && opts.total === maxC ? couponNo(text, coupon) : null);
   const check = async (opts) => {  // the total check reads twice, 700 ms apart: a total that is still changing isn't trusted
     const r1 = judge(await pageText(page), opts); if (r1) return r1;
-    await page.waitForTimeout(700); const text = await pageText(page);
-    // paying a buy with a coupon: the total alone could be another coupon's, so the approved one must be on the page too
-    return judge(text, opts) || (coupon && opts.total === maxC ? couponNo(text, coupon) : null);
+    await page.waitForTimeout(700); return judged(await pageText(page), opts);
   };
   // why the page on the screen is no longer the shop's, or null; a page on its way to another one is read again once it is there
   const takenNow = async () => {
@@ -1434,10 +1487,19 @@ async function run(a) {
         if (!(await read.kept())) throw new Stop(`the page changed to another one after its total was read${end}`);
         stay(n);
         writeFileSync(sent, JSON.stringify({ at: new Date().toISOString(), total: (before / 100).toFixed(2) }) + '\n', { mode: 0o600, flush: true }); syncDir(out);
-        try { await pressHeld(read, loc(s.click)); }
+        try { await pressHeld(read, loc(s.click), { max: before, total: before, currency }); }
         catch (e) {
-          if (await read.kept()) throw e;
+          if (e.late) throw new Stop(`${e.message}. An unpaid order may still have been made: look at the orders at the shop, then ` + CMD + ' buy cancel');
+          if (await read.kept()) { if (e.unpressed) e.message += ': cancel the buy (' + CMD + ' buy cancel), then ask again'; throw e; }
           throw new Stop('the page changed to another one just as its order button was to be pressed. Nothing was pressed on the new page, but an unpaid order may have been made on the old one: look at the orders at the shop, then ' + CMD + ' buy cancel');
+        }
+      }
+      else if ('click' in s && cardIn && !dry) {  // it may be the press that buys, so it is held to the total like the order button's
+        for (let i = 0; ; i++) {
+          const read = await pin(loc(s.click), fromCard(n)); if (!read.btn && i < 2) { await loc(s.click).waitFor({ timeout: 30000 }); continue; }
+          if (!read.btn) throw new Stop(`step ${n + 1}: ${clean(s.click, card)} could not be held to press it. Nothing pressed` + (maybe() ? '. ' + MAYBE : ''));
+          try { await pressHeld(read, loc(s.click), { max: maxC, currency }); break; }
+          catch (e) { if ((e.unpressed || e.late) && maybe()) e.message += '. ' + MAYBE; if (i === 2 || e instanceof Stop || await read.kept()) throw e; }  // another page came up before the press: its own button, its own total
         }
       }
       else if ('click' in s) await loc(s.click).click();
@@ -1491,6 +1553,7 @@ async function run(a) {
         for (let again = 0; ; again++) {
           let shows = false, on = false;
           for (let i = 0; i < 5; i++) {
+            await leave();
             if (!(await settled())) {
               MAYBE = BUSY; await wentOn(); mark({ at_button: false });
               throw new Stop('the page was still sending something to the shop more than 20 s after the card was typed, so the order button was not pressed. ' + MAYBE);
@@ -1529,7 +1592,7 @@ async function run(a) {
         pressed = true;
         if (cardIn) mark({ placed: true });
         const pops = popups.length, framesBefore = new Set((await frameUrls()).filter((u) => !ok(u)));
-        await pressHeld(read, loc(s.place));
+        await pressHeld(read, loc(s.place), { max: maxC, total, currency });
         // a bank's 3-D Secure challenge within 20 s, in the page, a frame, a new window or a redirect to another host: the person's
         // step, never the agent's
         for (let i = 0; i < 40; i++) {
@@ -1570,7 +1633,8 @@ async function run(a) {
       e = new Stop((e instanceof Stop ? e.message.replace(/(?:, nothing ordered|[:.,] [Tt]he order was not placed.*)$/s, '') : `step ${now + 1}: ${e.message.split('\n')[0].replace(/\.$/, '')}`) + '. ' + MAYBE);
     code = e instanceof Stop ? e.code : 4; why = clean(e instanceof Stop ? e.message : e.message.split('\n')[0], card);
     // a stop after the order button was pressed: the order may exist, and a cancel would only hide it
-    if (pressed && code === 4) why += '. The order button WAS pressed, so the order may be placed: do not cancel it or run it again; the owner looks at the shop and closes it (' + CMD + ' buy checked)';
+    if (pressed && e.unpressed) why += '. The buy was written down as ordered just before that: the owner looks at the shop and closes it (' + CMD + ' buy checked)';
+    else if (pressed && code === 4) why += '. The order button WAS pressed, so the order may be placed: do not cancel it or run it again; the owner looks at the shop and closes it (' + CMD + ' buy checked)';
   }
   if (dry) try {  // what the last page is made of: which frames are cross-origin, canvas-drawn fields, payment fields' autocomplete
     const top = new URL(page.url()).origin; survey = [];
