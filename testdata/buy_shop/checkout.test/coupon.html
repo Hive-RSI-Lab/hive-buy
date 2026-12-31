@@ -5,8 +5,13 @@
 // swap=N: at the Nth look at which page this is, another page comes up in its place: its total is $160.61 and its button opens a window
 // recalc=N: at that look the order button is switched off, and it comes back on 1.5 s later (for=MS) beside a total of $160.61 (to=another one)
 // fee=blur|later|down: the total becomes $160.61 when the card field is left, just after that, or while the button is on its way down
+// move=N: the total becomes $160.61 at the Nth mouse move over the order button: the 1st is the recorder coming over it, the 2nd its press
 // menu=in|open: an address field whose menu opens as you type or as it is entered, and closes when it is left; the order goes on only with one picked
+// touch=first|rewritten: the page orders the moment its button is touched, before the click (each order opens a window); rewritten: it
+// writes itself anew first, which drops every listener set before. next=MS: then it goes on to another payment page after that long.
+// same: it shows no change and only draws the button again
 // redraw=MS: the order button is drawn again every MS milliseconds
+// hover=ID: that button is drawn again when the mouse comes over it, once, or with each: every time the mouse comes to it anew
 const v = document.getElementById('v'), h = new URLSearchParams(location.hash.slice(1)), g = (k, d) => h.get(k) ?? d;
 const w = g('w') === 'card' ? '<p>Visa ending in 4242</p>' : g('w') === 'balance' ? '<p>Account balance: $12.50</p>' : '';
 const more = h.has('more') ? '<p>' + h.get('more') + '</p>' : '';
@@ -35,5 +40,14 @@ if (h.has('menu')) {
 const fee = () => { document.querySelector('b').textContent = '$160.61'; }, cc = document.getElementById('cc');
 if (g('fee') === 'blur') cc.onblur = fee; if (g('fee') === 'later') cc.onblur = () => setTimeout(fee, 0);
 if (g('fee') === 'down') document.querySelector('#submit, #pay').onmousedown = fee;
+if (h.has('move')) { let n = 0; document.querySelector('#submit, #pay').addEventListener('mousemove', () => { if (++n === +h.get('move')) fee(); }); }
+if (h.has('touch')) {
+  const order = (e) => { if (e.target.matches('#submit, #pay')) { open('?new#list'); if (h.has('same')) { const b = e.target, c = b.cloneNode(true); b.replaceWith(c); } else v.innerHTML = '<h1>Order sent</h1>'; if (h.has('next')) setTimeout(() => { location.href = '?next#pay&pop'; }, +g('next')); } }, listen = () => addEventListener('pointerdown', order, true);
+  if (g('touch') === 'first') listen(); else onload = () => { v.remove(); document.open(); document.write('<title>Checkout</title>'); document.close(); document.body.append(v); listen(); };
+}
 if (h.has('redraw')) setInterval(() => { const b = document.querySelector('#submit, #pay'); if (b) { const c = b.cloneNode(true); c.onclick = b.onclick; b.replaceWith(c); } }, +h.get('redraw'));
+if (h.has('hover')) {
+  const b = document.getElementById(h.get('hover')), box = document.createElement('span'); b.replaceWith(box); box.append(b);
+  box.addEventListener('mouseenter', () => { const o = box.firstChild, c = o.cloneNode(true); c.onclick = o.onclick; o.replaceWith(c); }, { once: !h.has('each') });
+}
 </script></body></html>
