@@ -3,6 +3,9 @@
 <script>
 // #list, #submit or #pay, then key=value: total, label, coupon, off, more (another line), w=card|balance (a saved card or a balance)
 // swap=N: at the Nth look at which page this is, another page comes up in its place: its total is $160.61 and its button opens a window
+// recalc=N: at that look the order button is switched off, and it comes back on 1.5 s later (for=MS) beside a total of $160.61 (to=another one)
+// fee=blur|later|down: the total becomes $160.61 when the card field is left, just after that, or while the button is on its way down
+// menu=in|open: an address field whose menu opens as you type or as it is entered, and closes when it is left; the order goes on only with one picked
 // redraw=MS: the order button is drawn again every MS milliseconds
 const v = document.getElementById('v'), h = new URLSearchParams(location.hash.slice(1)), g = (k, d) => h.get(k) ?? d;
 const w = g('w') === 'card' ? '<p>Visa ending in 4242</p>' : g('w') === 'balance' ? '<p>Account balance: $12.50</p>' : '';
@@ -20,7 +23,17 @@ if (h.has('list')) {  // the order history: its Pay button (words=...) opens the
   document.getElementById('cc').oninput = () => { if (h.has('late')) document.querySelector('b').textContent = '$60.61'; };
   document.getElementById('pay').onclick = () => { if (h.has('pop')) open('?new#list'); v.innerHTML = '<h1>Order placed</h1>'; };
 }
-let looks = 0; if (h.has('swap')) Object.defineProperty(document, 'defaultView', { configurable: true, get() {
-  if (++looks === +h.get('swap')) { location.href = `?swapped#${h.has('submit') ? 'submit' : 'pay'}&pop&total=160.61`; for (const t = Date.now(); Date.now() - t < 500;); } return window; } });
+let looks = 0; if (h.has('swap') || h.has('recalc')) Object.defineProperty(document, 'defaultView', { configurable: true, get() {
+  if (++looks === +h.get('recalc')) { const b = document.querySelector('#submit, #pay'); b.disabled = true; setTimeout(() => { document.querySelector('b').textContent = '$' + g('to', '160.61'); b.disabled = false; }, +g('for', 1500)); }
+  if (looks === +h.get('swap')) { location.href = `?swapped#${h.has('submit') ? 'submit' : 'pay'}&pop&total=160.61`; for (const t = Date.now(); Date.now() - t < 500;); } return window; } });
+if (h.has('menu')) {
+  const a = document.createElement('input'), m = document.createElement('div'), pay = document.getElementById('pay'); a.id = 'addr'; m.id = 'menu'; m.hidden = true;
+  m.innerHTML = '<button id="pick">12 Example Street, 90210, delivery $4.00</button>'; pay.before(a, m); pay.disabled = true;
+  a[g('menu') === 'in' ? 'oninput' : 'onfocus'] = () => { m.hidden = false; }; a.onblur = () => { m.hidden = true; };
+  m.onmousedown = (e) => e.preventDefault(); m.onclick = () => { pay.disabled = false; m.hidden = true; };
+}
+const fee = () => { document.querySelector('b').textContent = '$160.61'; }, cc = document.getElementById('cc');
+if (g('fee') === 'blur') cc.onblur = fee; if (g('fee') === 'later') cc.onblur = () => setTimeout(fee, 0);
+if (g('fee') === 'down') document.querySelector('#submit, #pay').onmousedown = fee;
 if (h.has('redraw')) setInterval(() => { const b = document.querySelector('#submit, #pay'); if (b) { const c = b.cloneNode(true); c.onclick = b.onclick; b.replaceWith(c); } }, +h.get('redraw'));
 </script></body></html>

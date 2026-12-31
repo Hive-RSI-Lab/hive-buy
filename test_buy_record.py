@@ -281,7 +281,10 @@ def live():
         assert '"stopped": null' in o.replace('"stopped":null', '"stopped": null'), o
         out, o = run("framesseen", [{"goto": "https://checkout.test/frames.html#seen"}, {"wait": 500}, {"place": "#place"}], code=4)
         assert "a total of 41.00" in o, "the shown frame's total counts: " + o
-        out, o = run("late", [{"goto": "https://checkout.test/late.html"}, {"place": "#place"}, {"shot": "after"}], code=5)
+        # (one that rises on the button's way down gets no click)
+        out, o = run("latedown", [{"goto": "https://checkout.test/late.html"}, {"place": "#place"}, {"shot": "after"}], code=4)
+        assert "the click was held back" in o and "WAS pressed" in o and not (out / "after.png").exists(), o
+        out, o = run("late", [{"goto": "https://checkout.test/late.html#click"}, {"place": "#place"}, {"shot": "after"}], code=5)
         assert "after the order button" in o and "52.00" in o and (out / "checkout.webm").exists(), o
         # --- with the card in, a plain click is checked like the order button: no buying around the place step ---
         out, o = run("click", [{"goto": "https://checkout.test/#higher"}, {"type": "#cc", "value": "$card.number"}, {"click": "#place"}], code=4)
@@ -361,6 +364,44 @@ def live():
         late = "just as its order button was to be pressed"
         out, o = go("cdrawswap", first("&redraw=1&swap=4"), 4, late); assert made(out) and res_of(o)["popups"] == [] and not (out / "made.png").exists(), o
         out, o = go("cpaydrawswap", pay("&redraw=1&swap=80"), 4); assert json.loads((out / "card-used.json").read_text())["placed"] and res_of(o)["popups"] == [], o
+    def moved():
+        # the order button is switched off after its total was read, and comes back beside another total: not pressed at that one
+        why, placed = "just as the order button was to be pressed", lambda out: json.loads((out / "card-used.json").read_text()).get("placed")
+        out, o = go("cmoved", first("&recalc=2"), 4, (why, "160.61", "Nothing was pressed")); assert not (out / "made.png").exists(), o
+        out, o = go("cpaymoved", pay("&recalc=40"), 4, "160.61"); assert "WAS pressed" not in o and (why not in o or placed(out) and "Nothing was pressed" in o and "buy checked" in o), o
+    def moved2():
+        # beside the same total it is pressed, also when the page took longer over it than a reading of the total holds for (3 s)
+        for name, h in (("csame", ""), ("csamelong", "&for=4500")):
+            out, o = go(name, first("&recalc=2&to=60.61" + h), 0); assert made(out) and (out / "made.png").exists(), o
+    def moved3():
+        # nor by a plain click with the card in, which may be the press that buys (which look comes last before it varies a little)
+        for n in (15, 24):
+            out, o = go(f"cclick{n}", [{"goto": page + f"pay&recalc={n}"}, {"wallet": "no-card"}, card, {"click": "#pay"}, {"shot": "clicked"}, {"place": "#none"}, CONFIRM], 4, "160.61")
+            assert not (out / "clicked.png").exists() and "othing" in o, o
+    def fee():
+        # a page that adds a fee when the card field is left: seen before the press, on the order button and on a plain click with the card in
+        for f in ("blur", "later"):
+            out, o = go("cfee" + f, pay("&fee=" + f), 4, "160.61"); assert "Order placed" not in o and "WAS pressed" not in o, o
+        out, o = go("cfeeclick", [{"goto": page + "pay&fee=blur"}, {"wallet": "no-card"}, card, {"click": "#pay"}, {"shot": "clicked"}, {"place": "#none"}, CONFIRM], 4, "160.61")
+        assert not (out / "clicked.png").exists(), o
+        # a wait between the card and the click changes nothing
+        out, o = go("cfeewait", [{"goto": page + "pay&fee=blur"}, {"wallet": "no-card"}, card, {"wait": 100}, {"click": "#pay"}, {"shot": "clicked"}, {"place": "#none"}, CONFIRM], 4, "160.61")
+        assert not (out / "clicked.png").exists(), o
+    def menus():
+        # a menu that closes when its field is left still gets its click, with the card in
+        for m, s in (("in", {"type": "#addr", "value": "12 Ex"}), ("open", {"click": "#addr"})):
+            out, o = go("cmenu" + m, [{"goto": page + "pay&menu=" + m}, {"wallet": "no-card"}, card, s, {"shot": "menu"}, {"click": "#pick"}, {"place": "#pay"}, CONFIRM], 0)
+            assert (out / "menu.png").exists() and json.loads((out / "card-used.json").read_text())["placed"], o
+    def fee2():
+        # one that changes the total while the button is on its way down gets no click, and as it saw part of the press the owner looks
+        why = "changed while its order button was being pressed"
+        out, o = go("cfeedown", pay("&fee=down"), 4, (why, "WAS pressed")); assert json.loads((out / "card-used.json").read_text())["placed"], o
+        out, o = go("cclickdown", [{"goto": page + "pay&fee=down"}, {"wallet": "no-card"}, card, {"click": "#pay"}, {"shot": "clicked"}, {"place": "#none"}, CONFIRM], 4, (why, "may have ordered"))
+        assert not (out / "clicked.png").exists(), o
+        # also when that amount was on the page before, as another option's price
+        out, o = go("cclicktwice", [{"goto": page + "pay&fee=down&more=Express option $160.61"}, {"wallet": "no-card"}, card, {"click": "#pay"}, {"shot": "clicked"}, {"place": "#none"}, CONFIRM], 4, why)
+        assert not (out / "clicked.png").exists(), o
+        out, o = go("csubdown", first("&fee=down"), 4, (why, "An unpaid order may still have been made")); assert not (out / "made.png").exists(), o
     def coupon2():
         # --- the run that pays, after run 1 left its note in the buy's folder ---
         sub = {"click": "#submit"}; out, o = go("cmade3", first(), 0); assert made(out), o
@@ -892,7 +933,7 @@ def live():
     # and a few parts named on the command line; the part "after" is everything below live()
     from concurrent.futures import ThreadPoolExecutor
     with ThreadPoolExecutor(int(os.environ.get("BUY_TEST_JOBS") or 6)) as ex:
-        parts = (coupon, redrawn, coupon2, whole, totals, totals2, button, pressing, mask, hosts, scans, dry, contact, session, noconf, refused, refused2, takenover, typing, reread, lastkey, lastkey2, lastkey3, deadbutton, deadbutton2, unread, tall,
+        parts = (coupon, redrawn, moved, moved2, moved3, fee, fee2, menus, coupon2, whole, totals, totals2, button, pressing, mask, hosts, scans, dry, contact, session, noconf, refused, refused2, takenover, typing, reread, lastkey, lastkey2, lastkey3, deadbutton, deadbutton2, unread, tall,
                  guards, savebox, savebox2, savebox3, cents, tds, tds2, orderpress, orderpress2, orderpress3, orderpress4, orderpress5, orderpress6, orderpress7); only = sys.argv[1:]
         assert not set(only) - {t.__name__ for t in parts}, f"parts: {' '.join(t.__name__ for t in parts)}"
         for f in [ex.submit(t) for t in parts if not only or t.__name__ in only]: f.result()
