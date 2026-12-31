@@ -1132,17 +1132,24 @@ async function run(a) {
     const top = await topDoc(), btn = await l.elementHandle({ timeout: 5000 }).catch(() => null);
     return { btn, kept: async () => await same(top) && await same(btn) };
   };
-  // presses that page's own button, never one of a page that comes up meanwhile. One the page has drawn again is found again
+  // presses that page's own button, never one of a page that comes up meanwhile. One the page has drawn again is found again,
+  // for up to 30 s: a page may draw it many times a second
   const pressHeld = async (read, l) => {
-    for (let i = 0; ; i++) {
+    for (const end = Date.now() + 30000; ;) {
       try { return await read.btn.click(); }
-      catch (e) { if (i >= 5 || !/not attached/i.test(e.message) || !(await read.kept())) throw e; read.btn = await l.elementHandle({ timeout: 5000 }); }
+      catch (e) {
+        if (Date.now() > end || !/not attached/i.test(e.message)) throw e;
+        // found first, then the old button's page and frame looked at: a page that comes up in between is seen before its button is taken
+        const again = await l.elementHandle({ timeout: 5000 }); if (!(await read.kept())) throw e;
+        read.btn = again;
+      }
     }
   };
   const watchCard = async (field) => { if (!home || !numbered) home = { top: await topDoc(), fields: [], after: cardIn.after || 0 }; home.fields.push(field); };
   const wentOn = async () => {
     if (dry || R || pressed || !cardIn || !numbered || !home) return false;
-    const top = await same(home.top), alive = await Promise.all(home.fields.map(same));
+    // the fields first, the page last: a page replaced between the two looks is then a page that went on, never only a frame of it
+    const alive = await Promise.all(home.fields.map(same)), top = await same(home.top);
     const own = home.goto || (cardIn.after || 0) !== home.after;  // the run opened a page or pressed something since the last look: noted already
     const gone = !top || alive.includes(false);
     if (gone) {

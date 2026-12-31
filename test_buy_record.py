@@ -346,9 +346,21 @@ def live():
                               ("cearly", [{"goto": page + "submit"}, {"click": "text=Submit Order"}, *first()[1:]], "presses it once"),
                               ("cwrong", first()[:3] + [{"click": "#next"}], "doesn't read as an order button")):
             l = [x for x in l if x != {"expect": "60.61"}]; out, o = go(name, l, 4, says); assert not made(out), (name, o)
-        # the page is replaced after its total was read: between the last look and the press (the 2nd look, at the button), or at the look before
-        for name, n, says, note in (("cswap", 2, "just as its order button was to be pressed", True), ("cswap1", 1, "changed to another one after its total was read", False)):
-            out, o = go(name, first(f"&swap={n}"), 4, says); assert made(out) == note and res_of(o)["popups"] == [] and not (out / "made.png").exists(), (name, o)
+        # the page is replaced after its total was read: between the last look and the press (the 2nd look, at the button), or at the look
+        # before; on a busy machine the new page can come up late, and then that one too stops only at the press
+        early, late = "changed to another one after its total was read", "just as its order button was to be pressed"
+        for name, n in (("cswap", 2), ("cswap1", 1)):
+            out, o = go(name, first(f"&swap={n}"), 4); assert late in o or n == 1 and early in o, (name, o)
+            assert made(out) == (late in o) and res_of(o)["popups"] == [] and not (out / "made.png").exists(), (name, o)
+    def redrawn():
+        # a button the page draws again many times a second is still pressed
+        out, o = go("cdraw", first("&redraw=60"), 0); assert made(out) and (out / "made.png").exists(), o
+        out, o = go("cpaydraw", pay("&redraw=60"), 0); assert json.loads((out / "card-used.json").read_text())["placed"], o
+        # drawn again so often that no press lands, on a page that is replaced while its button is looked for again (at the 4th look for
+        # run 1, the 80th for run 2, which has looked over 40 times before it presses): the button of the page that came up is never pressed
+        late = "just as its order button was to be pressed"
+        out, o = go("cdrawswap", first("&redraw=1&swap=4"), 4, late); assert made(out) and res_of(o)["popups"] == [] and not (out / "made.png").exists(), o
+        out, o = go("cpaydrawswap", pay("&redraw=1&swap=80"), 4); assert json.loads((out / "card-used.json").read_text())["placed"] and res_of(o)["popups"] == [], o
     def coupon2():
         # --- the run that pays, after run 1 left its note in the buy's folder ---
         sub = {"click": "#submit"}; out, o = go("cmade3", first(), 0); assert made(out), o
@@ -638,8 +650,10 @@ def live():
         # --- a page that is replaced between the read of its total and the press: the new page's own total is what counts ---
         U = "https://checkout.test/typing.html?reread&button&at=19&to="; used = lambda out: json.loads((out / "card-used.json").read_text())
         L = lambda to: [{"goto": U + to}, {"type": "#cc", "value": "$card.number"}, {"type": "#cvc", "value": "$card.cvc"}, {"place": "#place"}]
-        out, o = run("rrhigher", L("totals.html"), code=4); u = used(out); why = res_of(o)["stopped"]
-        assert "45.00" in why and "the order was not placed" in why and not u.get("placed") and u["at_button"], (o, u)
+        # the second page is replaced between the looks at the page and at its card fields: that is a page gone, not a frame of it
+        for name, l in (("rrhigher", L("totals.html")), ("rrbetween", [{"goto": U.replace("reread", "reread=doc") + "totals.html"}, *L("")[1:]])):
+            out, o = run(name, l, code=4); u = used(out); why = res_of(o)["stopped"]
+            assert "45.00" in why and "the order was not placed" in why and not u.get("placed") and u["at_button"] and not u.get("unsure"), (name, o, u)
         out, o = run("rrsame", L("lastkey-review.html")); assert used(out)["placed"], o
         out, o = run("rrgone", L("lastkey-next.html"), code=4); u = used(out)   # and one with no order button may have ordered
         assert "went on by itself" in res_of(o)["stopped"] and not u["at_button"] and not u.get("placed"), (o, u)
@@ -878,7 +892,7 @@ def live():
     # and a few parts named on the command line; the part "after" is everything below live()
     from concurrent.futures import ThreadPoolExecutor
     with ThreadPoolExecutor(int(os.environ.get("BUY_TEST_JOBS") or 6)) as ex:
-        parts = (coupon, coupon2, whole, totals, totals2, button, pressing, mask, hosts, scans, dry, contact, session, noconf, refused, refused2, takenover, typing, reread, lastkey, lastkey2, lastkey3, deadbutton, deadbutton2, unread, tall,
+        parts = (coupon, redrawn, coupon2, whole, totals, totals2, button, pressing, mask, hosts, scans, dry, contact, session, noconf, refused, refused2, takenover, typing, reread, lastkey, lastkey2, lastkey3, deadbutton, deadbutton2, unread, tall,
                  guards, savebox, savebox2, savebox3, cents, tds, tds2, orderpress, orderpress2, orderpress3, orderpress4, orderpress5, orderpress6, orderpress7); only = sys.argv[1:]
         assert not set(only) - {t.__name__ for t in parts}, f"parts: {' '.join(t.__name__ for t in parts)}"
         for f in [ex.submit(t) for t in parts if not only or t.__name__ in only]: f.result()
