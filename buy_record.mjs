@@ -122,6 +122,10 @@ import { cartNo, cartRows, digitsIn, fieldNo, launchArgs, localURL, onHosts, ope
 
 const PW = '1.62.1';
 const envv = (n) => process.env['HIVE_' + n] || process.env['H2_' + n] || '';   // HIVE_<n>, or the older H2_<n>
+// How many half-second looks for a bank's check follow the order button: 40 (20 s). HIVE_BUY_BANK_LOOKS lowers it only beside the
+// tests' own shop: HIVE_BUY_RECORD_FIXTURE is set and every address the run may act on ends in .test, which no real shop's does
+export const bankLooks = (hosts) => { const n = +envv('BUY_BANK_LOOKS'), ours = hosts?.length > 0 && hosts.every((h) => /^[a-z0-9.-]+\.test$/i.test(h));
+  return ours && envv('BUY_RECORD_FIXTURE') && Number.isInteger(n) && n > 0 && n < 40 ? n : 40; };
 const CMD = envv('CMD') || (existsSync(join(homedir(), 'core', 'h2')) && !existsSync(join(homedir(), 'core', 'hive')) ? 'h2' : 'hive');   // the hive's own command
 const syncDir = (d) => { const fd = openSync(d, FS.O_RDONLY); try { fsyncSync(fd); } finally { closeSync(fd); } };
 // one line at the ledger's end, on the disk before this returns; a line a crash cut short gets its own end first
@@ -1627,7 +1631,7 @@ async function run(a) {
         await pressHeld(read, loc(s.place), { max: maxC, total, currency });
         // a bank's 3-D Secure challenge within 20 s, in the page, a frame, a new window or a redirect to another host: the person's
         // step, never the agent's
-        for (let i = 0; i < 40; i++) {
+        for (let i = 0, looks = bankLooks(R ? [...R.hosts, ...(R.pay_host ? [R.pay_host] : [])] : [allow]); i < looks; i++) {
           await page.waitForTimeout(500);
           const text = await pageText(page), urls = await frameUrls();
           // any new shown frame from another host after the button (a bank's challenge on a URL no pattern knows) is the person's too
