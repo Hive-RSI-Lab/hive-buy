@@ -9,7 +9,9 @@
 --dry is the practice walk through a real merchant's checkout, with no card: --card is refused, $card.number / cvc / exp* steps
 type nothing (the field is only checked: is it masked, what is it, is it in a cross-origin iframe), $card.billing_address.* are
 fixed placeholders (never the person's), place reads the totals and presses nothing and ends the run, and card-used.json is never
-written. The result adds card_fields, place_check and a survey of the last page's frames (cross-origin or not, canvas elements,
+written. From the first of those card fields on, a run with a --max-total holds each click, key, choice and tick to that total and
+stops where a real run would (held_steps in the result: the steps that went through). A list for the card's expiry gets a made-up
+one. The result adds card_fields, place_check and a survey of the last page's frames (cross-origin or not, canvas elements,
 payment fields and their autocomplete). Chrome's own autofill popup is browser UI outside the page and a fresh headless profile
 has no saved cards, so a dry run can't show it; the survey's autocomplete values say where a real profile would offer one.
 
@@ -140,7 +142,7 @@ const addLine = (file, line) => {
 };
 const die = (msg, code = 1) => { console.error('buy record: ' + msg); process.exit(code); };
 
-function playwright() {
+export function playwright() {
   const cache = envv('BUY_NODE') || join(homedir(), '.cache', existsSync(join(homedir(), '.cache', 'h2-buy-node')) ? 'h2-buy-node' : 'hive-buy-node'), nm = join(cache, 'node_modules');
   if (!existsSync(join(nm, 'playwright-core', 'package.json'))) {
     mkdirSync(cache, { recursive: true });
@@ -564,9 +566,29 @@ export function contactLeaks(text, contact, card) {
   }
   return false;
 }
-// --dry: placeholders for the address tokens, never the person's; the card's own fields are never typed
+// The option of a month list that is month m, for selectOption, or null when none surely is. A list may count from 0 (value 0 or 00 is January),
+// so what an option shows goes before its value: a number, or a month's name in English, French or the page's own language.
+// opts: [{ value, label }], the ones that can be chosen
+export function monthOption(opts, m, lang) {
+  const words = (s) => s.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase().match(/\p{L}{3,}/gu) || [], names = new Map();
+  for (const l of ['en', 'en-GB', 'fr', lang]) for (const month of ['long', 'short']) try {
+    const f = new Intl.DateTimeFormat(l || 'en', { month, timeZone: 'UTC' });
+    for (let k = 1; k <= 12; k++) for (const w of words(f.format(Date.UTC(2027, k - 1, 15)))) names.set(w, (names.get(w) || new Set()).add(k));
+  } catch {}
+  const shows = (o) => {  // the months its words or its number may stand for; null: none that is known
+    const nums = o.label.match(/\d+/g) || []; if (nums.length > 1 || nums[0]?.length > 2) return null;
+    const named = words(o.label).flatMap((w) => [...(names.get(w) || [])]);
+    return named.length ? named : nums.length ? [+nums[0]] : null;
+  };
+  const is = (o, n) => /^\d{1,2}$/.test(o.value.trim()) && +o.value === n, from0 = opts.some((o) => is(o, 0)) && !opts.some((o) => is(o, 12));
+  const said = opts.filter((o) => { const s = shows(o); return s?.length && s.every((k) => k === m); });
+  const o = said.find((x) => is(x, m)) || said[0] || (from0 ? null : opts.find((x) => is(x, m) && !shows(x)));
+  return o ? { value: o.value, label: o.label } : null;
+}
+// --dry: placeholders for the address tokens, never the person's; the card's own fields are never typed (a list for its expiry gets a
+// made-up one, in the form a real run would choose it)
 const SECRET = /^\$card\.(number|cvc|exp|exp_month|exp_year)$/;
-const DRY = { billing_address: { name: 'Dry Run', line1: '123 Test Street', line2: '', city: 'New York', state: 'NY', postal_code: '10001', country: 'US' } };
+const DRY = { exp_month: 12, exp_year: new Date().getFullYear() + 3, billing_address: { name: 'Dry Run', line1: '123 Test Street', line2: '', city: 'New York', state: 'NY', postal_code: '10001', country: 'US' } };
 // A dry run types placeholders for who and where; from a --contact file it takes only the city, state, zip and country, so the
 // checkout quotes the person's own shipping and tax without their name, street, email or phone ever going in.
 const DRY_CONTACT = { email: 'dry-run@example.com', phone: '212 555 0100', name: 'Dry Run', first_name: 'Dry', last_name: 'Run',
@@ -743,7 +765,7 @@ export function shows(text, total) {  // "37.63", "$37.63", "37,63" ... the amou
 // --- what the page says the order costs ---
 // Money on the page: an amount with cents ("37.63", "1,037.63", "37,63") or with a currency mark ("$45", "45 EUR").
 const CODES = 'USD|EUR|GBP|CAD|AUD|NZD|JPY|CNY|INR|CHF|SEK|NOK|DKK|PLN|MXN|BRL|SGD|HKD|KRW|ZAR';
-const MONEY = new RegExp(`(?<![\\w.,])(?:(US\\$|[A-Z]{1,2}\\$|\\$|€|£|¥|₹|₩|\\b(?:${CODES}))\\s?)?(\\d{1,3}(?:[,.\\u00a0\\u202f]\\d{3})+(?:[.,]\\d{2})?|\\d+(?:[.,]\\d{2})?)(?![\\d.,]?\\d)(?:\\s?(€|£|\\b(?:${CODES})\\b|kr|zł))?`, 'g');
+export const MONEY = new RegExp(`(?<![\\w.,])(?:(US\\$|[A-Z]{1,2}\\$|\\$|€|£|¥|₹|₩|\\b(?:${CODES}))\\s?)?(\\d{1,3}(?:[,.\\u00a0\\u202f]\\d{3})+(?:[.,]\\d{2})?|\\d+(?:[.,]\\d{2})?)(?![\\d.,]?\\d)(?:\\s?(€|£|\\b(?:${CODES})\\b|kr|zł))?`, 'g');
 const MARK = { '$': ['usd', 'cad', 'aud', 'nzd', 'sgd', 'hkd', 'mxn'], 'us$': ['usd'], 'c$': ['cad'], 'ca$': ['cad'], 'a$': ['aud'], 'au$': ['aud'],
   'nz$': ['nzd'], 's$': ['sgd'], 'hk$': ['hkd'], 'mx$': ['mxn'], 'r$': ['brl'], '€': ['eur'], '£': ['gbp'], '¥': ['jpy', 'cny'], '₹': ['inr'],
   '₩': ['krw'], 'kr': ['sek', 'nok', 'dkk'], 'zł': ['pln'] };
@@ -876,17 +898,19 @@ export function judge(text, { max, total = null, currency = 'usd' }) {
 // What a click or a key does to a field comes after it, as an input and a change: a box ticked, an arrow in a list, a click on a slider, a typed
 // line break. Those are held back the same way, and so is the form a click sends. A choice from a list (how: 'choose') is made by the run's own
 // script, so its input and change, and a form the page sends on them, are all the page gets, and it is decided on the input
-// exact (the order button): any other amount on the page holds the rest back. Not for the form its click sends: a page may draw that button
-// anew by then ("Pay $50.61" becomes "Please wait"), so there it takes a new amount above max too
+// exact (the order button): any other amount on the page holds the rest back, and so does another cart (CART). Not for the form its click
+// sends: a page may draw that button anew by then ("Pay $50.61" becomes "Please wait"), so there it takes a new amount above max too
+// With leave nothing is pressed: a field is left. What the page gets for that (a change, a blur, a focusout), and a click or a form its own
+// script sends on it, is held back from the moment a new amount above max shows. That goes for a field left by a press too, and for such a click
 // A change inside a shadow root never gets to the window, so every root on a touch's way is listened to as well, from that touch on
 const FIRST = (e, key) => {
   if (window[key]) return;
   const g = e ? { first: false } : {}, say = console.debug.bind(console), see = (ev) => g.see && g.see(ev); Object.defineProperty(window, key, { value: g });
-  g.say = () => say(key); g.put = (to = window) => { for (const t of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click', 'input', 'change', 'keydown', 'keypress', 'keyup', 'submit']) to.addEventListener(t, see, true); };  // one that is still there keeps its place
+  g.say = () => say(key); g.put = (to = window) => { for (const t of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click', 'input', 'change', 'keydown', 'keypress', 'keyup', 'submit', 'blur', 'focusout']) to.addEventListener(t, see, true); };  // one that is still there keeps its place
   g.put(); window.addEventListener(key, () => { g.there = true; });
 };
 const GATE = (e, [key, money, max, how, exact]) => {
-  const keyed = how === 'key', choose = how === 'choose', list = choose ? (e.matches('select') ? e : e.closest('label')?.control || e) : null;  // the list that selectOption takes
+  const keyed = how === 'key', choose = how === 'choose', leaving = how === 'leave', list = choose ? (e.matches('select') ? e : e.closest('label')?.control || e) : null;  // the list that selectOption takes
   const figures = () => {
     const out = [], go = (w) => { try { out.push(...((w.document.body && w.document.body.innerText) || '').match(new RegExp(money, 'g')) || []); } catch {} for (let i = 0; i < w.length; i++) go(w[i]); };
     go(window.top); return out.join('|');
@@ -913,23 +937,76 @@ const GATE = (e, [key, money, max, how, exact]) => {
     if (!/[^\d.,\s]|[.,]\d{2}$/.test(x)) return false;
     const n = x.replace(/[^\d.,]/g, ''), d = /[.,]\d{2}$/.test(n); return +n.replace(/\D/g, '') * (d ? 1 : 100) > max;
   });
-  const g = window[key];
+  const g = window[key]; if (exact) g.mine = e;
+  const carts = () => { const out = [], go = (w) => { try { const h = w[key]; if (h && h.cart) out.push([h, h.cart()]); } catch {} for (let i = 0; i < w.length; i++) go(w[i]); }; if (exact) go(window.top); return out; };
+  const other = () => g.carts.some(([h, was]) => { try { return h.other(was, h.cart()); } catch { return true; } });
   if (g.first !== false) { g.there = false; window.dispatchEvent(new Event(key)); g.first = g.there; }  // dropped once, never first again
   g.see = (ev) => {
     if (!g.on) return;
     for (const r of ev.composedPath()) if (r.nodeType === 11) g.put(r);
-    if (!(ev.isTrusted || choose)) return;
+    const left = ev.type === 'blur' || ev.type === 'focusout', own = !ev.isTrusted && (ev.type === 'click' || ev.type === 'submit');  // own: the page's script clicks
+    if (!(ev.isTrusted || choose || own)) return;
+    // once the click (or the key, or the choice) has got through, a field that is left later is no part of it: a page takes away the button
+    // that was pressed, and the browser says it was left. Only what the page does in that same moment still is
+    if (left && g.through && performance.now() - g.through > 50) return;
     const told = ev.type === 'input' || ev.type === 'change', at = ev.composedPath()[0];
-    if (choose && (told ? at !== list : ev.type !== 'submit')) return;
-    const down = ev.currentTarget === window && ev.type === (choose ? 'input' : keyed ? 'keydown' : 'pointerdown');
-    if (down) g.held = (keyed && g.held) || figures() !== g.was || performance.now() - g.at > 3000;  // (Control, then Enter: held from the first one on)
+    if (choose && !left && !own && (told ? at !== list : ev.type !== 'submit')) return;
+    const down = !leaving && !own && ev.currentTarget === window && ev.type === (choose ? 'input' : keyed ? 'keydown' : 'pointerdown');
+    if (down) g.held = (keyed && g.held) || figures() !== g.was || performance.now() - g.at > 3000 || other();  // (Control, then Enter: held from the first one on)
     if (down && !(g.held && g.first)) { g.seen = true; g.say(); }
-    if (!down && !g.held && !g.late) g.late = figures() !== g.was && ((exact && ev.type !== 'submit') || over(lines(), [...g.lines], max));
+    if (!down && !g.held && !g.late) g.late = exact && !left && !own && ev.type !== 'submit' ? figures() !== g.was || other() : figures() !== g.was && over(lines(), [...g.lines], max);
     if (g.held || g.late) { ev.preventDefault(); ev.stopImmediatePropagation(); }
+    else if (ev.isTrusted && ev.type === (keyed ? 'keyup' : 'click') || choose && ev.type === 'change') g.through = performance.now();
   };
   g.put();
-  Object.assign(g, { on: true, held: false, late: false, seen: false, at: performance.now(), was: figures(), lines: lines() });
+  Object.assign(g, { on: true, through: 0, held: false, late: false, seen: false, at: performance.now(), was: figures(), lines: lines(), carts: carts() });
   return g.first;
+};
+
+// What the order button's page lists as ordered: put in every shown frame when the total is read, compared again up to the press. An item or a
+// count that changes at the same total is another cart. cart() gives the page's lines, each marked when it belongs to the cart (q): one with an
+// amount, a count or a price of "Free", the lines before an amount back to the one before it (20 at most: the item's name, its size), and the two before a count;
+// the count fields come after them. Left out: the order button's own words, clocks, stock counts, an offer of interest-free payments.
+// other() says whether those lines are still there, in that order and as often, with no line more that has an amount, a count or "Free"
+export const CART = ([key, money]) => {
+  const g = window[key], body = document.body; if (!g || !body) return null;
+  const flat = (x) => String(x || '').normalize('NFKC').replace(/\s+/g, ' ').trim();
+  const paid = (l) => (l.match(new RegExp(money, 'g')) || []).some((x) => /[^\d.,\s]|[.,]\d{2}$/.test(x.trim()));
+  const COUNT = /\b(?:qty|quantity|quantité|anzahl|menge|cantidad)\b|(?:^|\s)\d{1,5}\s?[x×](?:\s|$)|(?:^|\s)[x×]\s?\d{1,5}(?:\s|$)|\b\d+\s+(?:items?|pcs|pieces?|units?)\b/i;
+  const CLOCK = /\b(?:ends?|expires?|left(?![ -]?hand)|remaining|within|reserved|(?<!hand[ -]?)held|hurry)\b/i, UNIT = /^(?:days?|hours?|hrs?|min(?:ute)?s?|sec(?:ond)?s?)$/i;
+  const unit = (x) => UNIT.test(x || ''), timed = (x) => CLOCK.test((x || '').replace(/\b\d+ left\b/gi, ''));  // ("3 left" tells of stock)
+  const calm = (l, i, all) => {
+    if (/^\d{1,3}$/.test(l)) {  // countdown boxes, "04 Min 59 Sec" or "Min 04 Sec 59": the count that comes right after the first kind is none of them
+      let s = i; while (s > 0 && (unit(all[s]) ? /^\d{1,3}$/.test(all[s - 1]) : unit(all[s - 1]))) s--;
+      if (unit(all[s]) ? unit(all[i - 1]) : unit(all[i + 1])) return '~';
+    }
+    if (timed(l) || !/\p{L}/u.test(l) && (timed(all[i - 1]) || timed(all[i + 1]))) l = l.replace(/\b\d{1,3}(?::\d\d){1,2}\b/g, '~');
+    if (CLOCK.test(l)) l = l.replace(/\b(?:\d+\s?[dhms]\s+)+\d+\s?[hms]\b|\b\d+\s?(?:days?|hours?|hrs?|min(?:ute)?s?|sec(?:ond)?s?)\b/gi, '~');  // (10 m alone is a length)
+    return l.replace(/\b\d+\+?(?= (?:left(?![ -]?hand)|in stock|available|sold|people|others|shoppers|customers|viewers|watching)\b)/gi, '~');
+  };
+  g.cart = () => {
+    const OFFER = /(?:\bor\s+)?\d+\s+interest-free\s+(?:payments?|instal+ments?)\s+of\s+\S*\d/gi;  // nothing else of its line
+    let all = (document.body ? document.body.innerText : '').split('\n').map((l) => flat(flat(l).replace(OFFER, ''))).filter(Boolean);
+    for (const w of ((g.mine && g.mine.innerText) || '').split('\n').map(flat).filter(Boolean)) {
+      const i = [all.indexOf(w), all.findIndex((l) => l.endsWith(w)), all.findIndex((l) => l.includes(w))].find((x) => x >= 0);
+      if (i != null) all[i] = flat(all[i].replace(w, () => ''));
+    }
+    all = all.filter(Boolean);
+    const out = all.map((l, i) => { const p = paid(l); return { l: calm(l, i, all), p, m: p || COUNT.test(l) || /(?:^|\s)free(?: trial)?$/i.test(l), q: false }; });
+    out.forEach((x, i) => { if (x.m) for (let j = i, n = x.p ? 20 : 2; j >= 0 && j >= i - n && (j === i || !out[j].p); j--) out[j].q = true; });
+    for (const e of document.querySelectorAll('input, select')) {
+      const says = [e.name, e.id, e.getAttribute('class'), e.getAttribute('aria-label'), e.getAttribute('autocomplete'), ...[...(e.labels || [])].map((x) => x.innerText)].join(' ');
+      if (!(/qty|quantit|anzahl|menge|cantidad/i.test(says) || e.type === 'number' && !/card|cc-|cvc|cvv|expir/i.test(says)) || /^(?:hidden|checkbox|radio|button|submit)$/.test(e.type) || !e.getClientRects().length) continue;
+      out.push({ l: 'count ' + flat(e.value), m: true, q: true });
+    }
+    return out;
+  };
+  g.other = (was, now) => {
+    const many = (list) => { const n = new Map(); for (const x of list) n.set(x.l, (n.get(x.l) || 0) + 1); return n; }, a = many(was), b = many(now), kept = was.filter((x) => x.q);
+    let i = 0; for (const x of now) if (i < kept.length && x.l === kept[i].l) i++;
+    return i < kept.length || kept.some((x) => (b.get(x.l) || 0) < a.get(x.l)) || now.some((x) => x.m && b.get(x.l) > (a.get(x.l) || 0));
+  };
+  return g.cart();
 };
 
 class Stop extends Error { constructor(why, code = 4) { super(why); this.code = code; } }
@@ -1053,7 +1130,9 @@ async function run(a) {
       die('--shipping-lines: a JSON list of the labels of the lines the shipping is the sum of', 2);
     lineLabels = lineLabels.map((l) => l.trim());
   }
-  const valOf = (v) => dry && typeof v === 'string' && v.startsWith('$card.') ? (SECRET.test(v) ? '' : resolve(v, DRY)) : resolve(v, card, contact);
+  const valOf = (v) => dry && typeof v === 'string' && v.startsWith('$card.') ? (/^\$card\.(?:number|cvc)$/.test(v) ? '' : resolve(v, DRY)) : resolve(v, card, contact);
+  // what a list may call it: the card's year is 2030, and a shop's list may have 30. The month: monthOption
+  const formsOf = (v) => { const x = String(valOf(v)); return v === '$card.exp_year' ? [x, x.slice(-2)] : [x]; };
   const KNOWN = ['goto', 'click', 'fill', 'type', 'select', 'check', 'uncheck', 'press', 'wait', 'waitFor', 'expect', 'shot', 'wallet', 'place', ...(R ? ['read'] : [])];
   const usesCard = steps.some((s) => typeof s?.value === 'string' && s.value.startsWith('$card.'));
   steps.forEach((s, n) => {
@@ -1117,8 +1196,8 @@ async function run(a) {
     browser = await chromium.launch({ executablePath: chrome(), headless: true, handleSIGINT: false, handleSIGTERM: false, handleSIGHUP: false,
       ...held, args: ['--disable-features=AutofillServerCommunication', ...held.args] });
     ctx = await browser.newContext({ viewport: { width: 1280, height: 800 }, recordVideo: { dir: stage, size: { width: 1280, height: 800 } }, ...(R ? { serviceWorkers: 'block', acceptDownloads: false } : {}) });
-    if (!dry) ctx.on('console', (m) => { if (m.text() === gateKey) touched = true; });
-    if (!dry) await ctx.addInitScript(`(${FIRST})(null, ${JSON.stringify(gateKey)})`);
+    if (!dry || max) ctx.on('console', (m) => { if (m.text() === gateKey) touched = true; });
+    if (!dry || max) await ctx.addInitScript(`(${FIRST})(null, ${JSON.stringify(gateKey)})`);
     await ctx.addInitScript(MASK(hide, extraCss));
     if (session) { try { await ctx.addCookies(session); } catch { throw new Error('--session: the browser refused the cookies'); } console.log(`signed in: ${session.length} cookies for ${allow} from --session`); }
     if (dry) {
@@ -1157,6 +1236,8 @@ async function run(a) {
   page.on('framenavigated', (f) => { strayed(f, page); if (f === page.mainFrame()) { const h = hostOf(f.url()); if (h !== host) { host = h; console.log('  now at ' + clean(h, card)); } } });
   const shots = [], cardFields = []; let code = 0, why = '', cardIn = null, pressed = false, placeCheck = null, survey = null, quote = null, receipt = null, charged = null, ticked = 0;
   const stockSeen = new Set();  // a dry run's stock words on every cart and checkout page it passes
+  // a dry run with a --max-total, from the first field of the card's own on (it types nothing there): each step is held to the total as a real run's is
+  let rehearse = false; const rehearsed = [], withCard = () => !!cardIn || rehearse;
   // on the disk, not only in memory, before the press it tells of: a power cut must not lose it
   const mark = (x) => { if (dry) return; cardIn = { ...cardIn, ...x }; writeFileSync(used + '.tmp', JSON.stringify(cardIn) + '\n', { mode: 0o600, flush: true }); renameSync(used + '.tmp', used); syncDir(out); };
   // something pressed after the card was typed may have ordered it, and nothing has shown since that it didn't
@@ -1213,19 +1294,41 @@ async function run(a) {
   // the page and the frame a button is in, held from before its total is read until it is pressed: kept() says whether both are still
   // there. A button the page draws again is still the same page's
   // The field typed in last is left first, as the press would do anyway: a page may add a fee or work out the total again when it is
-  const leave = async () => {
-    const out = (f) => f.evaluate(() => {
-      let e = document.activeElement; while (e && e.shadowRoot && e.shadowRoot.activeElement) e = e.shadowRoot.activeElement;
-      if (!e || e === document.body || e === document.documentElement || /^I?FRAME$/.test(e.tagName) || !e.blur) return false;
-      e.blur(); return true;
-    }).catch(() => false);
-    const left = await Promise.race([Promise.all(page.frames().map(out)), page.waitForTimeout(2000).then(() => [true])]);
-    if (left.some(Boolean)) await page.waitForTimeout(50);
+  // With the card in, a page may order on that (or on run 1's way to the order button), so it is held to the total (GATE, leave): a page that
+  // shows too much already isn't left at all, and why is returned. to: where the keyboard goes next: a field that has it already isn't left.
+  // act: what leaves the field, when it isn't a blur
+  const ACTIVEIN = (act) => { let e = document.activeElement; while (e && e.shadowRoot && e.shadowRoot.activeElement) e = e.shadowRoot.activeElement;
+    if (!e || e === document.body || e === document.documentElement || /^I?FRAME$/.test(e.tagName) || !e.blur) return false; if (act) e.blur(); return true; };
+  const leave = async ({ to = null, act = null, max = maxC } = {}) => {
+    const at = (l) => l.evaluate((e) => e.getRootNode().activeElement === e && e.ownerDocument.hasFocus(), null, { timeout: 2000 }).catch(() => false);
+    if (to && await at(to)) return null;
+    const every = (fn, none) => Promise.race([Promise.all(page.frames().map((f) => fn(f).catch(() => none))), page.waitForTimeout(2000).then(() => [true])]);
+    if (!act && !(await every((f) => f.evaluate(ACTIVEIN, false), false)).some(Boolean)) return null;
+    const hold = withCard() || !dry && submitAt >= 0 && now === submitAt; let bad = null;
+    if (hold) {
+      await every(async (f) => {
+        const root = await f.evaluateHandle(() => { let e = document.activeElement; while (e && e.shadowRoot && e.shadowRoot.activeElement) e = e.shadowRoot.activeElement; return e || document.documentElement; });
+        await root.evaluate(FIRST, gateKey); await root.evaluate(GATE, [gateKey, MONEY.source, max, 'leave', false]);
+        await root.evaluate((e, k) => { for (let r = e.getRootNode(); r && r.host; r = r.host.getRootNode()) window[k].put(r); }, gateKey);
+      });
+      bad = judged(await pageText(page), { max, currency });
+    }
+    if (!bad) {
+      if (act) await act();
+      else {  // the keyboard goes straight to the next field, as it does for a person: a box that closes when it is left stays open between two
+        // of its own fields. Where the next field doesn't take it (it may be off until this one is left), the old one is left with nothing next
+        if (to) await to.focus({ timeout: 2000 }).catch(() => {});
+        if (!to || !(await at(to))) await every((f) => f.evaluate(ACTIVEIN, true), false);
+      }
+      await page.waitForTimeout(50);
+    }
+    if (hold) await every((f) => f.evaluate((k) => { if (window[k]) window[k].on = false; }, gateKey));
+    return bad;
   };
   // (a click after another field stays in it: a menu under an address field closes when that field is left)
   const fromCard = (n) => /^\$card\./.test(steps.slice(0, n).findLast((x) => !['wait', 'waitFor', 'shot', 'expect', 'wallet'].some((k) => k in x))?.value ?? '');
-  const pin = async (l, first = true) => {
-    if (first) await leave();
+  const pin = async (l, first = true, max = maxC) => {
+    if (first) await leave({ max });
     const top = await topDoc(), btn = await l.elementHandle({ timeout: 5000 }).catch(() => null);
     return { btn, kept: async () => await same(top) && await same(btn) };
   };
@@ -1236,6 +1339,15 @@ async function run(a) {
     const b = await l.elementHandle({ timeout: 5000 }).catch(() => null);
     return !b || b.evaluate((e) => new Promise((done) => { const t = performance.now(), i = setInterval(() => { const gone = !e.isConnected; if (gone || performance.now() - t > 1500) { clearInterval(i); done(gone); } }, 10); })).catch(() => true);
   };
+  // what the page of that order button lists as ordered (CART), frame by frame, and whether it has become another cart since
+  const OTHER = 'the cart changed while the total stayed the same';
+  const cartOf = async (read) => {
+    await read.btn.evaluate((e, k) => { if (window[k]) window[k].mine = e; }, gateKey).catch(() => {});
+    const out = new Map();
+    for (const f of page.frames()) if (await shown(f)) { const c = await f.evaluate(CART, [gateKey, MONEY.source]).catch(() => null); if (c ? c.some((x) => x.q) : f === page.mainFrame()) out.set(f, c); }
+    return out;
+  };
+  const otherCart = async (was) => (await Promise.all([...was].map(([f, c]) => !c || f.evaluate(([k, x]) => { const g = window[k]; return !g || !g.cart || g.other(x, g.cart()); }, [gateKey, c]).catch(() => true)))).includes(true);
   const pressHeld = async (read, l, opts) => {
     const open = () => read.btn.evaluate((e, k) => { const g = window[k]; if (g) g.on = false; return g ? { held: g.held, late: g.late, seen: g.seen } : {}; }, gateKey).catch(() => ({})).then((r) => { if (r.seen) touched = true; return r; });
     const choose = opts.choose != null, tick = opts.tick != null, made = choose ? 'made' : 'pressed';
@@ -1245,14 +1357,14 @@ async function run(a) {
     // the mouse goes there first: a page may draw its button again when the mouse comes over it, and that must not look like the answer to a
     // touch. Always the button whose total was read, never one of a page that comes up; the total is read again below
     // (a key's field gets the keyboard first, for the same reason: a shop may add a card fee when the field before it is left)
-    if (opts.key) { await read.btn.focus().catch(() => {}); await page.waitForTimeout(50); } else if (!choose) await read.btn.hover({ timeout: 3000 }).catch(() => {});
+    if (opts.key) { if (!(await leave({ to: read.btn }))) await read.btn.focus().catch(() => {}); await page.waitForTimeout(50); } else if (!choose) await read.btn.hover({ timeout: 3000 }).catch(() => {});
     touched = false;
     let sent = 0, back = 0;  // presses sent, and those the page itself said were held back before it saw them. An answer that never came counts as seen
     const none = (why) => Object.assign(unpressed(why), { unseen: sent === back });
     for (let end = Date.now() + 30000, lost = null; ;) {
       await read.btn.evaluate(FIRST, gateKey);  // only for a document that somehow came up without it
       const first = await read.btn.evaluate(GATE, [gateKey, MONEY.source, opts.max, opts.key ? 'key' : choose ? 'choose' : '', opts.total != null]);
-      const bad = judged(await pageText(page), opts);
+      const bad = judged(await pageText(page), opts) || (opts.cart && await otherCart(opts.cart) ? OTHER : null);
       if (bad) { const w = `${bad}: the page changed it just as ${the} was to be ${made}`; await open(); throw touched ? late(w + SAW) : none(w); }
       if (lost) {
         // found first, then the old button's page and frame looked at: a page that comes up in between is seen before its button is taken
@@ -1433,7 +1545,7 @@ async function run(a) {
   };
   // waits as the step's own action does: a fill for a field it can change, a click for a button that is on, in view and not covered, a
   // select for its option. Typing and keys go to a field as soon as it is there, so those wait for no more than that
-  const usable = async (kind, el, opt) => {
+  const usable = async (kind, el, opt, month) => {
     await el.waitFor({ state: 'attached', timeout: 30000 });
     if (kind === 'type' || kind === 'press') return;
     let on = false;
@@ -1441,14 +1553,18 @@ async function run(a) {
       if ((kind === 'check' || kind === 'uncheck') && await el.isChecked({ timeout: 1000 }).catch(() => null) === (kind === 'check')) return;
       on = await el.isVisible().catch(() => false) && await el.isEnabled({ timeout: 1000 }).catch(() => false);
       if (on && kind === 'fill') on = await el.isEditable({ timeout: 1000 }).catch((e) => !/timeout/i.test(e.message));
-      if (on && kind === 'select') on = await el.evaluate((e, v) => { const x = e.matches('select') ? e : e.closest('label')?.control || e; return !x.options || [...x.options].some((o) => [o.value, o.label, o.text.trim()].includes(v)); }, opt, { timeout: 1000 }).catch(() => false);
+      if (on && kind === 'select') {  // opt: the forms the option may have; the one the list has is returned. month: of the card's expiry
+        const list = month && await el.evaluate((e) => { const x = e.matches('select') ? e : e.closest('label')?.control || e; return x.options ? { lang: x.closest('[lang]')?.lang || document.documentElement.lang, opts: [...x.options].filter((o) => !o.disabled).map((o) => ({ value: o.value, label: o.label })) } : null; }, null, { timeout: 1000 }).catch(() => ({ opts: [] }));
+        const has = list ? monthOption(list.opts, month, list.lang) : await el.evaluate((e, vs) => { const x = e.matches('select') ? e : e.closest('label')?.control || e; return x.options ? vs.find((v) => [...x.options].some((o) => [o.value, o.label, o.text.trim()].includes(v))) ?? null : vs[0]; }, opt, { timeout: 1000 }).catch(() => null);
+        if (has != null) return has; on = false;
+      }
       if (!on) continue;
-      if (kind === 'fill' || kind === 'select') return;
+      if (kind === 'fill') return;
       if (await uncovered(el)) return;
       await centre(el);
     }
     // on but covered all that time: the click says what covers it. Off or hidden: it could only wait for another page
-    if (!on) throw new Error(`the step's ${kind === 'fill' ? 'field' : kind === 'select' ? 'list or its option' : 'button or box'} was hidden or switched off for 30 s`);
+    if (!on) throw new Error(`the step's ${kind === 'fill' ? 'field' : kind === 'select' ? 'list or its option' : 'button or box'} was hidden or switched off for 30 s` + (month ? ', or no option in it was surely the month the card expires in' : ''));
   };
   // Types into a field one key at a time, on the page and in the frame it started in. Keys go to whatever page is showing, so before each
   // one after the first both must still be there and still the shop's; if not, the rest isn't typed. The keyboard may move on to the next
@@ -1472,7 +1588,7 @@ async function run(a) {
   let now = 0;
   try {
     for (const [n, s] of steps.entries()) {
-      now = n; await wentOn(); stay(n); heldBack(n);
+      now = n; await wentOn(); stay(n); heldBack(n); const wasIn = withCard(); let option;
       if (dry && cartPage(page.url())) for (const w of await stockNow()) stockSeen.add(w);  // the page the last step left
       const ins = s.in == null ? [] : [].concat(s.in);
       const at = ins.reduce((f, sel) => f.frameLocator(sel), page), loc = (sel) => at.locator(sel).first();
@@ -1485,7 +1601,7 @@ async function run(a) {
         // with the card in, every press may be the one that buys: check the totals before it, not only at the place step
         if (cardIn && presses(kind, s) && tds(await pageText(page), await frameUrls()))
           throw new Stop(`a 3-D Secure or bank check is on the page before step ${n + 1}: that is the person's step. Stop and ask the person; nothing pressed`, 6);
-        if (cardIn && kind !== 'place' && presses(kind, s)) { const bad = await check({ max: maxC, currency }); if (bad) throw new Stop(`${bad}: stopped before step ${n + 1}, nothing pressed`); }
+        if (withCard() && kind !== 'place' && presses(kind, s)) { const bad = await check({ max: maxC, currency }); if (bad) throw new Stop(`${bad}: stopped before step ${n + 1}, nothing pressed`); }
         // never save the card, add balance or buy a coupon: read what the element says before a click or a tick
         // a box ticked by a press, a page load or a fill (Link's "save my info" can come pre-ticked once the email is typed): the next
         // press must be the uncheck that clears it; the place step has its own check below
@@ -1527,7 +1643,7 @@ async function run(a) {
       // last click is still opening, and that page is the one to read (the place step waits for its own button, and looks again there)
       if (ACTIVE.includes(kind)) {
         const on = kind === 'press' ? s.on : kind === 'place' ? null : s[kind];
-        if (on) await usable(kind, loc(on), kind === 'select' ? String(valOf(val)) : '');
+        if (on) option = await usable(kind, loc(on), kind === 'select' ? formsOf(val) : [], kind === 'select' && val === '$card.exp_month' ? +valOf(val) : 0);
         const no = await takenNow();
         if (no) throw new Stop(`${no}: stopped before step ${n + 1}, nothing typed or pressed in it` + (maybe() ? '. ' + MAYBE : ''));
       }
@@ -1566,7 +1682,7 @@ async function run(a) {
           const fr = await el.evaluate(() => location.origin), top = new URL(page.url()).origin;
           cardFields.push({ step: n + 1, token: s.value, selector: clean(s[kind]), masked, ...what, frame: clean(fr), cross_origin: fr !== top });
           console.log(`  dry: ${s.value} field is ${masked ? 'masked' : 'NOT masked (a real run stops here)'}, a ${what.tag}${fr !== top ? ' in a cross-origin frame (' + clean(hostOf(fr)) + ')' : ''}`);
-          if (SECRET.test(val)) { await page.waitForTimeout(300); continue; }  // the card's own fields: nothing typed
+          if (SECRET.test(val)) { rehearse = !!maxC; await page.waitForTimeout(300); continue; }  // the card's own fields: nothing typed
         } else if (!masked) throw new Stop(`step ${n + 1}: ${clean(s[kind], card)} is not a text field the mask covers, so the card value would show: nothing typed`);
         if (coupon && !cardIn) {  // the total and the coupon, before the card is typed: when they don't fit, the buy is canceled with its card unused
           const bad = await check({ max: maxC, total: maxC, currency }); if (bad) throw new Stop(`${bad}: the card was not typed, nothing pressed`);
@@ -1574,6 +1690,11 @@ async function run(a) {
         const no = await takenNow(); if (no) throw new Stop(`${no}: stopped before step ${n + 1}, nothing typed in it` + (maybe() ? '. ' + MAYBE : ''));  // the waits above take a while
         if (!cardIn) mark({ at: new Date().toISOString(), after: 0 });
         if (!dry && !R) await watchCard(await el.elementHandle({ timeout: 30000 }));
+      }
+      // the keyboard goes to another field: the one before it is left first, held to the total
+      if (wasIn && (kind === 'fill' || kind === 'type')) {
+        const bad = await leave({ to: held || loc(s[kind]) });
+        if (bad) throw new Stop(`${bad}: stopped before step ${n + 1}, nothing typed in it` + (maybe() ? '. ' + MAYBE : ''));
       }
       if ('goto' in s) {
         if (home) home.goto = true;
@@ -1609,7 +1730,7 @@ async function run(a) {
       else if (n === submitAt) {
         const end = ': the order button was not pressed';
         if (!(await loc(s.click).evaluate(ORDERAT, ORDER.source, { timeout: 30000 }).catch(() => ''))) throw new Stop(`step ${n + 1}: ${clean(s.click)} doesn't read as an order button${end}`);
-        const read = await pin(loc(s.click)), bad = await check({ max: before, total: before, currency }), text = await pageText(page), no = wallet(text, 'no-card');
+        const read = await pin(loc(s.click), true, before), cart = await cartOf(read), bad = await check({ max: before, total: before, currency }), text = await pageText(page), no = wallet(text, 'no-card');
         if (bad) throw new Stop(`${bad} (the approved total plus the coupon)${end}`);
         if (!totals(text).length) throw new Stop(`the page has no labelled total to check against ${(before / 100).toFixed(2)}${end}`);
         if (no) throw new Stop(no);
@@ -1617,14 +1738,14 @@ async function run(a) {
         if (!(await read.kept())) throw new Stop(`the page changed to another one after its total was read${end}`);
         stay(n);
         writeFileSync(sent, JSON.stringify({ at: new Date().toISOString(), total: (before / 100).toFixed(2) }) + '\n', { mode: 0o600, flush: true }); syncDir(out);
-        try { await pressHeld(read, loc(s.click), { max: before, total: before, currency }); }
+        try { await pressHeld(read, loc(s.click), { max: before, total: before, currency, cart }); }
         catch (e) {
           if (e.late) throw new Stop(`${e.message}. An unpaid order may still have been made: look at the orders at the shop, then ` + CMD + ' buy cancel');
           if (await read.kept()) { if (e.unpressed) e.message += ': cancel the buy (' + CMD + ' buy cancel), then ask again'; throw e; }
           throw new Stop('the page changed to another one just as its order button was to be pressed. Nothing was pressed on the new page, but an unpaid order may have been made on the old one: look at the orders at the shop, then ' + CMD + ' buy cancel');
         }
       }
-      else if ('click' in s && cardIn && !dry) await pressBuy(n, loc(s.click), clean(s.click, card), '', fromCard(n));
+      else if ('click' in s && withCard()) await pressBuy(n, loc(s.click), clean(s.click, card), '', fromCard(n));
       else if ('click' in s) await loc(s.click).click();
       else if ('fill' in s) {
         if (val === '$card.number' && cardIn) {  // a fill puts it in whole: a field that takes nothing stops here, with nothing in it
@@ -1640,16 +1761,17 @@ async function run(a) {
           throw new Stop(`${no}: stopped while typing in step ${n + 1}, the rest was not typed` + (maybe() ? '. ' + MAYBE : ', nothing ordered'));
         }
       }
-      else if ('select' in s && cardIn && !dry) await pressBuy(n, loc(s.select), clean(s.select, card), '', fromCard(n), { choose: valOf(val) });
-      else if (('check' in s || 'uncheck' in s) && cardIn && !dry) await tickHeld(n, loc(s[kind]), kind === 'check', clean(s[kind], card));
-      else if ('select' in s) await loc(s.select).selectOption(valOf(val));
+      else if ('select' in s && withCard()) await pressBuy(n, loc(s.select), clean(s.select, card), '', fromCard(n), { choose: option ?? valOf(val) });
+      else if (('check' in s || 'uncheck' in s) && withCard()) await tickHeld(n, loc(s[kind]), kind === 'check', clean(s[kind], card));
+      else if ('select' in s) await loc(s.select).selectOption(option ?? valOf(val));
       else if ('check' in s) await loc(s.check).check();
       else if ('uncheck' in s) await loc(s.uncheck).uncheck();
       else if ('wallet' in s) {  // the payment page: no saved card, no balance (stops in a dry run too)
         const bad = wallet(await pageText(page), s.wallet); if (bad) throw new Stop(bad);
         console.log('  wallet: no saved card' + (balances(await pageText(page)).length ? ', balance 0' : ''));
       }
-      else if ('press' in s && cardIn && !dry && !/^(?:Shift\+)?(?:Tab|Escape)$/.test(s.press)) await pressBuy(n, s.on ? loc(s.on) : HERE, s.on ? clean(s.on, card) : 'the field with the keyboard', s.press);
+      else if ('press' in s && withCard() && !/^(?:Shift\+)?(?:Tab|Escape)$/.test(s.press)) await pressBuy(n, s.on ? loc(s.on) : HERE, s.on ? clean(s.on, card) : 'the field with the keyboard', s.press);
+      else if ('press' in s && withCard()) await leave({ act: () => s.on ? loc(s.on).press(s.press) : page.keyboard.press(s.press) }).then((bad) => { if (bad) throw new Stop(`${bad}: stopped before step ${n + 1}, nothing pressed` + (maybe() ? '. ' + MAYBE : '')); });
       else if ('press' in s) await (s.on ? loc(s.on).press(s.press) : page.keyboard.press(s.press));
       else if ('wait' in s) await page.waitForTimeout(Math.min(+s.wait || 0, 60000));
       else if ('waitFor' in s) await loc(s.waitFor).waitFor({ timeout: 30000 });
@@ -1675,7 +1797,7 @@ async function run(a) {
         // and a form that sent itself on the card's last key needs a moment to leave: pressing a button that still shows could order twice
         // and one that is greyed out or covered may be a page busy with an order it sent by its own script
         // Then the total and the rest, read on the page that gets the press: if another page came up since, all of it is done again on that one
-        const total = cents(s.total ?? max); let read, was;
+        const total = cents(s.total ?? max); let read, was, cart;
         for (let again = 0; ; again++) {
           let shows = false, on = false;
           for (let i = 0; i < 5; i++) {
@@ -1696,14 +1818,16 @@ async function run(a) {
           // (not with --shop: such a page isn't trusted to order only by its button)
           if (!R && cardIn && !cardIn.at_button && !cardIn.unsure) mark({ at_button: true });
           was = { posts, pops: popups.length, frames: new Set(await frameUrls()) };
+          cart = await cartOf(read);
           const bad = await check({ max: maxC, total, currency });
           let went = await wentOn() || !(await read.kept());
           if (!went) {
             if (bad) throw new Stop(bad + (maybe() ? '. ' + MAYBE : ': the order was not placed. If the cart came out different or higher, cancel it (' + CMD + ' buy cancel) and ask again'));
-            const saved = await savedBoxes(page), box = saved ? null : await boxedNo(), gone = await takenNow();  // the button may be on a page that opened during the wait above
+            const saved = await savedBoxes(page), box = saved ? null : await boxedNo(), gone = await takenNow(), other = await otherCart(cart);  // the button may be on a page that opened during the wait above
             went = await wentOn() || !(await read.kept());
             if (gone) throw new Stop(gone + (maybe() ? '. ' + MAYBE : ': the order was not placed'));
             if (!went && saved) throw new Stop('a save-card box is ticked' + (maybe() ? '. ' + MAYBE : ': the order was not placed') + '. A run never saves the card: untick it (an uncheck step) and run again');
+            if (!went && other) throw new Stop(OTHER + (maybe() ? '. ' + MAYBE : ': the order was not placed. Look at the cart, cancel the buy (' + CMD + ' buy cancel) and ask again'));
             if (!went && box) throw new Stop(box + (maybe() ? '. ' + MAYBE : ': the order was not placed'));
           }
           if (!went) break;
@@ -1719,7 +1843,7 @@ async function run(a) {
         pressed = true;
         if (cardIn) mark({ placed: true });
         const pops = popups.length, framesBefore = new Set((await frameUrls()).filter((u) => !ok(u)));
-        try { await pressHeld(read, loc(s.place), { max: maxC, total, currency }); }
+        try { await pressHeld(read, loc(s.place), { max: maxC, total, currency, cart }); }
         catch (e) { if (e.unpressed && e.unseen) e.undone = await takeBack(read, s, was); throw e; }
         // a bank's 3-D Secure challenge within 20 s, in the page, a frame, a new window or a redirect to another host: the person's
         // step, never the agent's
@@ -1739,6 +1863,7 @@ async function run(a) {
       if (isCard) typedAt = Date.now();
       await page.waitForTimeout(300);  // let each step reach a frame
       heldBack(n + 1); await wentOn();
+      if (rehearse && wasIn && kind !== 'place' && presses(kind, s)) { rehearsed.push(n + 1); console.log(`  dry: held to ${(maxC / 100).toFixed(2)} as with a card in, and it went through`); }
       // a box this step ticked (or a page it opened with the box pre-ticked): the next acting step must be the uncheck that clears it
       if (ticksBefore != null && (await savedBoxes(page)) > ticksBefore) { ticked = n + 1; console.log('  a save-card box is ticked now: the next acting step must untick it'); }
       else if (ticked && kind === 'uncheck' && !(await savedBoxes(page))) ticked = 0;
@@ -1801,7 +1926,7 @@ async function run(a) {
   }
   const kept = files.map((f) => { const to = join(out, basename(f)); renameSync(f, to); return to; }); wipe();
   console.log(JSON.stringify({ recording: kept[0], popups: kept.filter((f) => basename(f).startsWith('popup-')), shots: kept.filter((f) => f.endsWith('.png')),
-    frames_scanned: r.frames, ...r.reread, card_number_seen: false, contact_seen: false, stopped: code ? why : null, ...(R && !dry ? { receipt: receipt && !code ? join(out, basename(receipt)) : null, charged: code ? null : charged } : {}), ...(quote ? { quote } : {}), ...(dry ? { dry: true, card_fields: cardFields, place_check: placeCheck, survey } : {}) }));
+    frames_scanned: r.frames, ...r.reread, card_number_seen: false, contact_seen: false, stopped: code ? why : null, ...(R && !dry ? { receipt: receipt && !code ? join(out, basename(receipt)) : null, charged: code ? null : charged } : {}), ...(quote ? { quote } : {}), ...(dry ? { dry: true, card_fields: cardFields, ...(rehearse ? { held_steps: rehearsed } : {}), place_check: placeCheck, survey } : {}) }));
   if (code) die('stopped: ' + why, code);
 }
 const hostOf = (u) => { try { return new URL(u).host; } catch { return ''; } };

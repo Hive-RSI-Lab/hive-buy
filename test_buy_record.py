@@ -297,6 +297,9 @@ def live():
         assert "the click was held back" in o and "WAS pressed" in o and not (out / "after.png").exists(), o
         out, o = run("late", [{"goto": "https://checkout.test/late.html#click"}, {"place": "#place"}, {"shot": "after"}], code=5)
         assert "after the order button" in o and "52.00" in o and (out / "checkout.webm").exists(), o
+        # (and on a slow page that then takes its button away: that isn't part of the press any more, so nothing says the click was held back)
+        out, o = run("lateslow", [{"goto": "https://checkout.test/late.html#click=slow"}, {"place": "#place"}, {"shot": "after"}], code=5)
+        assert "after the order button" in o and "52.00" in o and "held back" not in o, o
         # --- with the card in, a plain click is checked like the order button: no buying around the place step ---
         out, o = run("click", [{"goto": "https://checkout.test/#higher"}, {"type": "#cc", "value": "$card.number"}, {"click": "#place"}], code=4)
         assert "nothing pressed" in o and "41.00" in o, o
@@ -575,7 +578,101 @@ def live():
     def heldclose4():
         # an order sent as the mouse came over the button, to the shop or elsewhere, done long before anyone looks; one sent, or a window opened, a little later
         for name, h in (("chsent", "&post=/order"), ("chaway", "&post=https://pay.test/order"), ("chlate", "&post=/order&after=2000"), ("chwin", "&win&after=1500")): heldPay(name, "&move=1" + h, False, "Nothing was pressed")
+    # a page that raises the total and orders as a field is left: nothing of the order goes out, and the run stops at the new total
+    def leftHeld(name, h, *then, n=0, says="160.61"):
+        l = [{"goto": page + "pay&pop&" + h}, {"wallet": "no-card"}, card, *then, {"place": "#pay"}, CONFIRM]
+        out, o = go(name, l, 4, says); assert opened(o) == n and "Order placed" not in o and "WAS pressed" not in o, (name, o); return o
+    def leftfield():
+        for i, how in enumerate(("own", "soon", "blur")): leftHeld(f"cleft{i}", "left=" + how)
+    def leftfield2():
+        for i, how in enumerate(("out", "form")): leftHeld(f"cleftb{i}", "left=" + how)
+        leftHeld("clefttab", "left=own", {"press": "Tab"})  # left by a key
+    def leftfield3():
+        # as the field after the card is left: for the button, for a field, by a click
+        zipped = {"type": "#zip", "value": "90210"}
+        leftHeld("cleftnext", "enter=none&next&left=own", zipped); leftHeld("clefttype", "enter=none&left=own", zipped); leftHeld("cleftclick", "enter=none&next&left=blur", zipped, {"click": "#pay"}, says="the click was held back")
+    def leftfield4():
+        # at the approved total it gets all of it, as before
+        out, o = go("cleftalone", [{"goto": page + "pay&pop&left=own&alone"}, {"wallet": "no-card"}, card, {"place": "#pay"}, CONFIRM], 4); assert opened(o) == 1, o
+    def leftfield5():
+        # the keyboard goes straight from one field to the next: an address sheet that closes when it is left stays open between its own two
+        # fields. And a field that is off until the one before it is left still gets typed in (type; a fill waits for it to come on by itself, as before)
+        for name, h, then in (("cleftsheet", "sheet", [{"click": "#edit"}, {"fill": "#a1", "value": "12 Example Street"}, {"fill": "#a2", "value": "90210"}]), ("cleftwake", "wake", [{"type": "#zip", "value": "90210"}])):
+            out, o = go(name, [{"goto": page + "pay&" + h}, {"wallet": "no-card"}, card, *then, {"place": "#pay"}, CONFIRM], 0)  # 0: the order went out, and the shop said so
+    def leftfield6():
+        # a line with a bigger amount that is no total, as the field is left: it orders. As the field changes, just before: the page gets no more
+        # of that moment, so a button it turns on then stays off, and the run stops with nothing ordered
+        for name, how, code in (("cleftoffer", "blur", 0), ("cleftoffer2", "change", 4)):
+            out, o = go(name, [{"goto": page + "pay&offer=" + how}, {"wallet": "no-card"}, card, {"place": "#pay"}, CONFIRM], code); assert code == 0 or "switched off" in o and "Order placed" not in o, (name, o)
     sub, tail = {"click": "#submit"}, [{"goto": page + "pay"}, card, {"place": "#pay"}, CONFIRM]
+    shelf = "https://checkout.test/cart.html#"
+    def cartPay(name, h, code, says=()):
+        # an order press on a page that lists what is ordered, where something other than the total changes. code 4: no order goes out
+        out, o = go(name, [{"goto": shelf + h}, {"wallet": "no-card"}, card, {"place": "#pay"}, CONFIRM], code, says); u = json.loads((out / "card-used.json").read_text())
+        last = json.loads((tmp / f"{name}.jsonl").read_text().splitlines()[-1]); assert code == 0 or "Order placed" not in o, (name, o)
+        return u["placed"], last["status"], o
+    OTHER = "the cart changed while the total stayed the same"
+    def cartHeld(name, h):  # the page never saw the press, so the buy isn't written down as ordered either
+        placed, status, o = cartPay(name, h, 4, (OTHER, "Nothing was pressed", "no longer written down as ordered")); assert not placed and status == "checkout started", (name, o)
+    def samecart():
+        # another item, or another size of it, at the same total, just as the button is to be pressed
+        cartHeld("scname", "do=name&move=2"); cartHeld("scsize", "do=size&move=1&lay=block"); cartHeld("scdrop", "do=drop&move=2")
+    def samecart2():
+        # another count of it, on the line, on a line of its own or in a field; and two counts that change places
+        cartHeld("scqty", "do=qty&move=2"); cartHeld("scfield", "do=qty&move=2&lay=field"); cartHeld("sctrade", "do=trade&move=2&lay=block")
+    def samecart3():
+        # the prices of two items, a line more that is free for now, and two counts in fields that change places
+        cartHeld("scprice", "do=price&move=2"); cartHeld("sctrial", "do=trial&move=1"); cartHeld("sctradef", "do=trade&move=1&lay=field")
+    def samecart4():
+        # as the mouse button goes down: the page saw part of the press, so the owner looks. And the order made without paying (run 1 of a coupon)
+        for name, h in (("scdown", "do=name&down"), ("scdownq", "do=qty&down&lay=field")):
+            placed, status, o = cartPay(name, h, 4, "changed while its order button was being pressed"); assert placed and status == "ordered, not confirmed", (name, o)
+        out, o = go("scsub", [{"goto": shelf + "submit&do=name&move=2"}, {"wallet": "no-card"}, {"expect": "60.61"}, {"click": "#submit"}, {"shot": "made"}], 4, (OTHER, "Nothing was pressed")); assert not (out / "made.png").exists(), o
+    def samecart5():
+        # what is no other cart is pressed as before: a countdown, the stock count, an offer to pay in parts, a word of the page's own, the button's words
+        for name, h in (("scclock", "clock"), ("scleft", "do=left&move=2"), ("sclater", "do=later&move=2&lay=block"), ("sctoast", "do=toast&move=2&lay=field"), ("scbusy", "do=busy&down")): cartPay(name, h, 0)
+    def samecart7():
+        # a size that reads like a clock, and a free trial with no amount on its lines
+        cartHeld("scratio", "do=ratio&move=2&lay=block"); cartHeld("scclub", "do=club&move=2")
+    def practice(name, h, *x, top="50.61", code=0):
+        # a practice run that gets to the card field (nothing is typed there), then does x
+        o = rec("run", "--dry", "--steps", steps(name, [{"goto": page + "pay&pop&" + h}, card, *x, {"place": "#pay"}]), "--out", str(tmp / name),
+                "--allow-host", "checkout.test", *(["--max-total", top] if top else []), code=code)
+        r = json.loads([l for l in o.splitlines() if l.startswith("{")][-1]); assert opened(o) == 0 and not (tmp / name / "card-used.json").exists(), o
+        return r, o
+    def dryhold():
+        # past the card field a practice run holds a box, a list, a click and a key to the total as a real run does, and they go through beside it
+        tick, pick, year = {"check": "#agree"}, {"select": "#land", "value": "CA"}, time.localtime().tm_year + 3
+        r, o = practice("dhbox", "order=box&calm", tick, {"click": "h1"}, {"press": "Tab"}, {"uncheck": "#agree"}); assert r["held_steps"] == [3, 4, 5, 6] and r["place_check"]["would_press"] is True, o
+        # the lists for the card's expiry get a made-up one, as a real run would choose it
+        r, o = practice("dhlist", "order=list&calm&exp", pick, {"select": "#mm", "value": "$card.exp_month"}, {"select": "#yyyy", "value": "$card.exp_year"}, {"expect": f"Expires 12 in {year}"})
+        assert r["held_steps"] == [3, 4, 5] and r["place_check"]["would_press"] is True, o
+    def dryhold3():
+        # the card says 1 and 2030, and the shop's lists say 01 and 30, or 1 and 2030: in a real run the month and the year are chosen either way
+        jan = tmp / "jan.json"; c = json.loads(cardf.read_text()); c["card"].update(exp_month=1, exp_year=time.localtime().tm_year + 3); jan.write_text(json.dumps(c)); jan.chmod(0o600)
+        dates = [{"select": "#mm", "value": "$card.exp_month"}, {"select": "#yyyy", "value": "$card.exp_year"}]
+        for name, h, says in (("dhshort", "exp=short", f"Expires 01 in {str(c['card']['exp_year'])[-2:]}"), ("dhlong", "exp", f"Expires 1 in {c['card']['exp_year']}")):
+            rec("run", "--steps", steps(name, [{"goto": page + "pay&" + h}, {"wallet": "no-card"}, card, *dates, {"expect": says}, {"place": "#pay"}, CONFIRM]), "--card", str(jan), "--out", str(tmp / name),
+                "--allow-host", "checkout.test", "--max-total", "50.61")
+    def dryhold2():
+        # the total goes up as the box is clicked, or as the list changes; and it is above the approved one before the step
+        for i, (h, x, says) in enumerate((("order=box&calm&fee=click", {"check": "#agree"}, "while the box was being pressed"), ("order=list&calm&fee=down", {"select": "#land", "value": "CA"}, "while the choice was being made"))):
+            r, o = practice(f"dhup{i}", h, x, code=4); assert says in r["stopped"] and r["held_steps"] == [] and "may have ordered" not in o, o
+        r, o = practice("dhlow", "order=box&calm", {"check": "#agree"}, top="40.00", code=4); assert "50.61" in r["stopped"] and "stopped before step 3, nothing pressed" in r["stopped"], o
+        # with no total to hold to, the steps are done and not held
+        r, o = practice("dhnone", "order=box&calm", {"check": "#agree"}, top=None); assert "held_steps" not in r and r["place_check"]["totals"] == ["50.61"], o
+    def dryhold4():
+        # which option is the card's month, on the lists shops use; and a list that counts from 0, where the value 01 is February
+        r = subprocess.run(["node", str(CORE / "test_month_list.mjs")], capture_output=True, text=True, timeout=200); assert r.returncode == 0 and r.stdout.strip() == "ok", r.stdout + r.stderr
+        jan = tmp / "jan0.json"; c = json.loads(cardf.read_text()); c["card"].update(exp_month=1, exp_year=time.localtime().tm_year + 3); jan.write_text(json.dumps(c)); jan.chmod(0o600)
+        rec("run", "--steps", steps("dhzero", [{"goto": page + "pay&exp=zero"}, {"wallet": "no-card"}, card, {"select": "#mm", "value": "$card.exp_month"}, {"select": "#yyyy", "value": "$card.exp_year"}, {"expect": f"Expires 00 in {c['card']['exp_year']}"},
+            {"place": "#pay"}, CONFIRM]), "--card", str(jan), "--out", str(tmp / "dhzero"), "--allow-host", "checkout.test", "--max-total", "50.61")
+        # a box that presses the order button by the page's own script: held back, and the step isn't one that went through
+        r, o = practice("dhorder", "order=box", {"check": "#agree"}, code=4); assert "held back" in r["stopped"] and r["held_steps"] == [], o
+    def samecart6():
+        # what counts as another cart, on the layouts shops use
+        r = subprocess.run(["node", str(CORE / "test_cart_lines.mjs")], capture_output=True, text=True, timeout=200)
+        assert r.returncode == 0 and r.stdout.strip() == "ok", r.stdout + r.stderr
     def coupon2():
         # --- the run that pays, after run 1 left its note in the buy's folder ---
         out, o = go("cmade3", first(), 0); assert made(out), o
@@ -1125,7 +1222,7 @@ def live():
     # and a few parts named on the command line; the part "after" is everything below live()
     from concurrent.futures import ThreadPoolExecutor
     with ThreadPoolExecutor(int(os.environ.get("BUY_TEST_JOBS") or 6)) as ex:
-        parts = (coupon, redrawn, moved, moved2, moved3, fee, fee2, menus, touch, touch2, touch3, hover, gone, enter, enter2, enter3, enter4, tick, tick2, tick3, tick4, tick5, tick6, tick7, tick8, tick9, tick10, unseen, letgo, letgo2, letgo3, letgo4, letgo5, letgo6, letgo7, letgo8, letgo9, heldclose, heldclose2, heldclose3, heldclose4, coupon2, coupon3, coupon4, coupon5, whole, totals, totals2, button, pressing, pressing2, pressing3, pressing4, mask, hosts, scans, dry, contact, session, noconf, refused, refused2, takenover, typing, reread, lastkey, lastkey2, lastkey3, deadbutton, deadbutton2, unread, tall,
+        parts = (coupon, redrawn, moved, moved2, moved3, fee, fee2, menus, touch, touch2, touch3, hover, gone, enter, enter2, enter3, enter4, tick, tick2, tick3, tick4, tick5, tick6, tick7, tick8, tick9, tick10, unseen, letgo, letgo2, letgo3, letgo4, letgo5, letgo6, letgo7, letgo8, letgo9, heldclose, heldclose2, heldclose3, heldclose4, dryhold, dryhold2, dryhold3, dryhold4, samecart, samecart2, samecart3, samecart4, samecart5, samecart6, samecart7, leftfield, leftfield2, leftfield3, leftfield4, leftfield5, leftfield6, coupon2, coupon3, coupon4, coupon5, whole, totals, totals2, button, pressing, pressing2, pressing3, pressing4, mask, hosts, scans, dry, contact, session, noconf, refused, refused2, takenover, typing, reread, lastkey, lastkey2, lastkey3, deadbutton, deadbutton2, unread, tall,
                  guards, savebox, savebox2, savebox3, cents, tds, tds2, orderpress, orderpress2, orderpress3, orderpress4, orderpress5, orderpress6, orderpress7); only = sys.argv[1:]
         assert not set(only) - {t.__name__ for t in parts}, f"parts: {' '.join(t.__name__ for t in parts)}"
         for f in [ex.submit(t) for t in parts if not only or t.__name__ in only]: f.result()

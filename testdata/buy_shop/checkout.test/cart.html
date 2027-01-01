@@ -1,0 +1,27 @@
+<!doctype html><html><head><title>Checkout</title><style>body{font:24px sans-serif;margin:30px}td{padding-right:20px}</style></head>
+<body><div id="v"></div>
+<script>
+// A payment page that lists what is ordered. lay=row: each item on one line; lay=block: its count, name, size and price on a line each;
+// lay=field: its count in a field. do=: what the page changes, the total staying at $50.61: name | size | qty | trade (the two counts swap) |
+// price (one item up, the other down) | trial (a line more, free for now) | drop (one item's line goes) | ratio (a size that reads like a clock, 1:30) | club (a free trial on lines of its own); and what is no other cart:
+// left (the stock count) | later (an offer to pay in parts) | toast (a word of the page's own) | busy (the order button's own words)
+// move=N: at the Nth mouse move over the order button: the 1st is the recorder coming over it, the 2nd its press. down: as the mouse goes down
+// on it. clock: a countdown that moves every second
+// submit: the button makes the order without paying for it, at $60.61
+const v = document.getElementById('v'), h = new URLSearchParams(location.hash.slice(1)), $ = (s) => document.querySelector(s), lay = h.get('lay') || 'row', pays = !h.has('submit');
+const item = (id, n, name, size, price) => lay === 'row' ? `<tr id="${id}"><td><span class="n">${n}</span> x</td><td><span class="name">${name}</span> <span class="size">${size}</span></td><td class="p">${price}</td></tr>`
+  : `<tr id="${id}"><td>${lay === 'field' ? `<input class="n" name="quantity_${id}" size="2" value="${n}">` : `<div class="n">${n}</div>`}<div class="name">${name}</div><div class="size">${size}</div><div class="p">${price}</div></td></tr>`;
+v.innerHTML = '<h1>Payment (test fixture)</h1><p id="clock">Cart held for 09:59</p><table>' + item('a', 2, 'Steel rod', h.get('do') === 'ratio' ? '1:30' : '10 mm', '$11.52') + item('b', 1, 'Brass tube', '8 mm', '$11.52') + '</table><p id="stock">Only 3 left in stock</p>'
+  + '<p>Merchandise Total $23.04</p>' + (pays ? '<p>Coupon NEW10 -$10.00</p>' : '') + '<p>Shipping $37.57</p>'
+  + `<p>${pays ? 'Amount due <b>$50.61' : 'Order total <b>$60.61'}</b></p><input id="cc" autocomplete="cc-number"><p>` + `<button id="${pays ? 'pay' : 'submit'}">${pays ? 'Pay $50.61' : 'Submit Order'}</button></p>`;
+const b = $('#pay, #submit'), put = (s, x) => { const e = $(s); if ('value' in e) e.value = x; else e.textContent = x; };
+b.onclick = () => { v.innerHTML = pays ? '<h1>Order placed</h1>' : '<h1>Order made, not paid</h1>'; };
+const change = () => ({ name: () => put('#a .name', 'Copper rod'), size: () => put('#a .size', '12 mm'), qty: () => put('#a .n', 3), trade: () => { put('#a .n', 1); put('#b .n', 2); },
+  price: () => { put('#a .p', '$10.52'); put('#b .p', '$12.52'); }, trial: () => { const p = document.createElement('p'); p.textContent = 'Protection plan $0.00 today'; $('table').after(p); }, drop: () => $('#b').remove(),
+  ratio: () => put('#a .size', '1:50'), club: () => { const d = document.createElement('div'); d.innerHTML = '<div>1</div><div>Club membership</div><div>Free trial</div>'; $('table').after(d); },
+  left: () => put('#stock', 'Only 2 left in stock'), later: () => $('#stock').append(' or 4 interest-free payments of $12.65'), toast: () => { const p = document.createElement('p'); p.textContent = 'Saved'; $('table').after(p); },
+  busy: () => { b.textContent = 'One moment, $50.61'; } }[h.get('do')] || (() => {}))();
+if (h.has('move')) { let n = 0; b.addEventListener('mousemove', () => { if (++n === +h.get('move')) change(); }); }
+if (h.has('down')) b.onmousedown = change;
+if (h.has('clock')) { let n = 599; setInterval(() => { n--; if ($('#clock')) put('#clock', `Cart held for 0${n / 60 | 0}:${String(n % 60).padStart(2, '0')}`); }, 1000); }
+</script></body></html>
