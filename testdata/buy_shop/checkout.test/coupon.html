@@ -10,17 +10,21 @@
 // menu=in|open: an address field whose menu opens as you type or as it is entered, and closes when it is left; the order goes on only with one picked
 // touch=first|rewritten: the page orders the moment its button is touched, before the click (each order opens a window); rewritten: it
 // writes itself anew first, which drops every listener set before. next=MS: then it goes on to another payment page after that long.
-// same: it shows no change and only draws the button again
+// same: it shows no change and only draws the button again. at=EVENT: it orders on that event instead, such as pointerup, as the button is let go
 // order=box|list|drawn: a box, or a list of countries, and ticking or choosing orders; ticked: the box starts ticked, and unticking orders.
 // drawn: a box drawn by a script, which shows its tick 300 ms after the click; shadow: the box or the list sits in a shadow root (shadow=out: the words beside
 // the box stay outside it, and a click on them ticks the box). lab=in|for: the list sits in a label that belongs to another field. Then
 // fee=down is as the mouse goes down on the box, or on the list's input; fee=click: as the box is clicked; fee=wait: the box or the list is
 // switched off, and 1.5 s after the card is typed it comes on beside the total of $160.61 (to=another one)
-// redraw=MS: the order button is drawn again every MS milliseconds
+// lab=lie: the list's label tells the page's scripts that it belongs to another list
+// redraw=MS: the order button is drawn again every MS milliseconds. restless=MS: the ZIP field is, for that long after the card is typed
 // hover=ID: that button is drawn again when the mouse comes over it, once, or with each: every time the mouse comes to it anew
 // enter=form|key|next|away: a ZIP field, and Enter orders: as the form's own submit, or from the page's own key listener. next: Enter only
 // opens the next payment page. away: the ZIP field hands
-// the keyboard to a frame that orders on Enter. fee=key: the total becomes $160.61 on the key's way down
+// the keyboard to a frame that orders on Enter. up: Enter, Arrow Down and F2 order as they are let go. fee=key: the total becomes $160.61
+// on the key's way down. field=list|open|text|range: a list, one that stands open, a text field or a slider, whose change orders. field=send: a
+// button that sends a form, which orders; busy: it then says "Please wait". field=auto: a list that sends its form on its input. raise=EVENT:
+// the total becomes $160.61 on that event there (a key: only Enter or Arrow Down). fee=touch: as the mouse goes down on the order button, one event sooner than fee=down
 const v = document.getElementById('v'), h = new URLSearchParams(location.hash.slice(1)), g = (k, d) => h.get(k) ?? d;
 const w = g('w') === 'card' ? '<p>Visa ending in 4242</p>' : g('w') === 'balance' ? '<p>Account balance: $12.50</p>' : '';
 const more = h.has('more') ? '<p id="more">' + h.get('more') + '</p>' : '';
@@ -50,7 +54,8 @@ const fee = () => { const part = document.querySelector('#more i'); if (part) pa
 if (h.has('order')) {
   const list = g('order') === 'list', s = document.createElement('p'); s.innerHTML = list ? '<select id="land"><option>Country</option><option value="CA">Canada</option></select>' : '<label id="lab"><input type="checkbox" id="agree"> I agree to the terms</label>';
   if (g('order') === 'drawn') s.innerHTML = '<span role="checkbox" id="agree" aria-checked="false">[ ] I agree to the terms</span>';
-  if (h.has('lab')) s.innerHTML = (g('lab') === 'in' ? '<label>Country <input size="3"> ' : '<input id="other" size="3"><label for="other">') + s.innerHTML + '</label>';
+  if (g('lab') === 'lie') { s.innerHTML = '<label id="lie">Country ' + s.innerHTML + '</label>'; const other = s.querySelector('select').cloneNode(true); Object.defineProperty(HTMLLabelElement.prototype, 'control', { get: () => other }); }
+  else if (h.has('lab')) s.innerHTML = (g('lab') === 'in' ? '<label>Country <input size="3"> ' : '<input id="other" size="3"><label for="other">') + s.innerHTML + '</label>';
   const pay = document.getElementById('pay'), host = document.createElement('div'); pay.before(host); (h.has('shadow') ? host.attachShadow({ mode: 'open' }) : host).append(s);
   const b = s.querySelector(list ? 'select' : 'input, span'); b.checked = h.has('ticked'); b.onchange = () => pay.click();
   if (g('shadow') === 'out') { const out = document.createElement('p'); out.id = 'words'; out.textContent = 'I agree to the terms'; out.onclick = () => b.click(); host.after(out); }
@@ -60,18 +65,32 @@ if (h.has('order')) {
 }
 if (g('fee') === 'blur') cc.onblur = fee; if (g('fee') === 'later') cc.onblur = () => setTimeout(fee, 0);
 if (g('fee') === 'down' && !h.has('order')) document.querySelector('#submit, #pay').onmousedown = fee;
+if (g('fee') === 'touch') document.querySelector('#submit, #pay').onpointerdown = fee;
 if (h.has('move')) { let n = 0; document.querySelector('#submit, #pay').addEventListener('mousemove', () => { if (++n === +h.get('move')) fee(); }); }
 if (h.has('touch')) {
-  const order = (e) => { if (e.target.matches('#submit, #pay')) { open('?new#list'); if (h.has('same')) { const b = e.target, c = b.cloneNode(true); b.replaceWith(c); } else v.innerHTML = '<h1>Order sent</h1>'; if (h.has('next')) setTimeout(() => { location.href = '?next#pay&pop'; }, +g('next')); } }, listen = () => addEventListener('pointerdown', order, true);
+  const order = (e) => { if (e.target.matches('#submit, #pay')) { open('?new#list'); if (h.has('same')) { const b = e.target, c = b.cloneNode(true); b.replaceWith(c); } else v.innerHTML = '<h1>Order sent</h1>'; if (h.has('next')) setTimeout(() => { location.href = '?next#pay&pop'; }, +g('next')); } }, listen = () => addEventListener(g('at', 'pointerdown'), order, true);
   if (g('touch') === 'first') listen(); else onload = () => { v.remove(); document.open(); document.write('<title>Checkout</title>'); document.close(); document.body.append(v); listen(); };
 }
 if (h.has('enter')) {
   const z = document.createElement('input'), pay = document.getElementById('pay'), how = g('enter'), key = (e) => { if (e.key === 'Enter' && !e.target.matches('button')) pay.click(); }; z.id = 'zip'; pay.before(z);
-  if (g('fee') === 'key') addEventListener('keydown', (e) => { if (/^(?:Enter| )$/.test(e.key)) fee(); });
+  if (g('fee') === 'key') addEventListener('keydown', (e) => { if (/^(?:Enter| |ArrowDown|F2)$/.test(e.key)) fee(); });
   if (how === 'form' || how === 'next') { const f = document.createElement('form'); f.onsubmit = (e) => { e.preventDefault(); if (how === 'next') location.href = '?next#pay'; }; v.before(f); f.append(v); }
   if (how === 'next') pay.onclick = null;
-  if (how === 'key') addEventListener('keydown', key);
+  if (how === 'key') v.addEventListener('keydown', key);  // kept when the page writes itself anew
+  if (how === 'up') addEventListener('keyup', (e) => { if (/^(?:Enter|ArrowDown|F2)$/.test(e.key)) pay.click(); });
+  if (h.has('restless')) cc.addEventListener('input', () => {  // hundreds of times a second: whoever has found it has an old one by the next step
+    if (cc.value.length < 16) return; const end = Date.now() + +h.get('restless'), c = new MessageChannel();
+    c.port1.onmessage = () => { const o = document.getElementById('zip'); o.replaceWith(o.cloneNode()); if (Date.now() < end) c.port2.postMessage(0); }; c.port2.postMessage(0);
+  });
   if (how === 'away') { const f = document.createElement('iframe'); pay.after(f); f.contentDocument.body.innerHTML = '<input>'; f.contentWindow.addEventListener('keydown', key); z.onfocus = () => { f.contentWindow.focus(); f.contentDocument.querySelector('input').focus(); }; }
+}
+if (h.has('field')) {
+  const how = g('field'), f = document.createElement('form'), pay = document.getElementById('pay'), opts = '<option>Country</option><option value="CA" id="ca">Canada</option>'; f.onsubmit = (e) => { e.preventDefault(); pay.click(); };
+  f.innerHTML = { list: `<select id="odd">${opts}</select>`, auto: `<select id="odd">${opts}</select>`, open: `<select id="odd" size="3">${opts}</select>`, text: '<input id="odd">', range: '<input id="odd" type="range" value="0">', send: '<button id="odd">Pay $50.61</button>' }[how];
+  pay.before(f); const o = f.firstChild;
+  if (h.has('raise')) o.addEventListener(g('raise'), (e) => { if (!e.key || /^(?:Enter|ArrowDown)$/.test(e.key)) fee(); });
+  if (h.has('busy')) o.addEventListener('click', () => { o.textContent = 'Please wait'; });
+  if (how === 'auto') o.addEventListener('input', () => f.requestSubmit()); else if (how !== 'send') o.onchange = () => pay.click();
 }
 if (h.has('redraw')) setInterval(() => { const b = document.querySelector('#submit, #pay'); if (b) { const c = b.cloneNode(true); c.onclick = b.onclick; b.replaceWith(c); } }, +h.get('redraw'));
 if (h.has('hover')) {
