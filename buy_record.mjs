@@ -580,7 +580,7 @@ export function monthOption(opts, m, lang) {
     const named = words(o.label).flatMap((w) => [...(names.get(w) || [])]);
     return named.length ? named : nums.length ? [+nums[0]] : null;
   };
-  const is = (o, n) => /^\d{1,2}$/.test(o.value.trim()) && +o.value === n, from0 = opts.some((o) => is(o, 0)) && !opts.some((o) => is(o, 12));
+  const is = (o, n) => /^\d{1,2}$/.test(o.value.trim()) && +o.value === n, from0 = !opts.some((o) => is(o, 12));
   const said = opts.filter((o) => { const s = shows(o); return s?.length && s.every((k) => k === m); });
   const o = said.find((x) => is(x, m)) || said[0] || (from0 ? null : opts.find((x) => is(x, m) && !shows(x)));
   return o ? { value: o.value, label: o.label } : null;
@@ -910,7 +910,7 @@ const FIRST = (e, key) => {
   g.put(); window.addEventListener(key, () => { g.there = true; });
 };
 const GATE = (e, [key, money, max, how, exact]) => {
-  const keyed = how === 'key', choose = how === 'choose', leaving = how === 'leave', list = choose ? (e.matches('select') ? e : e.closest('label')?.control || e) : null;  // the list that selectOption takes
+  const keyed = how === 'key', choose = how === 'choose', leaving = how === 'leave', list = () => g.btn.matches('select') ? g.btn : g.btn.closest('label')?.control || g.btn;  // the list that selectOption takes
   const figures = () => {
     const out = [], go = (w) => { try { out.push(...((w.document.body && w.document.body.innerText) || '').match(new RegExp(money, 'g')) || []); } catch {} for (let i = 0; i < w.length; i++) go(w[i]); };
     go(window.top); return out.join('|');
@@ -950,16 +950,21 @@ const GATE = (e, [key, money, max, how, exact]) => {
     // that was pressed, and the browser says it was left. Only what the page does in that same moment still is
     if (left && g.through && performance.now() - g.through > 50) return;
     const told = ev.type === 'input' || ev.type === 'change', at = ev.composedPath()[0];
-    if (choose && !left && !own && (told ? at !== list : ev.type !== 'submit')) return;
+    if (choose && !left && !own && (told ? at !== list() : ev.type !== 'submit')) return;
     const down = !leaving && !own && ev.currentTarget === window && ev.type === (choose ? 'input' : keyed ? 'keydown' : 'pointerdown');
-    if (down) g.held = (keyed && g.held) || figures() !== g.was || performance.now() - g.at > 3000 || other();  // (Control, then Enter: held from the first one on)
+    // a button the page drew again in the last moment: the press would land on the new one, so the page gets none of it and the run finds that
+    // one first (missed). And a button that got the press gets no second one: the browser's driver presses again when something came over it
+    if (down) g.missed = !g.btn.isConnected;
+    if (down) g.again = !keyed && !choose && g.hit; if (down && ev.composedPath().includes(g.btn)) g.hit = true;
+    if (down) g.held = (keyed && g.held) || g.missed || g.again || figures() !== g.was || performance.now() - g.at > 3000 || other();  // (Control, then Enter: held from the first one on)
     if (down && !(g.held && g.first)) { g.seen = true; g.say(); }
     if (!down && !g.held && !g.late) g.late = exact && !left && !own && ev.type !== 'submit' ? figures() !== g.was || other() : figures() !== g.was && over(lines(), [...g.lines], max);
+    if (left && g.through && g.late) g.gone = true;  // the click was through by then: it may have ordered
     if (g.held || g.late) { ev.preventDefault(); ev.stopImmediatePropagation(); }
     else if (ev.isTrusted && ev.type === (keyed ? 'keyup' : 'click') || choose && ev.type === 'change') g.through = performance.now();
   };
   g.put();
-  Object.assign(g, { on: true, through: 0, held: false, late: false, seen: false, at: performance.now(), was: figures(), lines: lines(), carts: carts() });
+  Object.assign(g, { on: true, btn: e, through: 0, held: false, missed: false, hit: false, again: false, gone: false, late: false, seen: false, at: performance.now(), was: figures(), lines: lines(), carts: carts() });
   return g.first;
 };
 
@@ -1244,7 +1249,7 @@ async function run(a) {
   // (begun: the number's first digit is in, and its last can be worked out from the others; typed: the whole number is, and a page's
   // script can order on its last digit without going anywhere)
   const maybe = () => !!cardIn && (cardIn.after > 0 || !!cardIn.begun || !!cardIn.typed) && !cardIn.at_button;
-  const PRESSED = 'This step pressed nothing, but something was pressed after the card was typed, and that may have ordered it: the owner looks at the shop';
+  const PRESSED = 'Something was pressed after the card was typed, and that may have ordered it: the owner looks at the shop';
   const TYPING = 'The card number was being typed, and a page can order without its button: the owner looks at the shop';
   let MAYBE = R ? TYPING : PRESSED;
   // A page can also go on by itself once the whole card number is in: a form that sends itself on its last key. So from the first card
@@ -1335,10 +1340,6 @@ async function run(a) {
   // presses that page's own button, never one of a page that comes up meanwhile, and only beside the total that opts asks for: the page
   // holds back a press whose amounts are no longer the ones just read, and then the total is read again. A button the page has drawn again
   // is found again, for up to 30 s: a page may draw it many times a second
-  const restless = async (l) => {  // true too when it is gone or its page is: the next look says so
-    const b = await l.elementHandle({ timeout: 5000 }).catch(() => null);
-    return !b || b.evaluate((e) => new Promise((done) => { const t = performance.now(), i = setInterval(() => { const gone = !e.isConnected; if (gone || performance.now() - t > 1500) { clearInterval(i); done(gone); } }, 10); })).catch(() => true);
-  };
   // what the page of that order button lists as ordered (CART), frame by frame, and whether it has become another cart since
   const OTHER = 'the cart changed while the total stayed the same';
   const cartOf = async (read) => {
@@ -1349,7 +1350,7 @@ async function run(a) {
   };
   const otherCart = async (was) => (await Promise.all([...was].map(([f, c]) => !c || f.evaluate(([k, x]) => { const g = window[k]; return !g || !g.cart || g.other(x, g.cart()); }, [gateKey, c]).catch(() => true)))).includes(true);
   const pressHeld = async (read, l, opts) => {
-    const open = () => read.btn.evaluate((e, k) => { const g = window[k]; if (g) g.on = false; return g ? { held: g.held, late: g.late, seen: g.seen } : {}; }, gateKey).catch(() => ({})).then((r) => { if (r.seen) touched = true; return r; });
+    const open = () => read.btn.evaluate((e, k) => { const g = window[k]; if (g) g.on = false; return g ? { held: g.held, missed: g.missed, again: g.again, late: g.late, seen: g.seen, gone: g.gone } : {}; }, gateKey).catch(() => ({})).then((r) => { if (r.seen) touched = true; return r; });
     const choose = opts.choose != null, tick = opts.tick != null, made = choose ? 'made' : 'pressed';
     const the = opts.key ? 'the key' : choose ? 'the choice' : tick ? 'the box' : 'the order button', it = the === 'the order button' ? 'its order button' : the;
     const on = opts.key ? 'the field' : choose ? 'the list' : the;
@@ -1370,21 +1371,25 @@ async function run(a) {
         // found first, then the old button's page and frame looked at: a page that comes up in between is seen before its button is taken
         const again = await l.elementHandle({ timeout: 5000 }).catch((e) => { throw touched ? late(`${on} was gone${SAW}`) : e; }); if (!(await read.kept())) throw lost;
         read.btn = again; lost = null;
+        await again.evaluate((e, k) => { const g = window[k]; if (g) { g.btn = e; if (g.mine) g.mine = e; } }, gateKey);  // the page's guard looks after the new one from here
       }
       // a box drawn again, or on a page that came up, may be as wanted by now: a click would turn it back
       if (tick && await read.btn.isChecked().catch(() => null) === opts.tick) { await open(); return; }
       sent++;
       try { await (opts.key ? read.btn.press(opts.key) : choose ? read.btn.selectOption(opts.choose) : read.btn.click()); }
       catch (e) {
-        if (!first) touched = true;  // the page may have seen it before anything here did
-        if (Date.now() > end || !/not attached/i.test(e.message)) { await open(); throw touched && await read.kept() ? late(`${the} could not be ${made} to the end (${e.message.split('\n')[0]})${SAW}`) : e; }
-        // drawn again after a touch: a button that is also drawn again with nobody touching it is pressed again. One that then stays may
-        // have been drawn again because the page took the touch as an order, and a second press could order twice
-        if (touched && await read.kept() && !(await restless(l))) throw late(`the page drew ${on === 'the order button' ? it : on} again as ${opts.key || choose ? the : 'it'} was being ${made}${SAW}`);
+        await open(); if (!first) touched = true;  // (the page may have seen it before anything here did)
+        if (Date.now() > end || !/not attached/i.test(e.message)) throw touched && await read.kept() ? late(`${the} could not be ${made} to the end (${e.message.split('\n')[0]})${SAW}`) : e;
+        // drawn again after the page saw the touch: it may have taken that as an order, and a second press could order twice. A page that draws
+        // its button again all by itself doesn't get that far: a touch that would land on the new one is held back before the page sees it
+        if (touched && await read.kept()) throw late(`the page drew ${on === 'the order button' ? it : on} again as ${opts.key || choose ? the : 'it'} was being ${made}${SAW}`);
         lost = e; continue;
       }
       const r = await open();
+      if (r.late && r.gone) throw late(`the amounts on the page changed just as ${it} had been ${made}, so that may have gone out at another total`);
       if (r.late) throw late(`the amounts on the page changed while ${it} was being ${made}, so the ${opts.key || choose ? 'rest of it' : 'click'} was held back`);
+      if (r.held && r.missed && touched) throw late(`the page drew ${on === 'the order button' ? it : on} again as ${opts.key || choose ? the : 'it'} was being ${made}${SAW}`);
+      if (r.held && r.again && touched) throw late(`something came over ${on === 'the order button' ? it : on} as it was being ${made}, so it was not ${made} a second time${SAW}`);
       if (r.held && touched) throw late(`the amounts on the page changed just as ${it} was to be ${made}, so ${choose ? 'it' : 'the press'} was held back${SAW}`);
       if ((opts.key || choose) && !r.held) {  // keys go to whatever has the keyboard by then: the page whose total was read must have got it
         for (let i = 0; i < 20 && !touched; i++) await page.waitForTimeout(50);
@@ -1392,7 +1397,7 @@ async function run(a) {
       }
       if (!r.held) return;
       if (!r.seen) back++;
-      if (Date.now() > end) throw none('the amounts on the page kept changing for 30 s');
+      if (Date.now() > end) throw none(r.missed ? `the page kept drawing ${on === 'the order button' ? it : on} again for 30 s` : 'the amounts on the page kept changing for 30 s');
     }
   };
   // a click or a key with the card in: it may be the press that buys, so it is held to the total like the order button's. l is what is
