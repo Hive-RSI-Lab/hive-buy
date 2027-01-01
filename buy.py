@@ -94,7 +94,8 @@ def forbidden(a):
     return a.startswith("-") and (n in FORBIDDEN_N or n == "y" or (n != "requestapproval" and ("approv" in n or "polic" in n or "recurr" in n)))
 OPEN = {"created", "pending_approval", "requires_action"}
 # The states this file adds to Link's own. ASKING: written before Link is asked, so an ask that reached it always has a line here.
-# STARTED: the checkout is running (it holds the buy's lock). ORDERED: written just before the order button is pressed. CHECK: the
+# STARTED: the checkout is running (it holds the buy's lock). ORDERED: written just before the order button is pressed; the recorder goes back
+# to STARTED when it held that press back and the page saw none of it (ev held). CHECK: the
 # button was pressed and nobody knows how it ended; only the owner closes that (buy checked).
 ASKING, STARTED, ORDERED, CHECK = "asking", "checkout started", "ordered, not confirmed", "check the order"
 APPROVED_ONCE = {"approved", STARTED, ORDERED, CHECK}
