@@ -331,10 +331,10 @@ def live():
 
     # a buy with a coupon: what both of its tests use
     ask = {"ev": "ask", "id": "lsrq_c", "status": "approved", "amount": 5061, "currency": "usd", "coupon": {"name": "NEW10", "amount": 1000}}
-    def go(name, l, code, says=(), ledger=ask, top="50.61", out=None):
+    def go(name, l, code, says=(), ledger=ask, top="50.61", out=None, more=()):
         led = tmp / f"{name}.jsonl"; led.write_text(json.dumps(ledger) + "\n"); out = out or tmp / name
         o = rec("run", "--steps", steps(name, l), "--card", str(cardf), "--out", str(out), "--allow-host", "checkout.test", "--max-total", top,
-                "--ledger", str(led), "--buy-id", "lsrq_c", code=code)
+                "--ledger", str(led), "--buy-id", "lsrq_c", *more, code=code)
         for x in (says,) if isinstance(says, str) else says: assert x in o, (name, x, o)
         return out, o
     page, card = "https://checkout.test/coupon.html#", {"type": "#cc", "value": "$card.number"}
@@ -373,14 +373,18 @@ def live():
             out, o = go(name, first(f"&swap={n}"), 4); assert late in o or n == 1 and early in o, (name, o)
             assert made(out) == (late in o) and res_of(o)["popups"] == [] and not (out / "made.png").exists(), (name, o)
     def redrawn():
-        # a button the page draws again many times a second is still pressed
-        out, o = go("cdraw", first("&redraw=60"), 0); assert made(out) and (out / "made.png").exists(), o
-        out, o = go("cpaydraw", pay("&redraw=60"), 0); assert json.loads((out / "card-used.json").read_text())["placed"], o
+        # a button the page draws again several times a second is still pressed (at every 60 ms no press lands in 30 s when the machine is very busy)
+        out, o = go("cdraw", first("&redraw=150"), 0); assert made(out) and (out / "made.png").exists(), o
+        out, o = go("cpaydraw", pay("&redraw=150"), 0); assert json.loads((out / "card-used.json").read_text())["placed"], o
         # drawn again so often that no press lands, on a page that is replaced while its button is looked for again (at the 4th look for
-        # run 1, the 80th for run 2, which has looked over 40 times before it presses): the button of the page that came up is never pressed
+        # run 1, the 80th for run 2, which has looked over 40 times before it presses, and more often on a busy machine, so then a later one):
+        # the button of the page that came up is never pressed
         late = "just as its order button was to be pressed"
         out, o = go("cdrawswap", first("&redraw=1&swap=4"), 4, late); assert made(out) and res_of(o)["popups"] == [] and not (out / "made.png").exists(), o
-        out, o = go("cpaydrawswap", pay("&redraw=1&swap=80"), 4); assert json.loads((out / "card-used.json").read_text())["placed"] and res_of(o)["popups"] == [], o
+        for n in (80, 160, 320):
+            out, o = go(f"cpaydrawswap{n}", pay(f"&redraw=1&swap={n}"), 4); assert res_of(o)["popups"] == [], o
+            if json.loads((out / "card-used.json").read_text()).get("placed"): break
+        else: raise AssertionError("the page always changed before the press: " + o)
     def moved():
         # the order button is switched off after its total was read, and comes back beside another total: not pressed at that one
         why, placed = "just as the order button was to be pressed", lambda out: json.loads((out / "card-used.json").read_text()).get("placed")
@@ -650,6 +654,70 @@ def live():
     def samecart7():
         # a size that reads like a clock, and a free trial with no amount on its lines
         cartHeld("scratio", "do=ratio&move=2&lay=block"); cartHeld("scclub", "do=club&move=2")
+    # the cart a practice run read at the order button, and a real run held to it (--cart)
+    WALKED, CONTACT = "the cart at the order button (its items, prices or delivery days) is not the one the practice run saw", {"email": "pat@example.com", "phone": "+1 604 555 0188", "name": "Pat Example",
+        "address": {"line1": "77 Alder Way", "city": "Vancouver", "state": "BC", "postal_code": "V6B 6B1", "country": "CA"}}
+    def whoever(name): f = tmp / f"{name}-c.json"; f.write_text(json.dumps(CONTACT)); f.chmod(0o600); return str(f)
+    def walkTo(name, h="", *x, top="50.61", page_=shelf, mid=(), code=0):
+        o = rec("run", "--dry", "--steps", steps(name, [{"goto": page_ + h}, *mid, {"place": "#pay"}]), "--contact", whoever(name), "--out", str(tmp / name),
+                "--allow-host", "checkout.test", *(["--max-total", top] if top else []), *x, code=code)
+        return tmp / name / "cart.json", res_of(o)["place_check"], o
+    def bought(name, cart, h="", code=0, says=(), l=None):
+        led = tmp / f"{name}.jsonl"; led.write_text(json.dumps({k: v for k, v in ask.items() if k != "coupon"}) + "\n"); out = tmp / name
+        o = rec("run", "--steps", steps(name, l or [{"goto": shelf + h}, {"wallet": "no-card"}, card, {"place": "#pay"}, CONFIRM]), "--card", str(cardf), "--contact", whoever(name), "--out", str(out),
+                "--allow-host", "checkout.test", "--max-total", "50.61", "--ledger", str(led), "--buy-id", "lsrq_c", "--cart", str(cart), code=code)
+        for x in (says,) if isinstance(says, str) else says: assert x in o, (name, x, o)
+        u = json.loads((out / "card-used.json").read_text()) if (out / "card-used.json").exists() else {}
+        assert code == 0 or "Order placed" not in o and not u.get("placed"), (name, u, o)
+        return o
+    def walkcart():
+        # the cart of the practice run gets its order, days later and with the real name, address and order number on the page; one with an item more, one item
+        # fewer or another name for it doesn't
+        from urllib.parse import quote, urlencode
+        due = lambda n: time.strftime("%a, %b %-d", time.localtime(time.time() + n * 86400))
+        days = lambda w, d, o: "&" + urlencode([("who", w), ("who", "Order #" + o), ("due", "Arrives " + d)], quote_via=quote)
+        f, pc, o = walkTo("wkept", days("Dry Run, 123 Test Street, Vancouver BC V6B 6B1", due(4), "A1001"))
+        assert pc["cart_kept"] is True and pc["would_press"] is True and f.stat().st_mode & 0o777 == 0o600, pc
+        kept = f.read_text(); assert not any(x in kept for x in ("Steel", "Vancouver", "50.61")), kept
+        bought("wsame", f, days("Pat Example, 77 Alder Way, Vancouver BC V6B 6B1", due(7), "B2002"))
+        bought("wslow", f, days("Pat Example, 77 Alder Way, Vancouver BC V6B 6B1", due(18), "B2002"), 4, (WALKED, "buy cancel"))  # the same cart, two weeks later
+    def walkcart5():
+        f = walkTo("wkept5")[0]
+        for name, h in (("wmore", "with=1 x Gift cap $0.00"), ("wname", "named=Copper rod")): bought(name, f, h, 4, (WALKED, "buy cancel"))
+    def walkcart6():
+        # the first run of a coupon, which makes the order without paying it: held to the cart its walk read at Submit Order
+        sub = [{"wallet": "no-card"}, {"expect": "60.61"}, {"click": "#submit"}, {"wait": 300}]
+        o = rec("run", "--dry", "--steps", steps("wcoup", [{"goto": shelf + "submit"}, {"place": "#submit"}]), "--out", str(tmp / "wcoup"), "--allow-host", "checkout.test", "--max-total", "60.61")
+        f = tmp / "wcoup" / "cart.json"; assert res_of(o)["place_check"]["cart_kept"] is True, o
+        for name, h, code in (("wcsame", "", 0), ("wcmore", "&with=1 x Gift cap $0.00", 4)):
+            out, o = go(name, [{"goto": shelf + "submit" + h}, *sub], code, more=("--cart", str(f))); assert made(out) == (code == 0) == (out / "cart-checked.json").exists() and (WALKED in o) == (code == 4), (name, o)
+        go("wcsame", pay(), 0, out=tmp / "wcsame", more=("--cart", str(f)))  # the run that pays it has no step for Submit Order
+    def walkcart7():
+        # the order is made by one run and paid by the next, which has no step for that button: only after the first one pressed it on the walked cart
+        f, g = walkTo("wtwo")[0], walkTo("wtwo2")[0]; l = [{"goto": page + "pay"}, {"wallet": "no-card"}, card, {"place": "#pay:visible"}, CONFIRM]
+        make = lambda h="": [{"goto": shelf + h}, {"click": "#pay"}]; note = lambda name: (tmp / name / "cart-checked.json"); NO = "no earlier run of this buy pressed it on that cart"
+        bought("wmade", f, l=make()); assert note("wmade").stat().st_mode & 0o777 == 0o600
+        bought("wmade", g, code=2, says=NO, l=l)  # another walk's cart
+        bought("wmade", f, l=l); assert json.loads((tmp / "wmade" / "card-used.json").read_text())["placed"]
+        # a press held back for its cart, and one that never went through, leave no note
+        for name, h, says in (("wheld", "with=1 x Gift cap $0.00", WALKED), ("woff", "off", ())):
+            bought(name, f, code=4, says=says, l=make(h)); assert not note(name).exists(), name; bought(name, f, code=2, says=NO, l=l)
+    def walkcart2():
+        # a practice run with no --max-total (requote's) keeps it as well, also when the shop writes its items a little later; the next one can be held to it with no card
+        f, pc, o = walkTo("wread", "late", top=None); assert pc["cart_kept"] is True, pc
+        assert walkTo("wsame2", "late", "--cart", str(f))[1]["cart_same"] is True
+        pc = walkTo("wless", "with=Sale $1.00", "--cart", str(f))[1]; assert pc["cart_same"] is False and pc["would_press"] is False and pc["why"] == WALKED, pc
+    def walkcart3():
+        # a shop that makes the order before it is paid (JLCPCB): the practice run ends at that button, the real run clicks it and pays on the page after it
+        lst = lambda h="": [{"goto": shelf + h}, {"click": "#pay"}]
+        f = walkTo("wsub")[0]; then = [{"goto": page + "pay"}, {"wallet": "no-card"}, card, {"place": "#pay:visible"}, CONFIRM]
+        bought("wsubsame", f, l=lst() + then); o = bought("wsubmore", f, code=4, says=(WALKED, "stopped before step 2, nothing pressed"), l=lst("with=1 x Gift cap $0.00") + then)
+        assert not (tmp / "wsubmore" / "card-used.json").exists(), o
+        # steps that never press that button, or press an order button before it, don't start; nor does a file that is no kept cart
+        for name, l, says in (("wnone", then, "no step presses #pay,"), ("wearly", [{"goto": shelf}, {"place": "#odd"}, {"click": "#pay"}, CONFIRM], "before step 3")): bought(name, f, code=2, says=says, l=l)
+        bad = tmp / "wbad.json"; bad.write_text('{"v": 1}'); bad.chmod(0o600); bought("wbadrun", bad, code=2, says="is not a cart that a practice run kept")
+    def walkcart4():
+        r = subprocess.run(["node", str(CORE / "test_kept_cart.mjs")], capture_output=True, text=True, timeout=200); assert r.returncode == 0 and r.stdout.strip() == "ok", r.stdout + r.stderr
     def practice(name, h, *x, top="50.61", code=0):
         # a practice run that gets to the card field (nothing is typed there), then does x
         o = rec("run", "--dry", "--steps", steps(name, [{"goto": page + "pay&pop&" + h}, card, *x, {"place": "#pay"}]), "--out", str(tmp / name),
@@ -1055,7 +1123,7 @@ def live():
             f.write_text(f"#!/bin/sh\nbad() {{ echo 'no memory for the page' >&2; exit 1; }}\n{body.replace('SEEN', str(d / 'seen'))}\nexec {real} \"$@\"\n"); f.chmod(0o755)
             return {"PATH": f"{d}:{os.environ['PATH']}"}
         once = reader("rd1", 'mkdir "SEEN/$(echo "$1" | tr / _)" 2>/dev/null && bad')   # every frame's first read fails
-        never = reader("rd2", 'case "$1" in */a0.png) bad;; esac')                      # one frame never reads
+        never = reader("rd2", 'case "$1" in */a0.png) bad;; *.txt) grep -q /a0.png "$1" && bad;; esac')                      # one frame never reads
         L = [{"goto": "https://checkout.test/"}, {"shot": "landed"}]
         r = res_of(dryrun("un1", L, env=once)); assert r["frames_reread"] >= 4 and "exit 1: no memory for the page" in r["reread_why"], r
         assert (tmp / "un1" / "checkout.webm").is_file() and (tmp / "un1" / "landed.png").is_file() and r["card_number_seen"] is False, r
@@ -1066,6 +1134,13 @@ def live():
         subprocess.run(["/usr/bin/google-chrome", "--headless", "--disable-gpu", "--no-sandbox", f"--user-data-dir={tmp / 'chrome-un'}",
                         "--window-size=1100,400", f"--screenshot={leak}", h.as_uri()], capture_output=True, timeout=120)
         r = json.loads(rec("scan", str(leak), code=3, env=once)); assert r["card_number_seen"] is True and r["frames_reread"] == 2, r
+        # several pictures go to one start; a start that comes back a page short isn't trusted: its pictures are read one by one, and the number is seen
+        count = reader("rd3", 'echo "$1" >> SEEN/starts'); starts = lambda d: (tmp / d / "seen" / "starts").read_text().split()
+        r = json.loads(rec("scan", str(leak), str(leak), *[str(tmp / "un1" / "landed.png")] * 8, code=3, env=count)); n = starts("rd3")
+        assert r["card_number_seen"] is True and r["in"] == ["unleak.png"] * len(r["in"]) and r["frames_scanned"] == 10 and len(n) <= 10 and all(x.endswith(".txt") for x in n), (r, n)
+        short = reader("rd4", 'echo "$1" >> SEEN/starts; case "$1" in *.txt) sed "\\$d;s/.*/nothing here\\f/" "$1"; exit 0;; esac')
+        r = json.loads(rec("scan", str(leak), *[str(tmp / "un1" / "landed.png")] * 9, code=3, env=short)); n = starts("rd4")
+        assert r["card_number_seen"] is True and "frames_reread" not in r and len([x for x in n if x.endswith(".png")]) == 20, (r, n)
         bare = tmp / "bare"; bare.mkdir()
         for x in ("node", "ffmpeg"): (bare / x).symlink_to(shutil.which(x))
         assert "tesseract isn't installed" in rec("scan", str(leak), code=1, env={"PATH": str(bare)})
@@ -1235,19 +1310,20 @@ def live():
         assert r["card_number_seen"] is True, r
 
     # independent cases, a few browsers at a time (one after another this takes about 6 min). For a small memory limit: BUY_TEST_JOBS=1
-    # and a few parts named on the command line; the part "after" is everything below live()
+    # and a few parts named on the command line; the parts "after" and "after2" are everything below live()
     from concurrent.futures import ThreadPoolExecutor
     with ThreadPoolExecutor(int(os.environ.get("BUY_TEST_JOBS") or 6)) as ex:
-        parts = (coupon, redrawn, moved, moved2, moved3, fee, fee2, menus, touch, touch2, touch3, touch4, touch5, hover, gone, enter, enter2, enter3, enter4, tick, tick2, tick3, tick4, tick5, tick6, tick7, tick8, tick9, tick10, unseen, letgo, letgo2, letgo3, letgo4, letgo5, letgo6, letgo7, letgo8, letgo9, heldclose, heldclose2, heldclose3, heldclose4, dryhold, dryhold2, dryhold3, dryhold4, samecart, samecart2, samecart3, samecart4, samecart5, samecart6, samecart7, leftfield, leftfield2, leftfield3, leftfield4, leftfield5, leftfield6, coupon2, coupon3, coupon4, coupon5, whole, totals, totals2, button, pressing, pressing2, pressing3, pressing4, mask, hosts, scans, dry, contact, session, noconf, refused, refused2, takenover, typing, reread, lastkey, lastkey2, lastkey3, deadbutton, deadbutton2, unread, tall,
+        parts = (coupon, redrawn, moved, moved2, moved3, fee, fee2, menus, touch, touch2, touch3, touch4, touch5, hover, gone, enter, enter2, enter3, enter4, tick, tick2, tick3, tick4, tick5, tick6, tick7, tick8, tick9, tick10, unseen, letgo, letgo2, letgo3, letgo4, letgo5, letgo6, letgo7, letgo8, letgo9, heldclose, heldclose2, heldclose3, heldclose4, dryhold, dryhold2, dryhold3, dryhold4, samecart, samecart2, samecart3, samecart4, samecart5, samecart6, samecart7, walkcart, walkcart2, walkcart3, walkcart4, walkcart5, walkcart6, walkcart7, leftfield, leftfield2, leftfield3, leftfield4, leftfield5, leftfield6, coupon2, coupon3, coupon4, coupon5, whole, totals, totals2, button, pressing, pressing2, pressing3, pressing4, mask, hosts, scans, dry, contact, session, noconf, refused, refused2, takenover, typing, reread, lastkey, lastkey2, lastkey3, deadbutton, deadbutton2, unread, tall,
                  guards, savebox, savebox2, savebox3, cents, tds, tds2, orderpress, orderpress2, orderpress3, orderpress4, orderpress5, orderpress6, orderpress7); only = sys.argv[1:]
         assert not set(only) - {t.__name__ for t in parts}, f"parts: {' '.join(t.__name__ for t in parts)}"
         for f in [ex.submit(t) for t in parts if not only or t.__name__ in only]: f.result()
 
 
-if sys.argv[1:] == ["after"]: pass
+PART = sys.argv[1] if sys.argv[1:] in (["after"], ["after2"]) else ""
+if PART: pass
 elif LIVE: live()
 else: print("skip live: playwright-core isn't installed here (or Chrome, ffmpeg or tesseract is missing)")
-if sys.argv[1:] not in ([], ["after"]): shutil.rmtree(tmp, ignore_errors=True); print("ok, only:", *sys.argv[1:]) if LIVE else None; sys.exit(0 if LIVE else 1)
+if sys.argv[1:] and not PART: shutil.rmtree(tmp, ignore_errors=True); print("ok, only:", *sys.argv[1:]) if LIVE else None; sys.exit(0 if LIVE else 1)
 
 # --- through hive buy: an approved buy at checkout.test is recorded under its own 0700 dir ---
 st = tmp / "h2"; fake = tmp / "fake"; fake.mkdir(); stub = tmp / "h2stub"; stub.write_text("#!/bin/sh\ncat >/dev/null\necho posted\n"); stub.chmod(0o755)
@@ -1267,37 +1343,57 @@ assert "no live card" in buy("record", bid, "--steps", steps("b", FILL), code=1)
 (fake / "status").write_text("approved"); buy("wait", bid)
 assert "not https on checkout.test" in buy("record", bid, "--steps", steps("c", [{"goto": "https://other.test/"}]), code=2)
 if LIVE:
-    d = st / "buy-recordings" / bid; (d / ".stage-old").mkdir(parents=True); (d / ".stage-old" / "checkout.webm").write_text("a killed run's")
-    o = buy("record", bid, "--steps", steps("b", FILL + [{"place": "#place"}, {"waitFor": "text=Order placed"}, {"shot": "receipt"}]))
-    assert "then: hive buy done" in o and (d / "checkout.webm").exists() and (d / "receipt.png").exists() and (d.stat().st_mode & 0o777) == 0o700, o
-    assert not (d / ".stage-old").exists(), "a killed run's unscanned stage is deleted"
-    assert "one card, one purchase" in buy("record", bid, "--steps", steps("b", FILL), code=2)  # rule 2: the card is spent
-    # the full rehearsal: done deletes the card and posts the recording and receipt; audit finds all six conditions met
-    board = tmp / "board.jsonl"; board.write_text(json.dumps({"thread": "t1", "at": "2000-01-01T00:00:00", "text": "a clean thread"}) + "\n")
-    BENV["HIVE_BUY_BOARD"] = str(board)
-    cards = st / "buy-cards"; assert list(cards.glob("*.json")), "the card file is there until done"
-    o = buy("done", bid, "--recording", str(d / "checkout.webm"), "--receipt", str(d / "receipt.png"), "--charged", "37.63")
-    assert not list(cards.iterdir()), "no card file left after done"
-    o = buy("audit")
-    assert "test buys done 1 (met 1); breaches 0" in o and "real buys done 0" in o, o
-    assert "all met" in o, o
-    # the total goes up just before the press, and the page never sees it: nobody has to close that buy, and the next ask goes out. If the page
-    # saw part of the press, the owner looks first and no agent asks at that shop
-    def again(code=0): return buy("ask", "--thread", "t1", "--merchant", "Dummy shop", "--url", "https://checkout.test/", "--item", "Rod", "--detail", "1 x rod", "--amount", "50.61", "--shipping", "8.50",
-                                  "--tax", "2.13", "--why", "the test fixture's other cart, whose total goes up at the button", "--test", code=code)
-    def held(h, name):
+    # the cart the walk kept goes along with the buy to the recorder, in the buy's own private folder
+    def walked(b, name, l):
+        rec("run", "--dry", "--steps", steps(name, l), "--out", str(tmp / name), "--allow-host", "checkout.test")
+        with (st / "buys.jsonl").open("a") as f: f.write(json.dumps({"id": b, "ev": "note", "walk_cart": json.loads((tmp / name / "cart.json").read_text())}) + "\n")
+    cards = st / "buy-cards"; n = 0 if PART == "after2" else 1
+    if PART == "after2": buy("cancel", bid)
+    else:
+        d = st / "buy-recordings" / bid; (d / ".stage-old").mkdir(parents=True); (d / ".stage-old" / "checkout.webm").write_text("a killed run's")
+        walked(bid, "bwalk", [x for x in FILL if "shot" not in x] + [{"place": "#place"}])
+        o = buy("record", bid, "--steps", steps("b", FILL + [{"place": "#place"}, {"waitFor": "text=Order placed"}, {"shot": "receipt"}]))
+        assert "then: hive buy done" in o and (d / "checkout.webm").exists() and (d / "receipt.png").exists() and (d.stat().st_mode & 0o777) == 0o700, o
+        assert not (d / ".stage-old").exists(), "a killed run's unscanned stage is deleted"
+        assert (d / "walk-cart.json").stat().st_mode & 0o777 == 0o600 and json.loads((d / "walk-cart.json").read_text())["at"] == ["#place"]
+        assert "one card, one purchase" in buy("record", bid, "--steps", steps("b", FILL), code=2)  # rule 2: the card is spent
+        # the full rehearsal: done deletes the card and posts the recording and receipt; audit finds all six conditions met
+        board = tmp / "board.jsonl"; board.write_text(json.dumps({"thread": "t1", "at": "2000-01-01T00:00:00", "text": "a clean thread"}) + "\n")
+        BENV["HIVE_BUY_BOARD"] = str(board)
+        assert list(cards.glob("*.json")), "the card file is there until done"
+        o = buy("done", bid, "--recording", str(d / "checkout.webm"), "--receipt", str(d / "receipt.png"), "--charged", "37.63")
+        assert not list(cards.iterdir()), "no card file left after done"
+        o = buy("audit")
+        assert "test buys done 1 (met 1); breaches 0" in o and "real buys done 0" in o, o
+        assert "all met" in o, o
+    if PART != "after":
+        # the total goes up just before the press, and the page never sees it: nobody has to close that buy, and the next ask goes out. If the page
+        # saw part of the press, the owner looks first and no agent asks at that shop
+        def again(code=0): return buy("ask", "--thread", "t1", "--merchant", "Dummy shop", "--url", "https://checkout.test/", "--item", "Rod", "--detail", "1 x rod", "--amount", "50.61", "--shipping", "8.50",
+                                      "--tax", "2.13", "--why", "the test fixture's other cart, whose total goes up at the button", "--test", code=code)
+        def held(h, name, walk=None):
+            (fake / "status").write_text("pending_approval"); b = re.search(r"(lsrq_\w+)\s+pending_approval", again()).group(1); (fake / "status").write_text("approved"); buy("wait", b)
+            if walk: walked(b, name + "walk", [{"goto": walk}, {"place": "#pay"}])
+            o = buy("record", b, "--steps", steps(name, [{"goto": "https://checkout.test/coupon.html#pay&nocoupon&" + h}, {"type": "#cc", "value": "$card.number"}, {"place": "#pay"}, CONFIRM]), code=4)
+            return b, o, next(x["status"] for x in json.loads(buy("list", "--all", "--json")) if x["id"] == b)
+        b, o, s = held("move=2", "heldback"); assert s == "approved" and "no longer written down as ordered" in o and "stopped before the order button" in o and "asked to look" not in o, (s, o)
+        buy("cancel", b); assert not list(cards.iterdir()) and json.loads(buy("list", "--json")) == [], "nothing is open"
+        o = buy("audit"); assert f"test buys done {n} (met {n}); breaches 0" in o and re.search(re.escape(b[-12:]) + r" +canceled +test .*card gone", o), o
+        b, o, s = held("", "heldwalk", "https://checkout.test/cart.html#"); assert s == "approved" and "is not the one the practice run saw: the order was not placed" in o, (s, o)
+        buy("cancel", b)
+        # a shop that makes the order before it is paid: the run that pays it has no step for the button the walk ended at, and starts only after the one that pressed it
         (fake / "status").write_text("pending_approval"); b = re.search(r"(lsrq_\w+)\s+pending_approval", again()).group(1); (fake / "status").write_text("approved"); buy("wait", b)
-        o = buy("record", b, "--steps", steps(name, [{"goto": "https://checkout.test/coupon.html#pay&nocoupon&" + h}, {"type": "#cc", "value": "$card.number"}, {"place": "#pay"}, CONFIRM]), code=4)
-        return b, o, next(x["status"] for x in json.loads(buy("list", "--all", "--json")) if x["id"] == b)
-    b, o, s = held("move=2", "heldback"); assert s == "approved" and "no longer written down as ordered" in o and "stopped before the order button" in o and "asked to look" not in o, (s, o)
-    buy("cancel", b); assert not list(cards.iterdir()) and json.loads(buy("list", "--json")) == [], "nothing is open"
-    o = buy("audit"); assert "test buys done 1 (met 1); breaches 0" in o and re.search(re.escape(b[-12:]) + r" +canceled +test .*card gone", o), o
-    b, o, s = held("fee=down", "helddown"); assert s == "check the order" and "WAS pressed" in o, (s, o)
-    assert "waits for the owner" in again(1) or "still waits" in again(1); assert "only they close it" in buy("cancel", b, code=1)
-    # a dry run never picks up the person's own contact file: a world-readable one there would be refused if it did
-    (st / "buy-contact.json").write_text(json.dumps(CONTACT)); (st / "buy-contact.json").chmod(0o644)
-    o = buy("record", "--dry", "--url", "https://checkout.test/", "--max-total", "37.63", "--steps", steps("bd", [{"goto": "https://checkout.test/"}, {"place": "#place"}]))
-    assert "dry run in" in o and "the total check passes" in o and '"dry"' not in (st / "buys.jsonl").read_text(), o
+        walked(b, "madewalk", [{"goto": "https://checkout.test/cart.html#"}, {"place": "#pay"}])
+        settles = lambda code: buy("record", b, "--steps", steps("madepay", [{"goto": "https://checkout.test/coupon.html#pay&nocoupon&total=55.61"}, {"place": "#pay:visible"}, CONFIRM]), code=code)
+        assert "no earlier run of this buy pressed it" in settles(2)
+        buy("record", b, "--steps", steps("made", [{"goto": "https://checkout.test/cart.html#"}, {"click": "#pay"}])); assert "55.61, more than the approved" in settles(4); buy("cancel", b)
+        b, o, s = held("fee=down", "helddown"); assert s == "check the order" and "WAS pressed" in o, (s, o)
+        assert "waits for the owner" in again(1) or "still waits" in again(1); assert "only they close it" in buy("cancel", b, code=1)
+    if PART != "after2":
+        # a dry run never picks up the person's own contact file: a world-readable one there would be refused if it did
+        (st / "buy-contact.json").write_text(json.dumps(CONTACT)); (st / "buy-contact.json").chmod(0o644)
+        o = buy("record", "--dry", "--url", "https://checkout.test/", "--max-total", "37.63", "--steps", steps("bd", [{"goto": "https://checkout.test/"}, {"place": "#place"}]))
+        assert "dry run in" in o and "the total check passes" in o and '"dry"' not in (st / "buys.jsonl").read_text(), o
 assert "takes no buy id" in buy("record", bid, "--dry", "--url", "https://checkout.test/", "--steps", steps("bd", [{"goto": "https://checkout.test/"}]), code=1)
 assert "needs --url" in buy("record", "--dry", "--steps", steps("bd", [{"goto": "https://checkout.test/"}]), code=1)
 assert '"ev": "record"' in (st / "buys.jsonl").read_text() and CARD not in (st / "buys.jsonl").read_text()

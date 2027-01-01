@@ -105,6 +105,12 @@ each digit must show up there before the next. From the number's first digit on,
 place, and after the card is typed, the cart must hold exactly the ordered products. {"read": true}, before the card, reads the
 lines, shipping, tax and total into "quote"; a real run stops there when the cart or the total isn't the approved one. A real run gives "receipt" (the last shot) and "charged" (null when the
 page after the order names no total).
+A dry run keeps the cart it reads at its place step: DIR/cart.json, each line as a salted hash, with no name, address, date or order
+number in it, and how many days from that day a date or a delivery in it is. --cart FILE holds a run to such a cart, at the step that presses that same button (a place step, or a click that makes the
+order before it is paid): if an item, count or price is another one, or the delivery takes days longer, nothing is pressed there (exit 4; a dry run says cart_same false).
+A click there that went through leaves DIR/cart-checked.json, so a later run into the same DIR can pay that order without pressing the
+button again. No step that presses it and no such note for the same cart, or a place step before it: exit 2. Not with --shop, whose rules
+read the cart.
 --ledger FILE --buy-id ID (buy.py passes them): just before the order button is pressed, one line there says so; if it can't be
 written, nothing is pressed. --limit SECONDS: past that the run wipes its output and exits 1 (buy.py keeps the same limit a little
 earlier; this one counts when buy.py was killed).
@@ -114,7 +120,7 @@ Exit: 0 done, 2 a refused steps file or a used card, 3 a card number was seen (a
 Needs node, ffmpeg, tesseract and Chrome (CHROME, else google-chrome or chromium); playwright-core installs itself once into
 ~/.cache/hive-buy-node (HIVE_BUY_NODE). HIVE_BUY_RECORD_FIXTURE=DIR serves https://*.test/ from DIR, for the tests only. */
 import { execFileSync, spawn } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { closeSync, constants as FS, existsSync, fstatSync, fsyncSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { availableParallelism, homedir, tmpdir } from 'node:os';
@@ -672,6 +678,14 @@ function ocr(img) {  // { text }, or { why } it couldn't be read ({ missing } wh
     p.on('error', (e) => ok({ why: e.code || e.message, missing: e.code === 'ENOENT' }));
   });
 }
+// Many pictures in one tesseract start, which costs far less than a start each: { texts }, one per picture in order, or null when the
+// start failed or didn't give one page per picture. The caller then reads them one by one, so a picture is never passed over.
+async function ocrList(imgs, list) {
+  writeFileSync(list, imgs.join('\n') + '\n');
+  const r = await ocr(list); if (r.text == null) return null;
+  const n = imgs.length, t = r.text.split('\f'); if (t.length === n + 1 && !t[n].trim()) t.pop();  // tesseract 5 puts a form feed between pages, 4 after each
+  return t.length === n && t[n - 1].trim() ? t : null;  // an empty last page looks the same as a page too few, so that start isn't trusted
+}
 // Each frame is read twice: as it is, and scaled 3x with everything darker than near-white turned black, which reads the small and
 // faint grey text (an 11px #aaa "Paid with 4242 ...") that tesseract misses on the plain frame.
 // A full-page screenshot is read in strips: tesseract refuses an image over 32767 px on a side, so a page taller than 10922 px failed
@@ -680,7 +694,8 @@ function ocr(img) {  // { text }, or { why } it couldn't be read ({ missing } wh
 const STRIP = 1000, OVERLAP = 240;
 export function strips(h) { const y = [0]; while (y[y.length - 1] + STRIP < h) y.push(y[y.length - 1] + STRIP - OVERLAP); return y; }
 const pngHeight = (f) => readFileSync(f).readUInt32BE(20);  // the header's own height
-const SHARP = "scale=iw*3:ih*3:flags=lanczos,format=gray,lutyuv=y='if(lt(val,235),0,255)'";
+const SHARP = "scale=iw*3:ih*3:flags=lanczos,format=gray,lutyuv=y='if(lt(val,235),0,255)',format=monob";  // only black and white by then, so one bit a pixel holds all of it and reads in about half the time
+const AT_ONCE = 12;  // most pictures per tesseract start; a short recording is shared out evenly over the readers
 export const scanDirs = new Set();  // removed on exit, so a killed scan leaves no frames behind
 // A frame that can't be read is read once more, alone, after the others are done (on a loaded machine one of the parallel readers can
 // fail); one that fails twice throws: the caller deletes what it can't vouch for.
@@ -690,10 +705,10 @@ async function scan(files, card, contact = null) {
     for (const [n, f] of files.entries()) {
       const dir = join(work, String(n)); mkdirSync(dir);
       const video = ['.webm', '.mp4', '.mkv', '.mov'].includes(extname(f).toLowerCase());
+      const ff = (vf, pat, src) => execFileSync('ffmpeg', ['-v', 'error', '-i', src, '-vf', vf, '-frames:v', '1', join(dir, pat)], { stdio: ['ignore', 'ignore', 'pipe'] });
       // mpdecimate keeps every frame that differs visibly from the last kept one (small changes count: hi=256 per 8x8 block)
-      const ff = (vf, pat, src = f) => execFileSync('ffmpeg', ['-v', 'error', '-i', src, '-vf', video ? 'mpdecimate=hi=64*4:lo=64*2:frac=0,' + vf : vf,
-        ...(video ? ['-fps_mode', 'vfr'] : ['-frames:v', '1']), join(dir, pat)], { stdio: ['ignore', 'ignore', 'pipe'] });
-      if (video) { ff('format=rgb24', 'a%05d.png'); ff(SHARP, 'b%05d.png'); }
+      if (video) execFileSync('ffmpeg', ['-v', 'error', '-i', f, '-filter_complex', `[0:v]mpdecimate=hi=64*4:lo=64*2:frac=0,split[p][q];[p]format=rgb24[a];[q]${SHARP}[b]`,
+        '-map', '[a]', '-fps_mode', 'vfr', join(dir, 'a%05d.png'), '-map', '[b]', '-fps_mode', 'vfr', join(dir, 'b%05d.png')], { stdio: ['ignore', 'ignore', 'pipe'] });
       else {
         const whole = join(work, n + '-whole.png');  // drawn once first, so a photo turned by its own tag is cut the way it's read
         execFileSync('ffmpeg', ['-v', 'error', '-i', f, '-vf', 'format=rgb24', '-frames:v', '1', whole], { stdio: ['ignore', 'ignore', 'pipe'] });
@@ -705,9 +720,15 @@ async function scan(files, card, contact = null) {
       if (!imgs.some((x) => x.from === f)) throw new Error('no frames in ' + basename(f));
     }
     const hits = new Set(), own = new Set(), personal = new Set(), again = []; let i = 0;
-    const read = async (it) => { const r = await ocr(it.img); if (r.text == null) return r; const l = leaks(r.text, card); if (l) hits.add(it.from); if (l === 'own') own.add(it.from); if (contactLeaks(r.text, contact, card)) personal.add(it.from); return null; };
-    await Promise.all(Array.from({ length: Math.max(2, Math.min(8, availableParallelism() >> 1)) }, async () => {
-      while (i < imgs.length) { const it = imgs[i++], bad = await read(it); if (bad) again.push({ it, bad }); }
+    const judge = (it, text) => { const l = leaks(text, card); if (l) hits.add(it.from); if (l === 'own') own.add(it.from); if (contactLeaks(text, contact, card)) personal.add(it.from); };
+    const read = async (it) => { const r = await ocr(it.img); if (r.text == null) return r; judge(it, r.text); return null; };
+    const readers = Math.max(2, Math.min(8, availableParallelism() >> 1)), each = Math.min(AT_ONCE, Math.ceil(imgs.length / readers));
+    await Promise.all(Array.from({ length: readers }, async () => {
+      while (i < imgs.length) {
+        const at = i, some = imgs.slice(at, i += each), texts = some.length > 1 ? await ocrList(some.map((x) => x.img), join(work, `list${at}.txt`)) : null;
+        if (texts) { some.forEach((it, k) => judge(it, texts[k])); continue; }
+        for (const it of some) { const bad = await read(it); if (bad) again.push({ it, bad }); }
+      }
     }));
     if (again.some((x) => x.bad.missing)) throw new Error("tesseract isn't installed, so no frame could be read");
     for (const { it, bad } of again) { const b = await read(it); if (b) throw new Error('tesseract could not read a frame of ' + basename(it.from) + ' twice (' + bad.why + '; then ' + b.why + ')'); }
@@ -1090,6 +1111,101 @@ async function sumsOf(page, R, currency) {
   return { lines: lines.map((l) => ({ id: l.id, qty: l.qty, title: l.title, amount: f(l.price * (R.cart.price_is === 'unit' ? l.qty : 1)) })), shipping: f(ship), tax: inTax ? 'included' : f(tax), total: f(total), currency };
 }
 
+// The cart a practice run read at the order button (CART), for the real run to be held to: cart.json in the practice run's folder, and --cart.
+// The two runs are days apart and the practice run types a made-up name and street, so what tells of the day, the address, the card or the
+// order's own number is left out. A line is kept as a salted hash, in letters only: a page can hold anything, and a digit run looks like a card
+const MON = '(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\\b\\.?';
+const DOW = '(?:mon|tues?|wed(?:nes)?|thu(?:rs)?|fri|sat(?:ur)?|sun)(?:day)?\\b\\.?', DAY = '\\d{1,2}(?:st|nd|rd|th)?\\b', TO = '\\s?(?:[-–—]|\\bto\\b)\\s?', YEAR = '(?:,?\\s+20\\d\\d\\b)?';
+// a date, or two of them as one ("Jan 5 - 9", "Jan 30 - Feb 3", "5 - 9 January"). A number beside a date can be a size, a count or a price too ("Size 8 - 5 January",
+// "Jan 5 - 3 rods"). One with no month of its own is a day before the date only at the start of the line or of a table's cell, or after a word such as "arrives" (SAID). After the date it is a day when
+// such a word leads the date and no unit follows (UNIT), and else only with the line's end, a mark, a price or a word of the delivery behind it (THEN)
+const SAID = `\\b(?:arriv\\w*|deliver\\w*|ship(?:s|ping|ped)?|dispatch\\w*|estimated?|expected|date|between|from|by|on|(?:get|receive) (?:it|them)|receive|standard|express|economy|priority|ground|overnight|free)\\b[\\s:(]*`, WHEN = `(?:${DOW},?\\s+)?`;
+// "3 of 4", "3 steel rods", "9 AA cells" are counts too
+const MADEOF = '(?:(?:stainless )?steel|brass|copper|alumini?um|metal|nylon|plastic|wood(?:en)?|rubber|ball|stepper|servo|dc|hex|m\\d{1,2}|lithium|aaa?|18650|spare|small|large|black|white)';
+const UNIT = `(?![.,]?\\d|[/%"\'″”°]|-\\d|\\s*(?:[x×](?![a-z])|(?:in(?!\\s+(?:[a-z~]|\\d+ (?:separate )?(?:packages?|parcels?|shipments?|box(?:es)?|deliver(?:y|ies))\\b))|of\\s+(?!20\\d\\d)\\d+|inch(?:es)?|ft|feet|yards?|[mck]?m|[mk]?g|oz|lbs?|ml|l|lit(?:er|re)s?|k?v|ma|m?ah|k?wh|k?w|hz|ohms?|k|awg|ga|(?:${MADEOF} )?(?:pcs?|pieces?|packs?|pk|ct|items?|units?|sets?|pairs?|rolls?|sheets?|box(?:es)?|bags?|rods?|bars?|tubes?|bolts?|screws?|nuts?|washers?|boards?|parts?(?!\\s+ships?\\b)|pins?|motors?|batter(?:y|ies)|cells?|bearings?|hinges?|gears?|magnets?|springs?|wires?|cables?|plates?|wheels?|sensors?|fans?|pumps?|kits|each|ea))\\b))`;
+const THEN = '(?=\\s*(?:$|[|·•;:()~*]|[.,](?!\\d))|\\s+(?:[-–—]\\s|(?:ca|us|c)?[$€£]|(?:,?\\s*20\\d\\d|to|with|by|via|for|from|and|or|if|at|free|standard|express|economy|priority|ground|ups|fedex|usps|dhl|delivery|shipping|arriv\\w*|estimated|cad|usd)\\b))';
+const DATES = new RegExp(`\\b${WHEN}(?:(?:(?<=${SAID}${WHEN})${MON}\\s+${DAY}${TO}${WHEN}${DAY}${UNIT}|${MON}\\s+${DAY}(?:${YEAR}${TO}${WHEN}${MON}\\s+${DAY}|${TO}${WHEN}${DAY}${THEN})?)${YEAR}`
+  + `|(?<!(?:qty|quantity|[x×])\\s?:?\\s?)(?:(?:${DAY}\\s+${MON}${YEAR}|(?<=(?:^|[|·•]\\s*|${SAID})${WHEN})${DAY})${TO}${WHEN})?${DAY}\\s+${MON}${YEAR})|\\b20\\d\\d-\\d\\d-\\d\\d\\b|\\b\\d{1,2}/\\d{1,2}/(?:20)?\\d\\d\\b|\\b(?:mon|tues|wednes|thurs|fri|satur|sun)day\\b|\\b(?:today|tomorrow)\\b`, 'gi');
+const REFS = /\b((?:order|reference|ref|quote|cart|invoice|session|checkout)\s*(?:no\.?|number|id|#)\s*[:#]?\s*)[a-z0-9-]*\d[a-z0-9-]*/gi, CARDS = /(?:\b(?:ending|ends) (?:in|with)[\s:•●∙*·]*|[•●∙*·]{2,}\s?)\d{4}(?!\d)/gi;
+// on a line about the delivery, its day by a short name and how many days it takes: they move with the day of the run
+const SENDS = /\b(?:arriv|deliver|ship|dispatch|estimated|expected|get (?:it|them) )/i, SOON = new RegExp(`\\b${DOW}|\\b\\d{1,2}(?:\\s?(?:[-–—]|to)\\s?\\d{1,2})?\\s+(?:business |working )?(?:day|week)s?\\b`, 'gi');
+// How long each day left out of a line is from now, for slower() to compare: "takes 7" (a number of days, the longer end of "4-7 days"), "by 12"
+// (a date, in days from today; "on 12" when it has no year), "week" (a weekday by its name), null (1/5/2027 can be May or January)
+const MONTHS = 'janfebmaraprmayjunjulaugsepoctnovdec', dayNo = (y, m, d) => Math.round(Date.UTC(y, m, d) / 864e5);
+function waitOf(x, now) {
+  const t = x.toLowerCase(), today = dayNo(now.getFullYear(), now.getMonth(), now.getDate()), by = (n) => 'by ' + (n - today), iso = t.match(/^(\d{4})-(\d\d)-(\d\d)$/);
+  if (iso) return by(dayNo(+iso[1], iso[2] - 1, +iso[3]));
+  if (/^(?:today|tomorrow)$/.test(t)) return by(today + (t === 'tomorrow'));
+  const n = t.match(/(\d{1,2})\s+(?:business |working )?(day|week)s?$/); if (n) return 'takes ' + n[1] * (n[2] === 'week' ? 7 : 1);
+  if (t.includes('/')) return null;
+  const rest = t.replace(new RegExp(`\\b${DOW},?\\s*`, 'g'), ''); if (!rest) return 'week';
+  const year = rest.match(/20\d\d$/), days = rest.replace(/\b20\d\d\b/g, '').match(/\d{1,2}/g), d = +days.at(-1), names = rest.match(new RegExp(MON, 'g'));
+  const next = names.length === 1 && days.length > 1 && !/^\d/.test(rest) && d < +days[0], m = (MONTHS.indexOf(names.at(-1).slice(0, 3)) / 3 + next) % 12;  // "Dec 30 - 2" ends in January
+  if (year) return by(dayNo(+year[0], m, d));
+  return 'on ' + ([-1, 0, 1].map((y) => dayNo(now.getFullYear() + y, m, d) - today).sort((a, b) => Math.abs(a) - Math.abs(b))[0]);  // no year: the nearest one
+}
+// whether one of a line's days is another than the practice run read. A number of days may differ by 2. A date may come up to 4 days later, for a
+// weekend and a missed hour in between, or sooner, for a date that stays the same comes closer. A weekday says only that it is within a week,
+// and a date with no year in it, half a year away, may be read as last year's in one run and as this year's in the other: 365 days apart, less
+// the days between the two runs
+const slower = (was, now) => was.length !== now.length || was.some((w, i) => {
+  const [a, n] = w === 'week' ? ['by', 6] : (w || '').split(' '), [b, k] = (now[i] || '').split(' ');
+  if (n == null || k == null) return false;
+  if (a === 'takes' && b === 'takes') return Math.abs(k - n) > 2;
+  if (b === 'on' && k < -7 && n - k > 15) return true;  // "Jan 5" that became "Jul 10" or "Nov 20": more than half a year later reads as last year's
+  return k - n > 4 && !((a === 'on' || b === 'on') && k - n > 350 && k - n < 370);
+});
+const figuresIn = (l) => (l.match(new RegExp(MONEY.source, 'g')) || []).map((x) => x.trim()).filter((x) => /[^\d.,\s]|[.,]\d{2}$/.test(x));
+// who: every contact the page may show (a practice run has the made-up one, and a signed-in page shows the file's own)
+export const cartLines = (list, who, now = new Date()) => [].concat(who ?? []).reduce(nobodys, list).map((x) => {
+  const days = [], out = (m) => `~\ue000${String.fromCharCode(0xe100 + days.push(waitOf(m, now)))}`, at = /\ue000(.)/gu;  // marked, to read them in the line's order
+  let l = x.l.replace(/[\ue000-\uf8ff]/g, '').replace(DATES, out).replace(REFS, '$1~').replace(CARDS, '~'); if (SENDS.test(l)) l = l.replace(SOON, out);
+  const d = [...l.matchAll(at)].map((m) => days[m[1].charCodeAt(0) - 0xe101]); l = l.replace(at, '');
+  return !/[\p{L}\p{N}]/u.test(l) && !d.length ? null : { ...x, l, d };
+}).filter(Boolean);
+// every contact's own lines are cut before any day is read: the practice run goes by two contacts and the real run by one, and both must read the same
+function nobodys(list, contact) {
+  const ad = contact?.address || {}, esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), street = streetKey(ad.line1), phone = digitsOf(contact?.phone).slice(-7);
+  const own = [contact?.email, contact?.name, ad.line1, ad.line2, ad.city, ad.state && stateName(ad.state, ad.country), ad.postal_code].map((x) => String(x ?? '').trim()).filter((x) => x.length > 2).sort((p, q) => q.length - p.length);
+  const word = (s, flags) => new RegExp(`(?<![\\p{L}\\p{N}])${esc(s).replace(/\s+/g, '\\s*')}(?![\\p{L}\\p{N}])`, flags), own2 = String(ad.state ?? '').trim();
+  return list.map((x) => {
+    let l = x.l;
+    if (street && new RegExp(`(^|[^a-z0-9])${street.replace(' ', '\\s+')}([^a-z0-9]|$)`).test(l.toLowerCase()) || phone.length === 7 && digitsOf(l).includes(phone)) l = figuresIn(l).join(' ');
+    for (const v of own) l = l.replace(word(v, 'giu'), '~');
+    if (own2.length === 2) l = l.replace(word(own2, 'gu'), '~');
+    return { ...x, l };
+  });
+}
+const lineHash = (salt, l) => [...createHash('sha256').update(salt + '\n' + l).digest('hex').slice(0, 20)].map((c) => 'abcdefghijklmnop'[parseInt(c, 16)]).join('');
+// frames: each frame's lines. Only what belongs to the order is kept, and per line the days left out of it (waitOf); null when the page lists nothing
+export function keepCart(frames, contact, day) {
+  const salt = [...randomBytes(12).toString('hex')].map((c) => 'abcdefghijklmnop'[parseInt(c, 16)]).join('');
+  const kept = frames.map((f) => cartLines(f, contact, day).filter((x) => x.q)).filter((f) => f.length);
+  return kept.length ? { v: 2, salt, frames: kept.map((f) => f.map((x) => lineHash(salt, x.l))), days: kept.map((f) => f.map((x) => x.d)) } : null;
+}
+// whether that is another cart than the one kept: a line of it is missing, comes less often or in another order, or there is a line more that
+// has an amount, a count or "Free" (not one that only says the total again, as a page does once the card is in), or its days are others (slower)
+export function otherThanKept(kept, frames, contact, total, day) {
+  const now = frames.map((f) => cartLines(f, contact, day).map((x) => ({ ...x, h: lineHash(kept.salt, x.l) })));
+  const many = (list) => { const n = new Map(); for (const h of list) n.set(h, (n.get(h) || 0) + 1); return n; };
+  const a = many(kept.frames.flat()), b = many(now.flat().map((x) => x.h)), more = many(now.flat().filter((x) => x.q).map((x) => x.h));
+  const says = (l) => { const f = figuresIn(l); return f.length > 0 && f.every((x) => cents(x.replace(/[^\d.,]/g, '')) === total); };
+  const inOrder = (k, n) => now.some((f) => { let i = 0; for (const x of f) if (i < k.length && x.h === k[i] && !slower(kept.days[n][i], x.d)) i++; return i === k.length; });
+  return !kept.frames.every(inOrder) || [...a].some(([h, n]) => (b.get(h) || 0) < n) || now.flat().some((x) => x.m && more.get(x.h) > (a.get(x.h) || 0) && !says(x.l));
+}
+// the button that a step presses, and which of a list's steps is the kept cart's own: the practice run ended at it. A real run may press it by
+// a click (JLCPCB's Submit Order comes before its payment page). -1: none of them
+const pressesAt = (s) => s && !s.optional && ('place' in s || 'click' in s) ? [...(s.in == null ? [] : [].concat(s.in)), s.place ?? s.click] : null;
+const sameAt = (a, b) => !!a && !!b && a.length === b.length && a.every((x, i) => x === b[i]);
+const nthAt = (steps, n) => steps.slice(0, n).filter((x) => sameAt(pressesAt(x), pressesAt(steps[n]))).length;
+export const walkedAt = (steps, c) => steps.findIndex((s, n) => sameAt(pressesAt(s), c.at) && nthAt(steps, n) === c.nth);
+function keptCart(file) {
+  const c = ownJSON(file, '--cart');
+  if (c?.v !== 2 || !Array.isArray(c.at) || !c.at.length || !c.at.every((x) => typeof x === 'string') || !Number.isInteger(c.nth) || !/^[a-p]{24}$/.test(c.salt) || !Array.isArray(c.frames) || !c.frames.length || !c.frames.every((f) => Array.isArray(f) && f.length && f.every((h) => /^[a-p]{20}$/.test(h)))
+    || !Array.isArray(c.days) || !c.frames.every((f, i) => Array.isArray(c.days[i]) && c.days[i].length === f.length && c.days[i].every((d) => Array.isArray(d) && d.every((x) => x === null || /^(?:week|takes \d{1,3}|(?:by|on) -?\d{1,6})$/.test(x))))) die('--cart: ' + file + ' is not a cart that a practice run kept', 2);
+  return c;
+}
+
 async function run(a) {
   const stepsFile = arg(a, '--steps'), out = arg(a, '--out'), allow = arg(a, '--allow-host'), max = arg(a, '--max-total');
   const currency = (arg(a, '--currency') || 'usd').toLowerCase(), dry = a.includes('--dry');
@@ -1101,6 +1217,8 @@ async function run(a) {
   if (R && arg(a, '--session')) die('--shop takes no --session: a boxed buy starts signed out', 2);
   const ok = (u) => R ? onHosts(u, R.hosts) : hostOK(u, allow);
   const tds = (text, urls) => R ? threeDS(text, urls.filter((u) => !ok(u))) : threeDS(text, urls, allow);
+  if (a.includes('--cart') && (R || !arg(a, '--cart'))) die(R ? '--shop takes no --cart: its rules read the cart' : '--cart needs a file', 2);
+  const walkedCart = a.includes('--cart') ? keptCart(arg(a, '--cart')) : null; let cartKept = null;
   const ledger = arg(a, '--ledger'), buyId = arg(a, '--buy-id');
   if (!ledger !== !buyId) die('--ledger and --buy-id go together', 2);
   let steps; try { steps = JSON.parse(readFileSync(stepsFile, 'utf8')); } catch (e) { die('--steps: ' + e.message, 2); }
@@ -1178,6 +1296,13 @@ async function run(a) {
     if (existsSync(sent)) die('an earlier run of this buy already pressed the order button without a card: pay that order (the run with the card), or cancel it at the shop and ' + CMD + ' buy cancel, then ask again', 2);
     submitAt = c.at;
   }
+  const walkAt = walkedCart ? walkedAt(steps, walkedCart) : -1, early = steps.findIndex((s) => s && 'place' in s);
+  // an order that is made before it is paid takes two runs: the one that pressed that button on the kept cart leaves a note here, and only then may one without it pay
+  const checked = join(out, 'cart-checked.json'), cartId = walkedCart && createHash('sha256').update(JSON.stringify(walkedCart)).digest('hex');
+  const wasChecked = () => { try { return JSON.parse(readFileSync(checked, 'utf8')).cart === cartId; } catch { return false; } };
+  const noteCart = () => { if (!dry) { writeFileSync(checked, JSON.stringify({ at: new Date().toISOString(), cart: cartId }) + '\n', { mode: 0o600, flush: true }); syncDir(out); } };
+  if (walkedCart && walkAt < 0 && (dry || !wasChecked())) die(`--cart: no step presses ${walkedCart.at.join(' >> ')}, the order button where the practice run ended, and no earlier run of this buy pressed it on that cart: practise with the same button`, 2);
+  if (walkAt >= 0 && early >= 0 && early < walkAt) die(`--cart: step ${early + 1} presses an order button before step ${walkAt + 1}, where the practice run ended`, 2);
   mkdirSync(out, { recursive: true, mode: 0o700 });
   const { chromium } = playwright();
   // Everything is recorded into a staging dir and moves into DIR only after the scan finds no card number; on any failure, a kill
@@ -1349,6 +1474,18 @@ async function run(a) {
     return out;
   };
   const otherCart = async (was) => (await Promise.all([...was].map(([f, c]) => !c || f.evaluate(([k, x]) => { const g = window[k]; return !g || !g.cart || g.other(x, g.cart()); }, [gateKey, c]).catch(() => true)))).includes(true);
+  // and whether it is the cart that the practice run kept (--cart). A page that can't be read counts as another cart
+  const whose = [contact, file].filter(Boolean);
+  const WALKED = 'the cart at the order button (its items, prices or delivery days) is not the one the practice run saw';
+  const notWalked = (cart, total = maxC) => cart && cart.size && ![...cart.values()].includes(null) && !otherThanKept(walkedCart, [...cart.values()], whose, total) ? null : WALKED;
+  // the cart beside that button, with no press held: a practice run that only reads the totals puts no guard (FIRST) in the page
+  const cartBy = async (l) => {
+    const btn = await l.elementHandle({ timeout: 1000 });
+    if (dry && !max) for (const f of page.frames()) await f.evaluate((k) => { if (!window[k]) Object.defineProperty(window, k, { value: {}, configurable: true }); }, gateKey).catch(() => {});
+    return cartOf({ btn });
+  };
+  // reads it until ok(cart), 20 times at most, because a shop may still be writing its cart; returns the last one read
+  const cartWhen = async (l, ok) => { for (let i = 0, was = null; ; i++) { const c = await cartBy(l).catch(() => null); if (i === 20 || c && ok(c, was)) return c; was = c; await page.waitForTimeout(500); } };
   const pressHeld = async (read, l, opts) => {
     const open = () => read.btn.evaluate((e, k) => { const g = window[k]; if (g) g.on = false; return g ? { held: g.held, missed: g.missed, again: g.again, late: g.late, seen: g.seen, gone: g.gone } : {}; }, gateKey).catch(() => ({})).then((r) => { if (r.seen) touched = true; return r; });
     const choose = opts.choose != null, tick = opts.tick != null, made = choose ? 'made' : 'pressed';
@@ -1739,6 +1876,7 @@ async function run(a) {
         if (bad) throw new Stop(`${bad} (the approved total plus the coupon)${end}`);
         if (!totals(text).length) throw new Stop(`the page has no labelled total to check against ${(before / 100).toFixed(2)}${end}`);
         if (no) throw new Stop(no);
+        if (n === walkAt && notWalked(cart, before)) throw new Stop(WALKED + end);
         const gone = await takenNow(); if (gone) throw new Stop(gone + end);
         if (!(await read.kept())) throw new Stop(`the page changed to another one after its total was read${end}`);
         stay(n);
@@ -1749,9 +1887,11 @@ async function run(a) {
           if (await read.kept()) { if (e.unpressed) e.message += ': cancel the buy (' + CMD + ' buy cancel), then ask again'; throw e; }
           throw new Stop('the page changed to another one just as its order button was to be pressed. Nothing was pressed on the new page, but an unpaid order may have been made on the old one: look at the orders at the shop, then ' + CMD + ' buy cancel');
         }
+        if (n === walkAt) noteCart();
       }
+      else if ('click' in s && n === walkAt && notWalked(await cartWhen(loc(s.click), (c) => !notWalked(c)))) throw new Stop(`${WALKED}: stopped before step ${n + 1}, nothing pressed` + (maybe() ? '. ' + MAYBE : `. Look at the cart, cancel the buy (${CMD} buy cancel), practise again and ask again`));
       else if ('click' in s && withCard()) await pressBuy(n, loc(s.click), clean(s.click, card), '', fromCard(n));
-      else if ('click' in s) await loc(s.click).click();
+      else if ('click' in s) { await loc(s.click).click(); if (n === walkAt) noteCart(); }
       else if ('fill' in s) {
         if (val === '$card.number' && cardIn) {  // a fill puts it in whole: a field that takes nothing stops here, with nothing in it
           const h = await loc(s.fill).elementHandle({ timeout: 30000 }); for (const x of ['visible', 'editable']) await h.waitForElementState(x, { timeout: 30000 });
@@ -1786,11 +1926,16 @@ async function run(a) {
         // with no --max-total it only reads them (the amount to ask Link for); with one it checks them as a real run would
         const text = await pageText(page), struck = await struckFigures(page), bad = maxC ? await check({ max: maxC, total: cents(s.total ?? max), currency }) : null;
         const found = await loc(s.place).count() > 0, saved = await savedBoxes(page), bank = tds(text, await frameUrls());
-        const stop = bad || await boxedNo() || (saved ? 'a save-card box is ticked' : null) || (found ? null : 'the order button is not on the page');
+        const lines = (c) => JSON.stringify([...c.values()]); let still = 0;  // kept once it has stood still for 3 s: a shop may write its items after its total
+        const cart = R || !found ? null : await cartWhen(loc(s.place).first(), (c, was) => (still = was && lines(c) === lines(was) ? still + 1 : 0) >= 6);
+        cartKept = cart && ![...cart.values()].includes(null) ? keepCart([...cart.values()], whose) : null;
+        if (cartKept) Object.assign(cartKept, { at: pressesAt(s), nth: nthAt(steps, n) });
+        const other = walkedCart && found ? notWalked(cart) : null;
+        const stop = bad || other || await boxedNo() || (saved ? 'a save-card box is ticked' : null) || (found ? null : 'the order button is not on the page');
         placeCheck = { would_press: maxC ? !stop : null, why: maxC ? stop : 'no --max-total: the totals are only read', totals: totals(text, struck).map((m) => (m.cents / 100).toFixed(2)), shipping: shippings(text, struck),
           ...(lineLabels ? { shipping_lines: namedLines(text, lineLabels) } : {}),
           stock: [...new Set([...stockSeen, ...await stockNow()])],
-          button_found: found, save_card_ticked: saved > 0, three_ds_text: bank };
+          ...(R ? {} : { cart_kept: !!cartKept, cart_read: !!cart && ![...cart.values()].includes(null), ...(walkedCart ? { cart_same: !other } : {}) }), button_found: found, save_card_ticked: saved > 0, three_ds_text: bank };
         console.log('  dry: at the order button: ' + (!maxC ? 'totals read (' + (placeCheck.totals.join(' / ') || 'none labelled') + '), shipping read (' + (placeCheck.shipping.join(' / ') || 'none') + ')'
           + (lineLabels ? ', lines read (' + lineLabels.map((l) => l + ': ' + (placeCheck.shipping_lines[l].join(' / ') || 'none')).join('; ') + ')' : '')
           + ', stock words (' + (placeCheck.stock.join(' / ') || 'none') + ')' : stop ? 'a real run would stop: ' + stop : 'the total check passes') + '; nothing pressed');
@@ -1824,6 +1969,7 @@ async function run(a) {
           if (!R && cardIn && !cardIn.at_button && !cardIn.unsure) mark({ at_button: true });
           was = { posts, pops: popups.length, frames: new Set(await frameUrls()) };
           cart = await cartOf(read);
+          if (n === walkAt && notWalked(cart)) cart = await cartWhen(loc(s.place), (c) => !notWalked(c)) || cart;
           const bad = await check({ max: maxC, total, currency });
           let went = await wentOn() || !(await read.kept());
           if (!went) {
@@ -1833,6 +1979,8 @@ async function run(a) {
             if (gone) throw new Stop(gone + (maybe() ? '. ' + MAYBE : ': the order was not placed'));
             if (!went && saved) throw new Stop('a save-card box is ticked' + (maybe() ? '. ' + MAYBE : ': the order was not placed') + '. A run never saves the card: untick it (an uncheck step) and run again');
             if (!went && other) throw new Stop(OTHER + (maybe() ? '. ' + MAYBE : ': the order was not placed. Look at the cart, cancel the buy (' + CMD + ' buy cancel) and ask again'));
+            const walked = went || n !== walkAt ? null : notWalked(cart);
+            if (walked) throw new Stop(walked + (maybe() ? '. ' + MAYBE : ': the order was not placed. Look at the cart, cancel the buy (' + CMD + ' buy cancel), practise again and ask again'));
             if (!went && box) throw new Stop(box + (maybe() ? '. ' + MAYBE : ': the order was not placed'));
           }
           if (!went) break;
@@ -1930,6 +2078,7 @@ async function run(a) {
     die(`the person's contact details (email, phone, name or street) showed in ${r.contact.map((f) => basename(f)).join(', ')}: the recording and screenshots are deleted. Do not post any of it; say so in the thread.` + (code ? ' Before that: ' + why : ''), 3);
   }
   const kept = files.map((f) => { const to = join(out, basename(f)); renameSync(f, to); return to; }); wipe();
+  if (cartKept && !code) writeFileSync(join(out, 'cart.json'), JSON.stringify(cartKept) + '\n', { mode: 0o600 });
   console.log(JSON.stringify({ recording: kept[0], popups: kept.filter((f) => basename(f).startsWith('popup-')), shots: kept.filter((f) => f.endsWith('.png')),
     frames_scanned: r.frames, ...r.reread, card_number_seen: false, contact_seen: false, stopped: code ? why : null, ...(R && !dry ? { receipt: receipt && !code ? join(out, basename(receipt)) : null, charged: code ? null : charged } : {}), ...(quote ? { quote } : {}), ...(dry ? { dry: true, card_fields: cardFields, ...(rehearse ? { held_steps: rehearsed } : {}), place_check: placeCheck, survey } : {}) }));
   if (code) die('stopped: ' + why, code);
