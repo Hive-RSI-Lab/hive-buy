@@ -207,7 +207,8 @@ assert len(creates()) == n + 2
 import hashlib
 wsteps = tmp / "walk-dry.json"; wsteps.write_text(json.dumps([{"goto": "https://www.mcmaster.com/cart"}, {"place": "#place"}]))
 wsha = lambda: hashlib.sha256(wsteps.read_bytes()).hexdigest()[:16]
-def wshop(**k): return {**FRESH[0], "steps": wsteps.name, "walked": {"steps": wsha(), "total": "37.63", "date": day(2)}, **k}
+KEPT = {"v": 2, "salt": "a" * 24, "frames": [["b" * 20]], "days": [[[]]], "at": ["#place"], "nth": 0}   # the cart that walk read at the order button
+def wshop(**k): return {**FRESH[0], "steps": wsteps.name, "walked": {"steps": wsha(), "total": "37.63", "date": day(2), "cart": KEPT}, **k}
 def wask(first): return run(*ask("McMaster-Carr", "https://www.mcmaster.com/91290A113", "37.63", "8.50", "--shops", shops_file([first, FRESH[1]]), test=False), code=1)
 n = len(creates())
 assert "has a steps file that hive buy requote has never walked" in wask({**FRESH[0], "steps": wsteps.name})
@@ -217,11 +218,20 @@ assert "total 37.63 is not the 35.10 its walk read" in wask(wshop(walked={"steps
 assert f"says quoted {day(2)} but its walk was on {day(3)}" in wask(wshop(walked={"steps": wsha(), "total": "37.63", "date": day(3)}))
 good = wshop(); wsteps.write_text(wsteps.read_text() + "\n")   # one byte added after the walk
 assert f"steps file changed after its walk on {day(2)}" in wask(good)
+# a stamp from before walks kept the cart, or a damaged cart: walked again first
+o = wask(wshop(walked={"steps": wsha(), "total": "37.63", "date": day(2)})); assert f"walk on {day(2)} kept no cart to hold the checkout to" in o and "hive buy requote" in o, o
+assert "kept cart is damaged" in wask(wshop(walked={**wshop()["walked"], "cart": {"v": 2}}))
+assert "before a cart kept its delivery days" in wask(wshop(walked={**wshop()["walked"], "cart": {**KEPT, "v": 1}}))
 assert len(creates()) == n, "an unwalked, edited or retyped steps quote must not reach Link"
 # walked as it is now: it goes ahead; a test ask is not checked (a test buys nothing); a shop with no "steps" is quoted by hand, unchecked
 run(*ask("McMaster-Carr", "https://www.mcmaster.com/91290A113", "37.63", "8.50", "--shops", shops_file([wshop(), FRESH[1]]), test=False))
 run(*ask("McMaster-Carr", "https://www.mcmaster.com/91290A113", "37.63", "8.50", "--shops", shops_file([{**FRESH[0], "steps": wsteps.name}, FRESH[1]])))
 assert len(creates()) == n + 2
+# the cart goes with the buy, for the checkout to be held to, and nothing printed or posted shows it. A page that listed nothing: a note, and the ask goes on
+def carts(): return [x["walk_cart"] for x in map(json.loads, (state / "buys.jsonl").read_text().splitlines()) if x.get("walk_cart")]
+assert carts() and carts()[-1] == KEPT and "b" * 20 not in posts.read_text() and "walk_cart" not in run("list", "--json"), carts()
+o = run(*ask("McMaster-Carr", "https://www.mcmaster.com/91290A113", "37.63", "8.50", "--shops", shops_file([wshop(walked={**wshop()["walked"], "cart": None}), FRESH[1]]), "--check", test=False))
+assert "note: McMaster-Carr's page listed nothing its walk could keep" in o, o
 # only the shop asked for is checked: the next shop's unwalked steps don't stop the ask
 run(*ask("McMaster-Carr", "https://www.mcmaster.com/91290A113", "37.63", "8.50", "--shops", shops_file([wshop(), {**FRESH[1], "steps": "gone-dry.json"}]), test=False))
 assert len(creates()) == n + 3
@@ -464,6 +474,8 @@ def whole():
     assert [(x["total"], x["quoted"]) for x in j["shops"]] == [("45.00", day(0)), ("75.26", day(0))], j
     assert j["shops"][0]["note"] == "kept as is" and j["why"] == "Cheapest all in and in stock.", j
     # each shop re-read is stamped with its walk, the stamp a real ask checks (6b)
+    # and with the cart it read at the button, with no amount of it in the clear
+    carts = [x["walked"].pop("cart") for x in j["shops"]]; assert all(c["v"] == 2 and c["at"] == ["#place"] and c["nth"] == 0 and c["frames"] and [*map(len, c["days"])] == [*map(len, c["frames"])] for c in carts) and "45.00" not in json.dumps(carts), carts
     assert [x["walked"] for x in j["shops"]] == [{"steps": hashlib.sha256((rq / f).read_bytes()).hexdigest()[:16], "total": t, "date": day(0)}
                                                 for f, t in (("higher-dry.json", "45.00"), ("same-dry.json", "75.26"))], j
     assert f"37.63 (quoted {day(9)}) -> 45.00 (quoted {day(0)})" in out and "up 7.37" in out and "USD 37.63 at 2.0" in out and "rewrote" in out, out
@@ -480,6 +492,11 @@ def ship():
     assert [(x["total"], x["shipping"], x["quoted"]) for x in j["shops"]] == [("37.63", "8.50", day(0))] * 2, j
     assert "Two Ship: shipping 8.50 kept: 2 shipping figures read (8.50 / 20.00), not one" in out, out
     assert "No Ship: shipping 8.50 kept: no shipping line read at the order button" in out and "rewrote" in out, out
+def nobutton():
+    # steps that end at a button the page doesn't have: its cart isn't known, which is not a page that lists nothing, so nothing is stamped
+    (rq / "nobutton-dry.json").write_text(json.dumps([{"goto": "https://checkout.test/index.html"}, {"place": "#nothere"}]))
+    f = rq / "nobutton.json"; f.write_text(json.dumps({"why": "Cheapest all in and in stock.", "shops": [shop("No Button", "nobutton-dry.json")]})); was = f.read_text()
+    out = requote(f, code=1); assert "the order button the steps end at was not on the page" in out and f.read_text() == was, out
 def lines():
     # (buy rung "Adafruit shipping re-read too") a shop whose page names its carrier, not "Shipping" ("DHL Express Worldwide Customs
     # Prepaid $34.19", then "Prepaid Duties and Taxes:" with the amount a line below), lists the lines in "shipping_lines": requote sums them
@@ -586,7 +603,7 @@ def area():
         assert f"Typed Shop: quoted for {want}" in out and ("placeholder address" in out) == (not more), out
         private(out)
 from concurrent.futures import ThreadPoolExecutor
-parts = (whole, ship, lines, stock, scope, keep, struck, miss, hand, signin, area); only = sys.argv[1:]
+parts = (whole, ship, nobutton, lines, stock, scope, keep, struck, miss, hand, signin, area); only = sys.argv[1:]
 assert not set(only) - {t.__name__ for t in parts}, f"parts: {' '.join(t.__name__ for t in parts)}"
 with ThreadPoolExecutor(int(os.environ.get("BUY_TEST_JOBS") or 3)) as ex:
     for f in [ex.submit(t) for t in parts if not only or t.__name__ in only]: f.result()

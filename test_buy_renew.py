@@ -46,11 +46,12 @@ assert "still waiting" in run("renew", bid, ok=False)
 n = len(creates())
 
 # --- the prompt lapsed: renew sends the identical cart and links the two ---
-ledger_add(id=bid, status="expired", approve_by=ago(minutes=1))
+ledger_add(id=bid, status="expired", approve_by=ago(minutes=1), walk_cart={"v": 1, "at": ["#place"]})
 out = run("renew", bid); nid = re.search(r"(lsrq_\w+)\s+pending_approval", out).group(1)
 assert nid != bid and len(creates()) == n + 1
 assert "approve: https://app.link.com/" in out, out   # the card opens the new prompt's page in the same tap
 assert strip_volatile(creates()[-1]) == strip_volatile(creates()[-2]), "a renew must send exactly the same request"
+assert any(x["id"] == nid and x.get("walk_cart") == {"v": 1, "at": ["#place"]} for x in map(json.loads, (state / "buys.jsonl").read_text().splitlines())), "the cart its checkout is held to goes along"
 body = last_post(); nc = card(body)
 assert body.startswith("Asking Link again") and nc["renews"] == bid and nc["renew_until"] == c["renew_until"] and nc["agent"] == "tester"
 assert nc["amount"] == 1234 and nc["lines"] == c["lines"]

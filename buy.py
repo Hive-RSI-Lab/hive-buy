@@ -752,12 +752,13 @@ def steps_sha(f):
 def walk_check(path, name):
     """A real ask on a shop with a "steps" file: that file must have been walked by requote (its "walked" stamp), be unchanged since,
     and the shop's total and quoted day must be the ones the walk read. Else the Link card could be approved for a checkout the
-    steps no longer reach, or for a total nobody read at the order button. A shop with no "steps" is quoted by hand and not checked here."""
+    steps no longer reach, or for a total nobody read at the order button. A shop with no "steps" is quoted by hand and not checked here.
+    Returns the cart that walk read at the order button, which the checkout is held to (None: there is none)."""
     p = Path(path).expanduser()
     try: j = json.loads(p.read_text())
     except (OSError, ValueError) as e: die(f"--shops {path}: {e}")
     x = next((s for s in j.get("shops") or [] if isinstance(s, dict) and str(s.get("name") or "").strip()[:120].lower() == name.lower()), None)
-    if not x or not x.get("steps"): return
+    if not x or not x.get("steps"): return None
     steps = Path(str(x["steps"])).expanduser()
     if not steps.is_absolute(): steps = p.parent / steps
     fix = f"re-walk it with {CMD} buy requote {path} (a dry run to the order button, no card), then ask"
@@ -774,6 +775,12 @@ def walk_check(path, name):
         die(f"--shops: {name} says quoted {x.get('quoted')} but its walk was on {w.get('date')}: {fix}")
     if w.get("area") and (not x.get("area") or area_of(x["area"], name) != w["area"]):
         die(f"--shops: {name} says area {x.get('area') or 'nothing'} but its walk was for {w['area']}: {fix}")
+    if "cart" not in w: die(f"--shops: {name}'s walk on {w.get('date')} kept no cart to hold the checkout to: {fix}")
+    c = w["cart"]
+    if c is None: print(f"note: {name}'s page listed nothing its walk could keep, so the checkout can't tell whether the cart is still the one that was walked: look at it in the recording"); return None
+    if isinstance(c, dict) and c.get("v") == 1: die(f"--shops: {name}'s walk was made before a cart kept its delivery days: {fix}")
+    if not isinstance(c, dict) or c.get("v") != 2 or not c.get("frames"): die(f"--shops: {name}'s kept cart is damaged: {fix}")
+    return c
 def person_post(pid):
     """(the person's own post pid from the board, every post that came from their seat in its thread since then), or (None, []): not one from a
     limited sign-in or a door (`via`), and not a copy an agent passed on."""
@@ -1129,7 +1136,7 @@ def cmd_ask(a):
         if not mine.get("best") and not a.chosen:
             die(f"the best shop in --shops is {shops[0]['name']}, which takes Link: ask for it, or put {mine['name']} first and say why it is best")
         if not a.test:
-            walk_check(a.shops, mine["name"])   # its steps walked, unchanged, at this total and day
+            spec["walk_cart"] = walk_check(a.shops, mine["name"])   # its steps walked, unchanged, at this total and day
             if not mine.get("charges"): print(f"note: --shops doesn't say when {mine['name']} takes the money: read its terms or checkout page and set \"charges\" to one of {', '.join(CHARGES)}")
             if not shop_rules(spec["url"]): print(f"note: nobody has read {mine['name']}'s own rules in the last 30 days: read its robots.txt and front page for whether an agent may use its checkout, and save the answer in buy-rules.json, before you send this ask")
         spec.update(shops=shops, shops_why=why, chosen=a.chosen or None)
@@ -1189,7 +1196,7 @@ def create(spec, renews=None, first=None):
     if spec.get("test"): argv.append("--test")
     first = first or iso(); local = f"ask_{secrets.token_hex(6)}"
     base = {**{k: spec.get(k) for k in ("merchant", "url", "item", "detail", "amount", "currency", "shipping", "tax", "lines", "why", "thread", "test", "agent", "shops", "shops_why", "chosen")},
-            **{k: spec[k] for k in (*QUOTED, "deliver_to", "coupon") if spec.get(k)}, "expires_at": iso(exp), "approve_by": iso(now() + dt.timedelta(minutes=30)), "first_asked": first, **({"renews": renews} if renews else {})}
+            **{k: spec[k] for k in (*QUOTED, "deliver_to", "coupon", "walk_cart") if spec.get(k)}, "expires_at": iso(exp), "approve_by": iso(now() + dt.timedelta(minutes=30)), "first_asked": first, **({"renews": renews} if renews else {})}
     with held(local):   # on the books before Link hears of it: if this dies halfway, the sweep ends it
         record({"ev": "ask", "id": local, **base, "status": ASKING})
         try: j, err = link(*argv)
@@ -1332,7 +1339,7 @@ def renew(a):
                 if st in APPROVED_ONCE: record({"ev": "note", "id": b["id"], "unfetched": True})
                 die(f"Link would not cancel {b['id']}, which it says is {st or 'of unknown status'}: not asking a second time while the first may still be approved."
                     f" Try again in a few minutes ({link_no(b, err)})")
-    spec = {k: b.get(k) for k in ("merchant", "url", "item", "detail", "amount", "currency", "shipping", "tax", "lines", "why", "thread", "test", "agent", "shops", "shops_why", "chosen", *QUOTED)} | {"deliver_to": place} | ({"coupon": b["coupon"]} if b.get("coupon") else {})
+    spec = {k: b.get(k) for k in ("merchant", "url", "item", "detail", "amount", "currency", "shipping", "tax", "lines", "why", "thread", "test", "agent", "shops", "shops_why", "chosen", *QUOTED)} | {"deliver_to": place} | {k: b[k] for k in ("coupon", "walk_cart") if b.get(k)}
     try: nb = create(spec, renews=b["id"], first=b.get("first_asked") or iso(until - dt.timedelta(hours=RENEW_HOURS)))
     except SystemExit:   # Link refused it, or never heard of it. With no answer at all Link may have it: the mark stays until that prompt has lapsed
         if not any(o.get("renews") == b["id"] and o.get("status") == ASKING for o in buys().values()): record({"ev": "renewing", "id": b["id"], "renewed_by": None})
@@ -1543,14 +1550,17 @@ def checkout(a, b, lock):
     if any("$card." in str(x.get("value")) for x in todo if isinstance(x, dict)) and not any("place" in x for x in todo if isinstance(x, dict)):
         die("the steps type the card but have no place step: the order button is pressed by a place step only, which checks the total and writes the press down first")
     if cf and LONG.search(str(cf)): die("--contact: that path holds a number as long as a card number: rename the file")
+    # the cart the walk read, for the recorder to compare. A run that pays an order an earlier one made goes by that run's note (cart-checked.json)
+    kept = out / "walk-cart.json"; kept.unlink(missing_ok=True)
+    if b.get("walk_cart"): kept.touch(0o600); kept.write_text(json.dumps(b["walk_cart"]))
     with starting(b): record({"ev": "checkout", "id": b["id"], "status": STARTED, "checkout_exit": None})
     rc = 1; limit = float(env("BUY_RUN_MAX") or RUN_MAX)   # the recorder keeps a limit of its own a little later, for when this process is killed
     try:
         rc = run_node(["node", str(Path(__file__).resolve().parent / "buy_record.mjs"), "run", "--steps", a.steps, "--card", str(p),
-                       *(["--contact", str(cf)] if cf else []), *session, "--out", str(out), "--allow-host", host, "--max-total", total,
+                       *(["--contact", str(cf)] if cf else []), *session, "--out", str(out), "--allow-host", host, "--max-total", total, *(["--cart", str(kept)] if kept.is_file() else []),
                        "--currency", (b.get("currency") or "usd").lower(), "--ledger", str(LEDGER), "--buy-id", b["id"], "--limit", f"{limit + 30:.0f}"], keep=(lock,), limit=limit)
-        kept = rc in (0, 4, 5, 6) and (out / "checkout.webm").is_file()
-        record({"ev": "record", "id": b["id"], "recording_exit": rc, **({"recording": str(out / "checkout.webm")} if kept else {}),
+        filmed = rc in (0, 4, 5, 6) and (out / "checkout.webm").is_file()
+        record({"ev": "record", "id": b["id"], "recording_exit": rc, **({"recording": str(out / "checkout.webm")} if filmed else {}),
                 **({"contact": str(cf)} if cf else {})})
     finally: state = settle(get(b["id"], exact=True), rc)
     asked = state == CHECK   # the button was pressed: the owner has been asked to look, and it is theirs to close
@@ -1668,7 +1678,7 @@ def cmd_requote(a):
     A shop whose checkout is in another currency ("checkout_currency") needs --rate CUR=X to be rewritten. A shop with "session": true
     (its cart is in a signed-in account) is run with --session FILE, and only that shop: without --session it is a miss. Nothing else in the file
     changes; a shop that can't be re-quoted keeps its old total and date, and the exit is 1 so the stale quote is not missed.
-    A shop re-read clean is stamped "walked" (its steps file's hash, the total, the day): a real ask on it checks that stamp (walk_check)."""
+    A shop re-read clean is stamped "walked" (its steps file's hash, the total, the day, the cart): a real ask on it checks that stamp (walk_check)."""
     path = Path(a.shops).expanduser()
     try: j = json.loads(path.read_text())
     except (OSError, ValueError) as e: die(f"requote {a.shops}: {e}")
@@ -1710,6 +1720,8 @@ def cmd_requote(a):
         t = (res.get("place_check") or {}).get("totals")
         if t is None: miss("the steps have no place step, so no total was read"); continue
         if len(t) != 1: miss(f"{len(t)} totals read ({' / '.join(t) or 'none labelled'}), not one; read the shots in {out}"); continue
+        if res["place_check"].get("cart_read") is False:   # not the same as a page that lists nothing: the checkout would be held to no cart
+            miss(f"{'the page at the order button could not be read' if res['place_check'].get('button_found') else 'the order button the steps end at was not on the page'}, so its cart isn't known: look at the shots in {out}, then run it again"); continue
         read = money(t[0], f"{name}'s read total")
         new = round(read * rates[ccur]) if ccur else read
         note = f" ({ccur.upper()} {t[0]} at {rates[ccur]})" if ccur else ""
@@ -1717,7 +1729,11 @@ def cmd_requote(a):
         was = int(m[1]) * 100 + int((m[2] or "0").ljust(2, "0")) if m else None
         x["total"], x["quoted"] = f"{new / 100:.2f}", today; changed = True
         # the walk: what a real ask checks (walk_check), so a steps file edited after this run, or a total typed by hand, is refused
-        x["walked"] = {"steps": steps_sha(steps), "total": x["total"], "date": today}
+        # and the cart it read there, which the checkout is held to: hashed lines with no address in them (None: the page listed nothing)
+        try: cart = json.loads((out / "cart.json").read_text())
+        except (OSError, ValueError): cart = None
+        x["walked"] = {"steps": steps_sha(steps), "total": x["total"], "date": today, "cart": cart}
+        if not cart: print(f"{name}: its page listed nothing at the order button, so no cart is kept: look at the shots in {out}")
         print(f"{name}: {old} -> {new / 100:.2f} (quoted {today}){note}" + ("" if was is None or was == new else f", {'up' if new > was else 'down'} {abs(new - was) / 100:.2f}")
               + ("; \"note\" is not re-read: check it against the shots" if x.get("note") not in (None, "") else ""))
         # the province the run typed at the checkout: a real ask must be for the same one (right_place). Steps that type none leave a hand-written "area"
