@@ -104,6 +104,61 @@ run("wait", b); assert st(b)["status"] == "approved" and card(b).is_file()
 add(id=b, expires_at=ago(minutes=1)); assert st(b)["status"] == "expired" and not card(b).exists() and cancels(b) == 1
 assert "approved" in run("renew", b, code=1) and "renew_until" not in json.loads(run("show", b))
 
+# --- an answer with no status, or with a word nobody here knows, is no answer yet: still open and on the books, then canceled at Link once its time is up ---
+home, state = state, tmp / "h2odd"; ENV["HIVE_BUY_HOME"] = str(state)   # books of their own: what these ask for would use up the month's cap for the tests below
+def once(b, *a): run("wait", b, "--timeout", "0", *a)   # one look at Link
+mute_status, paid = fake / "nostatus", {"submitted": "was sent", "succeeded": "went through"}
+for word in ("", "in_review"):
+    for wake in ((), ("--wake",)):
+        b = ask(); n = nposts(); link_says(word); mute_status.touch() if not word else None
+        once(b, *wake); s = st(b); assert s["status"] == "pending_approval" and nposts() == n and not cancels(b), (word, wake, s)
+        mute_status.unlink(missing_ok=True); link_says("approved"); run("wait", b); assert st(b)["status"] == "approved" and card(b).is_file(), word   # the yes that follows still counts
+for gives_up in (lambda b: run("sweep"), lambda b: once(b, "--wake")):
+    b = ask(); link_says("in_review"); add(id=b, approve_by=ago(minutes=11)); n = nposts(); gives_up(b)
+    assert st(b)["status"] == "expired" and cancels(b) == 1 and nposts() == n + 1
+for word in ("in_review", "succeeded"):   # Link's first answer, to the ask itself
+    (fake / "born").write_text(word); link_says("pending_approval"); b = ask(); (fake / "born").unlink(); assert st(b)["status"] == "pending_approval"
+
+# --- Link says it was paid, and no checkout ran here: never "nothing bought"; the owner looks, and nothing is asked again ---
+def looks(b, word, n):
+    s = st(b); assert s["status"] == "check the order" and nposts() == n + 1 and not cancels(b) and not card(b).exists(), (word, s)
+    assert f"Link says its payment {paid[word]}" in last_post() and "nothing" not in last_post().split("```")[0].lower(), last_post()
+    assert "waits for the owner" in run("cancel", b, "--why", "done with it", code=1); k = nposts(); run("sweep"); assert nposts() == k
+for wake in ((), ("--wake",)):
+    b = ask(); link_says("succeeded"); n = nposts(); once(b, *wake); looks(b, "succeeded", n)
+    b = ask(); link_says("submitted"); n = nposts(); once(b, *wake); assert st(b)["status"] == "pending_approval" and nposts() == n   # Link may still turn it into a yes
+for word in paid:
+    b = ask(); link_says(word); add(id=b, approve_by=ago(minutes=11)); n = nposts(); run("sweep"); looks(b, word, n)
+    b = ask(); link_says(word); add(id=b, expires_at=ago(minutes=1)); n = nposts(); run("sweep"); looks(b, word, n)
+    b = ask(); link_says(word); add(id=b, approve_by=ago(minutes=1)); n = nposts(); assert "waits for the owner" in run("renew", b, code=1); looks(b, word, n)
+    b = ask(); link_says(word); add(id=b, status="expired", approve_by=ago(minutes=1)); n = nposts(); assert "waits for the owner" in run("renew", b, code=1); looks(b, word, n)
+    shop = st(b); assert "still waits for the owner" in ask(shop=shop["merchant"], url=shop["url"], code=1)
+
+# --- a yes that came with the answer to the ask wasn't the owner's: canceled at Link, no card fetched; one Link won't cancel is turned away later ---
+def refused(): err = ask(code=1); return err, st(re.search(r"lsrq_\w+", err).group())
+(fake / "born").write_text("approved"); link_says("approved"); n = nposts()
+err, s = refused(); assert "by itself" in err and s["status"] == "canceled" and s["was_approved"] and cancels(s["id"]) == 1 and not card(s["id"]).exists(), (err, s)
+assert nposts() == n + 1 and "Only your own yes counts" in last_post() and "nothing was bought" in last_post(), last_post()
+(fake / "cancel_fail").touch(); err, s = refused(); assert s["status"] == "pending_approval" and "decline it in your Link app" in last_post()
+(fake / "cancel_fail").unlink(); (fake / "born").unlink(); link_says("approved"); once(s["id"], "--wake"); assert st(s["id"])["status"] == "canceled" and not card(s["id"]).exists() and "can't" not in last_post()
+
+# --- approved, but the answer carries no card: looked at again, and without one it is canceled, never "checks out now" ---
+for wake in ((), ("--wake",)):
+    b = ask(); link_says("approved"); (fake / "no_card").write_text("2"); once(b, *wake); assert st(b)["status"] == "approved" and card(b).is_file() and not cancels(b)
+b = ask(); link_says("approved"); (fake / "no_card").write_text("99"); n = nposts(); once(b, "--wake"); (fake / "no_card").unlink(); s = st(b)
+assert s["status"] == "canceled" and s["was_approved"] and cancels(b) == 1 and nposts() == n + 1 and "Link gave no card with its yes" in last_post() and "checks out now" not in last_post(), (s, last_post())
+
+# --- Link answers the cancel, and the answer doesn't say it is canceled: never "canceled at Link" here ---
+cs = fake / "cancel_says"
+for word in ("", "approved", "in_review", "submitted", "succeeded"):
+    b = approved(); cs.write_text(word); out = run("cancel", b, code=1); s = st(b); assert "didn't confirm" in out and "didn't confirm" in last_post() and s["status"] != "canceled" and not s.get("revoked"), (word, out, s)
+    b = ask(); add(id=b, approve_by=ago(minutes=11)); n = nposts(); run("sweep"); assert st(b)["status"] == "pending_approval" and nposts() == n, word
+    cs.unlink(); link_says("pending_approval"); run("sweep"); assert st(b)["status"] == "expired" and nposts() == n + 1, word
+for word, over in (("succeeded", True), ("submitted", False), ("approved", False)):   # after a buy that went through, a paid request is over
+    b = approved(); cs.write_text(word); run("done", b, "--recording", str(video), "--receipt", str(receipt)); cs.unlink()
+    assert bool(st(b).get("revoked")) == over and ("didn't confirm" in last_post()) != over, (word, last_post())
+state = home; ENV["HIVE_BUY_HOME"] = str(state); link_says("pending_approval")
+
 # --- giving up on a prompt Link still holds open: it ends here only once it is canceled there, or Link says it is over ---
 def same_ask():
     """An open ask and the arguments that ask for the same thing once more."""
