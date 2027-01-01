@@ -4,7 +4,8 @@ import json, os, sys
 d = os.environ["FAKE_LINK_DIR"]; a = sys.argv[1:]
 open(os.path.join(d, "argv.jsonl"), "a").write(json.dumps(a) + "\n")
 def opt(k): return a[a.index(k) + 1] if k in a else None
-st = lambda: open(os.path.join(d, "status")).read().strip() if os.path.exists(os.path.join(d, "status")) else "pending_approval"
+# an empty file is one a test is writing just now: not answered yet
+st = lambda: (open(os.path.join(d, "status")).read().strip() if os.path.exists(os.path.join(d, "status")) else "") or "pending_approval"
 def buffer(when):   # a file buffer_create or buffer_retrieve holds the fields that answer carries, as JSON
     f = os.path.join(d, "buffer_" + when); return json.loads(open(f).read()) if os.path.exists(f) else {}
 if a[:2] == ["auth", "status"]: print(json.dumps([{"authenticated": not os.path.exists(os.path.join(d, "signed_out"))}]))

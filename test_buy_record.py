@@ -511,6 +511,51 @@ def live():
     def tick10():
         # and beside the approved total these go through too, once
         boxSent("ckrootok", "box&shadow", box); boxSent("ckrootoutok", "box&shadow=out", {"click": "#words"}); boxSent("cklabelok", "list&lab=in", land)
+    def unseen():
+        # a choice the hold never saw may have ordered at any total: the run stops and the owner looks
+        out, o = go("ckunseen", byBox("list&lab=lie", {"select": "#lie", "value": "CA"}), 4, ("not seen on the list whose total was read", "may have ordered")); assert opened(o) == 1 and "Nothing was pressed" not in o, o
+    byClick = lambda h, *x: [{"goto": page + "pay&touch=first&" + h}, {"wallet": "no-card"}, card, *x, CONFIRM]
+    click, none = {"click": "#pay"}, {"place": "#none"}
+    def letgo():
+        # a page that orders as a key comes back up, at a total it raised on the key's way down: nothing is ordered, and the owner looks
+        for k in ("ArrowDown", "F2"):
+            out, o = go("clkey" + k, byKey("up&fee=key", {"press": k, "on": "#zip"}), 4, ("changed while the key was being pressed", "may have ordered")); assert opened(o) == 0 and "Nothing was pressed" not in o, (k, o)
+    def letgo2():
+        # the same as the mouse button comes back up, for a click and for the order button; and one that raised it one event before
+        for i, (h, x, says) in enumerate((("at=pointerup&fee=touch", (click, none), "may have ordered"), ("at=mouseup&fee=down", (click, none), "may have ordered"),
+                                          ("at=mouseup&fee=down", ({"place": "#pay"},), "WAS pressed"), ("at=mousedown&fee=touch", (click, none), "may have ordered"))):
+            out, o = go(f"clmouse{i}", byClick(h, *x), 4, ("changed while its order button was being pressed", says)); assert opened(o) == 0 and "Nothing was pressed" not in o, (h, x, o)
+    def letgo3():
+        # beside the approved total they go through, once
+        for k in ("ArrowDown", "F2"): sent("clok" + k, "up", {"press": k, "on": "#zip"})
+        for t in ("pointerup", "mouseup"):
+            out, o = go("clok" + t, byClick("at=" + t, click, none), 4, "may have ordered"); assert opened(o) == 1 and "held back" not in o and "Nothing was pressed" not in o, (t, o)
+    def letgo4():
+        # a line break typed first into a field that is drawn again for over 30 s, on a page that may have seen the key: not pressed again after that
+        out, o = go("clbreak", byKey("key&touch=rewritten&restless=36000", {"type": "#zip", "value": "\n"}), 4, ("could not be pressed to the end", "may have ordered")); assert opened(o) == 0 and "Nothing was pressed" not in o, o
+    byField = lambda h, *x: [{"goto": page + "pay&pop&field=" + h}, {"wallet": "no-card"}, card, *x, CONFIRM]
+    down, line, odd = {"press": "ArrowDown", "on": "#odd"}, {"type": "#odd", "value": "94107\n"}, {"click": "#odd"}
+    def fieldHeld(name, h, x, what="its order button", says="may have ordered"):
+        out, o = go(name, byField(h, *x), 4, (f"changed while {what} was being ", says)); assert opened(o) == 0 and "Nothing was pressed" not in o, (h, x, o)
+    def fieldSent(name, h, x):
+        out, o = go(name, byField(h, *x), 4, "may have ordered"); assert opened(o) == 1 and "Nothing was pressed" not in o and "held back" not in o, (h, x, o)
+    def letgo5():
+        # a page that orders on a field's own change, at a total it raised on the key or on the field's input: an arrow in a list, a typed line break
+        for i, (h, x) in enumerate((("list&raise=keydown", down), ("list&raise=input", down), ("text&raise=keypress", line))): fieldHeld(f"clchange{i}", h, (x, none), "the key")
+    def letgo6():
+        # a click on a list that stands open, or on a slider
+        for h, x in (("open", {"click": "#ca"}), ("range", odd)): fieldHeld("clinput" + h, h + "&raise=input", (x, none))
+    def letgo7():
+        # a button whose form goes out after the click that raised the total, and a list that sends its form
+        fieldHeld("clsend", "send&raise=click", (odd, none)); fieldHeld("clsendplace", "send&raise=click", ({"place": "#odd"},), says="WAS pressed")
+        fieldHeld("clauto", "auto&raise=input", ({"select": "#odd", "value": "CA"}, none), "the choice")
+    def letgo8():
+        # beside the approved total each goes through, once
+        for h, x in (("list", down), ("text", line), ("open", {"click": "#ca"}), ("range", odd)): fieldSent("clfield" + h, h, (x, none))
+    def letgo9():
+        # the forms too, and a button that no longer names the total once it is pressed
+        fieldSent("clautook", "auto", ({"select": "#odd", "value": "CA"}, none)); fieldSent("clbusy", "send&busy", (odd, none))
+        out, o = go("clbusyplace", [{"goto": page + "pay&field=send&busy"}, {"wallet": "no-card"}, card, {"place": "#odd"}, CONFIRM], 0); assert json.loads((out / "card-used.json").read_text())["placed"], o
     sub, tail = {"click": "#submit"}, [{"goto": page + "pay"}, card, {"place": "#pay"}, CONFIRM]
     def coupon2():
         # --- the run that pays, after run 1 left its note in the buy's folder ---
@@ -1061,7 +1106,7 @@ def live():
     # and a few parts named on the command line; the part "after" is everything below live()
     from concurrent.futures import ThreadPoolExecutor
     with ThreadPoolExecutor(int(os.environ.get("BUY_TEST_JOBS") or 6)) as ex:
-        parts = (coupon, redrawn, moved, moved2, moved3, fee, fee2, menus, touch, touch2, touch3, hover, gone, enter, enter2, enter3, enter4, tick, tick2, tick3, tick4, tick5, tick6, tick7, tick8, tick9, tick10, coupon2, coupon3, coupon4, coupon5, whole, totals, totals2, button, pressing, pressing2, pressing3, pressing4, mask, hosts, scans, dry, contact, session, noconf, refused, refused2, takenover, typing, reread, lastkey, lastkey2, lastkey3, deadbutton, deadbutton2, unread, tall,
+        parts = (coupon, redrawn, moved, moved2, moved3, fee, fee2, menus, touch, touch2, touch3, hover, gone, enter, enter2, enter3, enter4, tick, tick2, tick3, tick4, tick5, tick6, tick7, tick8, tick9, tick10, unseen, letgo, letgo2, letgo3, letgo4, letgo5, letgo6, letgo7, letgo8, letgo9, coupon2, coupon3, coupon4, coupon5, whole, totals, totals2, button, pressing, pressing2, pressing3, pressing4, mask, hosts, scans, dry, contact, session, noconf, refused, refused2, takenover, typing, reread, lastkey, lastkey2, lastkey3, deadbutton, deadbutton2, unread, tall,
                  guards, savebox, savebox2, savebox3, cents, tds, tds2, orderpress, orderpress2, orderpress3, orderpress4, orderpress5, orderpress6, orderpress7); only = sys.argv[1:]
         assert not set(only) - {t.__name__ for t in parts}, f"parts: {' '.join(t.__name__ for t in parts)}"
         for f in [ex.submit(t) for t in parts if not only or t.__name__ in only]: f.result()

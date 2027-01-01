@@ -865,15 +865,19 @@ export function judge(text, { max, total = null, currency = 'usd' }) {
 // it showed when the total was read, under 3 s ago. A shop can switch its button off after that reading, work out another total, and
 // switch the button on again; a click waits for the button, not for the total. It sees the frames of the button's own site; what
 // another site's frame shows was read under 3 s ago. It decides on the pointer's way down, and the rest of that press goes the same way.
-// Amounts that change between the way down and the click hold back the click alone (late): the page has seen part of a press by then.
-// With max (a click that may only be opening a menu with prices in it) that takes a new amount of money above max, in cents
+// Amounts that change after the way down hold back whatever is left of the press, the button's way up too (late): the page has seen part
+// of a press by then, and a page may order on any part of it.
+// Before the order button (not exact) that takes a new amount of money above max, in cents: a click may only be opening a menu with prices in it
 // FIRST puts its listeners in every document before the page's own scripts run, so no listener of the page sees a press before it does.
 // A page that writes itself anew (document.open) drops them: they are then put back when the button is armed, and a listener the page set
 // in between may have seen a press that is held back (first: false). Every touch the page may have seen is told to the run (say)
 // With key the press is a key: Enter in a field sends its form, Enter or Space presses a button. It is decided on the key's way down, and
-// what the browser makes of it (the keypress, the click or the submit) is held back when the amounts changed since (late)
-// A click on a box ticks it, and then the page gets an input and a change: those are held back the same way. A choice from a list (how:
-// 'choose') is made by the run's own script, so its input and change are all the page gets, and it is decided on the input
+// what follows (the keypress, the click or the submit, and the key's way up) is held back when the amounts changed since (late)
+// What a click or a key does to a field comes after it, as an input and a change: a box ticked, an arrow in a list, a click on a slider, a typed
+// line break. Those are held back the same way, and so is the form a click sends. A choice from a list (how: 'choose') is made by the run's own
+// script, so its input and change, and a form the page sends on them, are all the page gets, and it is decided on the input
+// exact (the order button): any other amount on the page holds the rest back. Not for the form its click sends: a page may draw that button
+// anew by then ("Pay $50.61" becomes "Please wait"), so there it takes a new amount above max too
 // A change inside a shadow root never gets to the window, so every root on a touch's way is listened to as well, from that touch on
 const FIRST = (e, key) => {
   if (window[key]) return;
@@ -881,7 +885,7 @@ const FIRST = (e, key) => {
   g.say = () => say(key); g.put = (to = window) => { for (const t of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click', 'input', 'change', 'keydown', 'keypress', 'keyup', 'submit']) to.addEventListener(t, see, true); };  // one that is still there keeps its place
   g.put(); window.addEventListener(key, () => { g.there = true; });
 };
-const GATE = (e, [key, money, max, how]) => {
+const GATE = (e, [key, money, max, how, exact]) => {
   const keyed = how === 'key', choose = how === 'choose', list = choose ? (e.matches('select') ? e : e.closest('label')?.control || e) : null;  // the list that selectOption takes
   const figures = () => {
     const out = [], go = (w) => { try { out.push(...((w.document.body && w.document.body.innerText) || '').match(new RegExp(money, 'g')) || []); } catch {} for (let i = 0; i < w.length; i++) go(w[i]); };
@@ -916,15 +920,15 @@ const GATE = (e, [key, money, max, how]) => {
     for (const r of ev.composedPath()) if (r.nodeType === 11) g.put(r);
     if (!(ev.isTrusted || choose)) return;
     const told = ev.type === 'input' || ev.type === 'change', at = ev.composedPath()[0];
-    if (choose ? !told || at !== list : told ? !/^(?:checkbox|radio)$/.test(at.type) : ev.type !== 'click' && /^(?:key|submit)/.test(ev.type) !== keyed) return;
+    if (choose && (told ? at !== list : ev.type !== 'submit')) return;
     const down = ev.currentTarget === window && ev.type === (choose ? 'input' : keyed ? 'keydown' : 'pointerdown');
     if (down) g.held = (keyed && g.held) || figures() !== g.was || performance.now() - g.at > 3000;  // (Control, then Enter: held from the first one on)
     if (down && !(g.held && g.first)) { g.seen = true; g.say(); }
-    if (['click', 'input', 'change', 'keypress', 'submit'].includes(ev.type) && !g.held && !g.late) g.late = figures() !== g.was && (g.max == null || over(lines(), [...g.lines], g.max));
+    if (!down && !g.held && !g.late) g.late = figures() !== g.was && ((exact && ev.type !== 'submit') || over(lines(), [...g.lines], max));
     if (g.held || g.late) { ev.preventDefault(); ev.stopImmediatePropagation(); }
   };
   g.put();
-  Object.assign(g, { on: true, held: false, late: false, seen: false, max, at: performance.now(), was: figures(), lines: lines() });
+  Object.assign(g, { on: true, held: false, late: false, seen: false, at: performance.now(), was: figures(), lines: lines() });
   return g.first;
 };
 
@@ -1241,7 +1245,7 @@ async function run(a) {
     touched = false;
     for (let end = Date.now() + 30000, lost = null; ;) {
       await read.btn.evaluate(FIRST, gateKey);  // only for a document that somehow came up without it
-      const first = await read.btn.evaluate(GATE, [gateKey, MONEY.source, opts.total == null ? opts.max : null, opts.key ? 'key' : choose ? 'choose' : '']);
+      const first = await read.btn.evaluate(GATE, [gateKey, MONEY.source, opts.max, opts.key ? 'key' : choose ? 'choose' : '', opts.total != null]);
       const bad = judged(await pageText(page), opts);
       if (bad) { const w = `${bad}: the page changed it just as ${the} was to be ${made}`; await open(); throw touched ? late(w + SAW) : unpressed(w); }
       if (lost) {
@@ -1284,8 +1288,9 @@ async function run(a) {
       const read = await pin(l, first); if (!read.btn && i < 2) { await l.waitFor({ timeout: 30000 }); continue; }
       if (!read.btn) throw new Stop(`step ${n + 1}: ${what} could not be held to press it. Nothing pressed` + (maybe() ? '. ' + MAYBE : ''));
       try { await pressHeld(read, l, { max: maxC, currency, key, ...more }); return; }
-      catch (e) { if ((e.unpressed || e.late) && maybe()) e.message += '. ' + MAYBE; if (i === 2 || e instanceof Stop || await read.kept()) throw e;
-        if (touched) throw new Stop(`the page changed to another one after it had seen ${more.choose != null ? 'part of the choice' : `the press of ${key ? 'the key' : more.tick != null ? 'the box' : 'its button'}`}` + (maybe() ? '. ' + MAYBE : '')); }  // another page came up before the press: its own button, its own total
+      catch (e) { if ((e.unpressed || e.late) && maybe()) e.message += '. ' + MAYBE; if (e instanceof Stop || await read.kept()) throw e;
+        if (touched) throw new Stop(`the page changed to another one after it had seen ${more.choose != null ? 'part of the choice' : `the press of ${key ? 'the key' : more.tick != null ? 'the box' : 'its button'}`}` + (maybe() ? '. ' + MAYBE : ''));
+        if (i === 2) throw e; }  // another page came up before the press: its own button, its own total
     }
   };
   // what check() and uncheck() do, with the press held: a box that is already as wanted isn't touched, and one that doesn't change stops the run
@@ -1428,8 +1433,8 @@ async function run(a) {
     for (let i = 0; ; i++) {
       top = await page.evaluateHandle(() => document); h = await el.elementHandle({ timeout: 30000 });
       const no = await takenNow(); if (no) return no;
-      try { if (first === undefined) await h.focus(); else { start(); await (buys(first) ? pressBuy(now, el, 'the field', 'Enter') : h.type(first, { delay: 40 })); } break; }  // a field drawn again before its first key: find it again
-      catch (e) { if (i >= 5 || !/not attached/i.test(e.message)) throw e; }
+      try { if (first === undefined) await h.focus(); else { start(); await (buys(first) ? pressBuy(now, el, 'the field', 'Enter') : h.type(first, { delay: 40 })); } break; }  // a field drawn again before its first key: find it again. Not after a Stop, which also names the field that was gone: the page may have seen that key
+      catch (e) { if (i >= 5 || e instanceof Stop || !/not attached/i.test(e.message)) throw e; }
     }
     for (const [i, c] of rest.entries()) {
       if (!(await same(top)) || !(await same(h))) return await takenNow() || 'the page changed to another one';
