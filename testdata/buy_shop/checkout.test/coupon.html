@@ -18,6 +18,7 @@
 // the box stay outside it, and a click on them ticks the box). lab=in|for: the list sits in a label that belongs to another field. Then
 // fee=down is as the mouse goes down on the box, or on the list's input; fee=click: as the box is clicked; fee=wait: the box or the list is
 // switched off, and 1.5 s after the card is typed it comes on beside the total of $160.61 (to=another one)
+// calm: ticking or choosing orders nothing. exp: two lists for the card's expiry, and the page says what was chosen. exp=short: as 01 and 30. exp=zero: the months by name, with the values 00 to 11
 // lab=lie: the list's label tells the page's scripts that it belongs to another list
 // redraw=MS: the order button is drawn again every MS milliseconds. restless=MS: the ZIP field is, for that long after the card is typed
 // hover=ID: that button is drawn again when the mouse comes over it, once, or with each: every time the mouse comes to it anew
@@ -27,6 +28,8 @@
 // on the key's way down. field=list|open|text|range: a list, one that stands open, a text field or a slider, whose change orders. field=send: a
 // button that sends a form, which orders; busy: it then says "Please wait". field=auto: a list that sends its form on its input. raise=EVENT:
 // the total becomes $160.61 on that event there (a key: only Enter or Arrow Down). fee=touch: as the mouse goes down on the order button, one event sooner than fee=down
+// sheet: a button opens an address sheet with two fields, which closes when the keyboard goes out of it. wake: a ZIP field that is off until the card field is left
+// offer=change|blur: a line about orders over $500.00 comes up as the card field changes or is left, and the order button is off until it is left
 const v = document.getElementById('v'), h = new URLSearchParams(location.hash.slice(1)), g = (k, d) => h.get(k) ?? d;
 const w = g('w') === 'card' ? '<p>Visa ending in 4242</p>' : g('w') === 'balance' ? '<p>Account balance: $12.50</p>' : '';
 const more = h.has('more') ? '<p id="more">' + h.get('more') + '</p>' : '';
@@ -60,11 +63,17 @@ if (h.has('order')) {
   if (g('lab') === 'lie') { s.innerHTML = '<label id="lie">Country ' + s.innerHTML + '</label>'; const other = s.querySelector('select').cloneNode(true); Object.defineProperty(HTMLLabelElement.prototype, 'control', { get: () => other }); }
   else if (h.has('lab')) s.innerHTML = (g('lab') === 'in' ? '<label>Country <input size="3"> ' : '<input id="other" size="3"><label for="other">') + s.innerHTML + '</label>';
   const pay = document.getElementById('pay'), host = document.createElement('div'); pay.before(host); (h.has('shadow') ? host.attachShadow({ mode: 'open' }) : host).append(s);
-  const b = s.querySelector(list ? 'select' : 'input, span'); b.checked = h.has('ticked'); b.onchange = () => pay.click();
+  const b = s.querySelector(list ? 'select' : 'input, span'); b.checked = h.has('ticked'); b.onchange = h.has('calm') ? null : () => pay.click();
   if (g('shadow') === 'out') { const out = document.createElement('p'); out.id = 'words'; out.textContent = 'I agree to the terms'; out.onclick = () => b.click(); host.after(out); }
   if (g('order') === 'drawn') b.onclick = () => { open('?new#list'); setTimeout(() => b.setAttribute('aria-checked', 'true'), 300); };
   if (g('fee') === 'down') b[list ? 'oninput' : 'onmousedown'] = fee; if (g('fee') === 'click') b.onclick = fee;
   if (g('fee') === 'wait') { b.disabled = true; cc.addEventListener('input', () => { if (cc.value.length === 16) setTimeout(() => { document.querySelector('b').textContent = '$' + g('to', '160.61'); b.disabled = false; }, 1500); }); }
+}
+if (h.has('exp')) {
+  const s = document.createElement('p'), y = new Date().getFullYear(), short = g('exp') === 'short', opts = (l) => l.map((x) => `<option>${x}</option>`).join(''); document.getElementById('pay').before(s);
+  s.innerHTML = `<select id="mm">${opts(['MM', ...[...Array(12).keys()].map((x) => short ? String(x + 1).padStart(2, '0') : x + 1)])}</select> <select id="yyyy">${opts(['YYYY', ...Array(10).keys()].map((x) => x === 'YYYY' ? x : short ? String(x + y).slice(-2) : x + y))}</select> <i></i>`;
+  if (g('exp') === 'zero') s.querySelector('#mm').innerHTML = '<option value="">Month</option>' + [...Array(12).keys()].map((x) => `<option value="${String(x).padStart(2, '0')}">${new Date(2027, x, 15).toLocaleString('en', { month: 'long' })}</option>`).join('');
+  s.onchange = () => { s.querySelector('i').textContent = 'Expires ' + [...s.querySelectorAll('select')].map((e) => e.value).join(' in '); };
 }
 if (g('fee') === 'blur') cc.onblur = fee; if (g('fee') === 'later') cc.onblur = () => setTimeout(fee, 0);
 if (g('fee') === 'down' && !h.has('order')) document.querySelector('#submit, #pay').onmousedown = fee;
@@ -86,6 +95,22 @@ if (h.has('enter')) {
     c.port1.onmessage = () => { const o = document.getElementById('zip'); o.replaceWith(o.cloneNode()); if (Date.now() < end) c.port2.postMessage(0); }; c.port2.postMessage(0);
   });
   if (how === 'away') { const f = document.createElement('iframe'); pay.after(f); f.contentDocument.body.innerHTML = '<input>'; f.contentWindow.addEventListener('keydown', key); z.onfocus = () => { f.contentWindow.focus(); f.contentDocument.querySelector('input').focus(); }; }
+}
+if (h.has('left')) {  // the page orders as the card field is left: by a click or a form its script sends (own: in the same moment, soon: right after it), when it gets that
+  // the field is left (blur, out: after a fee that came as the field changed). alone: with no fee. next: as the field after it is left
+  const how = g('left'), pay = document.getElementById('pay'), f = h.has('next') ? document.getElementById('zip') : cc, due = h.has('alone') ? () => {} : fee;
+  if (how === 'own') f.onblur = () => { due(); pay.click(); }; if (how === 'soon') f.onblur = () => { due(); setTimeout(() => pay.click(), 0); };
+  if (how === 'blur') { f.onchange = due; f.onblur = () => pay.click(); } if (how === 'out') { f.onchange = due; f.addEventListener('focusout', () => open('?new#list')); }
+  if (how === 'form') { const o = document.createElement('form'); v.before(o); o.append(v); o.onsubmit = (e) => { e.preventDefault(); open('?new#list'); }; pay.type = 'button'; f.onblur = () => { due(); o.requestSubmit(); }; }
+}
+if (h.has('sheet')) {
+  const s = document.createElement('p'), pay = document.getElementById('pay'); s.innerHTML = '<button id="edit">Edit address</button> <span id="sheet" hidden><input id="a1"> <input id="a2"></span>'; pay.before(s);
+  const d = s.querySelector('#sheet'); s.querySelector('#edit').onclick = () => { d.hidden = false; d.firstChild.focus(); }; d.addEventListener('focusout', (e) => { if (!d.contains(e.relatedTarget)) d.hidden = true; });
+}
+if (h.has('wake')) { const z = document.createElement('input'); z.id = 'zip'; z.disabled = true; document.getElementById('pay').before(z); cc.addEventListener('blur', () => { z.disabled = false; }); }
+if (h.has('offer')) {
+  const pay = document.getElementById('pay'), say = () => { const p = document.createElement('p'); p.textContent = 'Free shipping on orders over $500.00'; v.append(p); }; pay.disabled = true;
+  if (g('offer') === 'change') cc.onchange = say; cc.onblur = () => { if (g('offer') === 'blur') say(); pay.disabled = false; };
 }
 if (h.has('field')) {
   const how = g('field'), f = document.createElement('form'), pay = document.getElementById('pay'), opts = '<option>Country</option><option value="CA" id="ca">Canada</option>'; f.onsubmit = (e) => { e.preventDefault(); pay.click(); };
