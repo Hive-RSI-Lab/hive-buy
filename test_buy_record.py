@@ -472,6 +472,45 @@ def live():
         sent("cenl", "form", {"type": "#zip", "value": "94107\n"}); sent("cespace", "form", {"press": "Space", "on": "#pay"})
         # one that only opens the review page: the order button there is pressed as always
         out, o = go("cenext", [{"goto": page + "pay&enter=next"}, {"wallet": "no-card"}, card, zipEnter, {"waitFor": "body:not(:has(#zip)) #pay"}, {"place": "#pay"}, CONFIRM], 0); assert json.loads((out / "card-used.json").read_text())["placed"], o
+    box, lab, land = {"check": "#agree"}, {"check": "#lab"}, {"select": "#land", "value": "CA"}
+    byBox = lambda h, *x: [{"goto": page + "pay&pop&order=" + h}, {"wallet": "no-card"}, card, *x, {"place": "#none"}, CONFIRM]
+    def boxHeld(name, h, x, says):  # nothing is ordered, and the run says why
+        box, pressed = ("choice", "made") if x is land else ("box", "pressed")
+        out, o = go(name, byBox(h, x), 4, [w.replace("BOX", box).replace("PRESSED", pressed) for w in says]); assert opened(o) == 0, (h, x, o); return o
+    def boxSent(name, h, x, n=1):
+        out, o = go(name, byBox(h, x), 4, "may have ordered"); assert opened(o) == n and "Nothing was pressed" not in o and "held back" not in o, (h, x, o)
+    before, during = ("160.61", "just as the BOX was to be PRESSED", "Nothing was pressed"), ("changed while the BOX was being PRESSED", "may have ordered")
+    def tick():
+        # ticking a box or choosing from a list with the card in can order as a click can: never at a total the page changed just before it
+        for i, (h, x) in enumerate((("box&fee=blur", box), ("box&fee=wait", lab))): boxHeld(f"ckfee{i}", h, x, before)
+    def tick2():
+        for i, (h, x) in enumerate((("box&ticked&fee=blur", {"uncheck": "#agree"}), ("list&fee=wait", land))): boxHeld(f"ckfeeb{i}", h, x, before)
+    def tick3():
+        # changed by the page itself as the box goes down or is clicked: the page isn't told the rest
+        for f in ("down", "click"): assert "Nothing was pressed" not in boxHeld("ckdown" + f, "box&fee=" + f, box, during)
+    def tick4():
+        # or as the list tells of its choice, in a shadow root too
+        for f in ("", "&shadow"): assert "Nothing was pressed" not in boxHeld("ckland" + f[1:], "list&fee=down" + f, land, during)
+    def tick5():
+        # beside the approved total each goes through, once
+        boxSent("ckbox", "box", box); boxSent("cklab", "box", lab); boxSent("ckoff", "box&ticked", {"uncheck": "#agree"})
+    def tick6():
+        # a box that is already as wanted isn't touched; one drawn by a script may show its tick later
+        boxSent("ckason", "box&ticked", box, 0); boxSent("ckdrawn", "drawn", box); boxSent("cklist", "list", land)
+    def tick7():
+        # one that only comes on later, at the approved total, is waited for; and the order button is pressed as always after a tick
+        boxSent("cklate0", "list&fee=wait&to=50.61", land); boxSent("cklate1", "box&fee=wait&to=50.61", box)
+        out, o = go("ckplace", [{"goto": page + "pay&order=box&ticked"}, {"wallet": "no-card"}, card, box, {"place": "#pay"}, CONFIRM], 0); assert json.loads((out / "card-used.json").read_text())["placed"], o
+    def tick8():
+        # a box in a shadow root, whose change never gets to the window: clicked itself, or by the words beside it that are outside the root
+        boxHeld("ckroot", "box&shadow&fee=click", box, during)
+        out, o = go("ckrootout", byBox("box&shadow=out&fee=click", {"click": "#words"}), 4, ("changed while its order button was being pressed", "may have ordered")); assert opened(o) == 0, o
+    def tick9():
+        # a list in a label that belongs to another field is the one that is held, not that field
+        for w in ("in", "for"): boxHeld("cklabel" + w, "list&fee=down&lab=" + w, land, during)
+    def tick10():
+        # and beside the approved total these go through too, once
+        boxSent("ckrootok", "box&shadow", box); boxSent("ckrootoutok", "box&shadow=out", {"click": "#words"}); boxSent("cklabelok", "list&lab=in", land)
     sub, tail = {"click": "#submit"}, [{"goto": page + "pay"}, card, {"place": "#pay"}, CONFIRM]
     def coupon2():
         # --- the run that pays, after run 1 left its note in the buy's folder ---
@@ -1022,7 +1061,7 @@ def live():
     # and a few parts named on the command line; the part "after" is everything below live()
     from concurrent.futures import ThreadPoolExecutor
     with ThreadPoolExecutor(int(os.environ.get("BUY_TEST_JOBS") or 6)) as ex:
-        parts = (coupon, redrawn, moved, moved2, moved3, fee, fee2, menus, touch, touch2, touch3, hover, gone, enter, enter2, enter3, enter4, coupon2, coupon3, coupon4, coupon5, whole, totals, totals2, button, pressing, pressing2, pressing3, pressing4, mask, hosts, scans, dry, contact, session, noconf, refused, refused2, takenover, typing, reread, lastkey, lastkey2, lastkey3, deadbutton, deadbutton2, unread, tall,
+        parts = (coupon, redrawn, moved, moved2, moved3, fee, fee2, menus, touch, touch2, touch3, hover, gone, enter, enter2, enter3, enter4, tick, tick2, tick3, tick4, tick5, tick6, tick7, tick8, tick9, tick10, coupon2, coupon3, coupon4, coupon5, whole, totals, totals2, button, pressing, pressing2, pressing3, pressing4, mask, hosts, scans, dry, contact, session, noconf, refused, refused2, takenover, typing, reread, lastkey, lastkey2, lastkey3, deadbutton, deadbutton2, unread, tall,
                  guards, savebox, savebox2, savebox3, cents, tds, tds2, orderpress, orderpress2, orderpress3, orderpress4, orderpress5, orderpress6, orderpress7); only = sys.argv[1:]
         assert not set(only) - {t.__name__ for t in parts}, f"parts: {' '.join(t.__name__ for t in parts)}"
         for f in [ex.submit(t) for t in parts if not only or t.__name__ in only]: f.result()

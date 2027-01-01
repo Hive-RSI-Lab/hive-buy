@@ -872,13 +872,17 @@ export function judge(text, { max, total = null, currency = 'usd' }) {
 // in between may have seen a press that is held back (first: false). Every touch the page may have seen is told to the run (say)
 // With key the press is a key: Enter in a field sends its form, Enter or Space presses a button. It is decided on the key's way down, and
 // what the browser makes of it (the keypress, the click or the submit) is held back when the amounts changed since (late)
+// A click on a box ticks it, and then the page gets an input and a change: those are held back the same way. A choice from a list (how:
+// 'choose') is made by the run's own script, so its input and change are all the page gets, and it is decided on the input
+// A change inside a shadow root never gets to the window, so every root on a touch's way is listened to as well, from that touch on
 const FIRST = (e, key) => {
   if (window[key]) return;
   const g = e ? { first: false } : {}, say = console.debug.bind(console), see = (ev) => g.see && g.see(ev); Object.defineProperty(window, key, { value: g });
-  g.say = () => say(key); g.put = () => { for (const t of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click', 'keydown', 'keypress', 'keyup', 'submit']) window.addEventListener(t, see, true); };  // one that is still there keeps its place
+  g.say = () => say(key); g.put = (to = window) => { for (const t of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click', 'input', 'change', 'keydown', 'keypress', 'keyup', 'submit']) to.addEventListener(t, see, true); };  // one that is still there keeps its place
   g.put(); window.addEventListener(key, () => { g.there = true; });
 };
-const GATE = (e, [key, money, max, keyed]) => {
+const GATE = (e, [key, money, max, how]) => {
+  const keyed = how === 'key', choose = how === 'choose', list = choose ? (e.matches('select') ? e : e.closest('label')?.control || e) : null;  // the list that selectOption takes
   const figures = () => {
     const out = [], go = (w) => { try { out.push(...((w.document.body && w.document.body.innerText) || '').match(new RegExp(money, 'g')) || []); } catch {} for (let i = 0; i < w.length; i++) go(w[i]); };
     go(window.top); return out.join('|');
@@ -908,12 +912,15 @@ const GATE = (e, [key, money, max, keyed]) => {
   const g = window[key];
   if (g.first !== false) { g.there = false; window.dispatchEvent(new Event(key)); g.first = g.there; }  // dropped once, never first again
   g.see = (ev) => {
-    if (!g.on || !ev.isTrusted) return;
-    if (ev.type !== 'click' && /^(?:key|submit)/.test(ev.type) !== keyed) return;
-    const down = ev.type === (keyed ? 'keydown' : 'pointerdown');
+    if (!g.on) return;
+    for (const r of ev.composedPath()) if (r.nodeType === 11) g.put(r);
+    if (!(ev.isTrusted || choose)) return;
+    const told = ev.type === 'input' || ev.type === 'change', at = ev.composedPath()[0];
+    if (choose ? !told || at !== list : told ? !/^(?:checkbox|radio)$/.test(at.type) : ev.type !== 'click' && /^(?:key|submit)/.test(ev.type) !== keyed) return;
+    const down = ev.currentTarget === window && ev.type === (choose ? 'input' : keyed ? 'keydown' : 'pointerdown');
     if (down) g.held = (keyed && g.held) || figures() !== g.was || performance.now() - g.at > 3000;  // (Control, then Enter: held from the first one on)
     if (down && !(g.held && g.first)) { g.seen = true; g.say(); }
-    if (['click', 'keypress', 'submit'].includes(ev.type) && !g.held && !g.late) g.late = figures() !== g.was && (g.max == null || over(lines(), [...g.lines], g.max));
+    if (['click', 'input', 'change', 'keypress', 'submit'].includes(ev.type) && !g.held && !g.late) g.late = figures() !== g.was && (g.max == null || over(lines(), [...g.lines], g.max));
     if (g.held || g.late) { ev.preventDefault(); ev.stopImmediatePropagation(); }
   };
   g.put();
@@ -1223,58 +1230,71 @@ async function run(a) {
   };
   const pressHeld = async (read, l, opts) => {
     const open = () => read.btn.evaluate((e, k) => { const g = window[k]; if (g) g.on = false; return g ? { held: g.held, late: g.late, seen: g.seen } : {}; }, gateKey).catch(() => ({})).then((r) => { if (r.seen) touched = true; return r; });
-    const it = opts.key ? 'the key' : 'its order button', the = opts.key ? 'the key' : 'the order button';
-    const late = (why) => Object.assign(new Stop(why), { late: true }), SAW = ', and the page had already seen a press of it';
+    const choose = opts.choose != null, tick = opts.tick != null, made = choose ? 'made' : 'pressed';
+    const the = opts.key ? 'the key' : choose ? 'the choice' : tick ? 'the box' : 'the order button', it = the === 'the order button' ? 'its order button' : the;
+    const on = opts.key ? 'the field' : choose ? 'the list' : the;
+    const late = (why) => Object.assign(new Stop(why), { late: true }), SAW = `, and the page had already seen ${choose ? 'part of it' : 'a press of it'}`;
     // the mouse goes there first: a page may draw its button again when the mouse comes over it, and that must not look like the answer to a
     // touch. Always the button whose total was read, never one of a page that comes up; the total is read again below
     // (a key's field gets the keyboard first, for the same reason: a shop may add a card fee when the field before it is left)
-    if (opts.key) { await read.btn.focus().catch(() => {}); await page.waitForTimeout(50); } else await read.btn.hover({ timeout: 3000 }).catch(() => {});
+    if (opts.key) { await read.btn.focus().catch(() => {}); await page.waitForTimeout(50); } else if (!choose) await read.btn.hover({ timeout: 3000 }).catch(() => {});
     touched = false;
     for (let end = Date.now() + 30000, lost = null; ;) {
       await read.btn.evaluate(FIRST, gateKey);  // only for a document that somehow came up without it
-      const first = await read.btn.evaluate(GATE, [gateKey, MONEY.source, opts.total == null ? opts.max : null, !!opts.key]);
+      const first = await read.btn.evaluate(GATE, [gateKey, MONEY.source, opts.total == null ? opts.max : null, opts.key ? 'key' : choose ? 'choose' : '']);
       const bad = judged(await pageText(page), opts);
-      if (bad) { const w = `${bad}: the page changed it just as ${the} was to be pressed`; await open(); throw touched ? late(w + SAW) : unpressed(w); }
+      if (bad) { const w = `${bad}: the page changed it just as ${the} was to be ${made}`; await open(); throw touched ? late(w + SAW) : unpressed(w); }
       if (lost) {
         // found first, then the old button's page and frame looked at: a page that comes up in between is seen before its button is taken
-        const again = await l.elementHandle({ timeout: 5000 }).catch((e) => { throw touched ? late(`${opts.key ? 'the field' : 'the order button'} was gone${SAW}`) : e; }); if (!(await read.kept())) throw lost;
+        const again = await l.elementHandle({ timeout: 5000 }).catch((e) => { throw touched ? late(`${on} was gone${SAW}`) : e; }); if (!(await read.kept())) throw lost;
         read.btn = again; lost = null;
       }
-      try { await (opts.key ? read.btn.press(opts.key) : read.btn.click()); }
+      // a box drawn again, or on a page that came up, may be as wanted by now: a click would turn it back
+      if (tick && await read.btn.isChecked().catch(() => null) === opts.tick) { await open(); return; }
+      try { await (opts.key ? read.btn.press(opts.key) : choose ? read.btn.selectOption(opts.choose) : read.btn.click()); }
       catch (e) {
         if (!first) touched = true;  // the page may have seen it before anything here did
-        if (Date.now() > end || !/not attached/i.test(e.message)) { await open(); throw touched && await read.kept() ? late(`${the} could not be pressed to the end (${e.message.split('\n')[0]})${SAW}`) : e; }
+        if (Date.now() > end || !/not attached/i.test(e.message)) { await open(); throw touched && await read.kept() ? late(`${the} could not be ${made} to the end (${e.message.split('\n')[0]})${SAW}`) : e; }
         // drawn again after a touch: a button that is also drawn again with nobody touching it is pressed again. One that then stays may
         // have been drawn again because the page took the touch as an order, and a second press could order twice
-        if (touched && await read.kept() && !(await restless(l))) throw late(`the page drew ${opts.key ? 'the field' : 'its order button'} again as ${opts.key ? 'the key' : 'it'} was being pressed${SAW}`);
+        if (touched && await read.kept() && !(await restless(l))) throw late(`the page drew ${on === 'the order button' ? it : on} again as ${opts.key || choose ? the : 'it'} was being ${made}${SAW}`);
         lost = e; continue;
       }
       const r = await open();
-      if (r.late) throw late(`the amounts on the page changed while ${it} was being pressed, so the ${opts.key ? 'rest of it' : 'click'} was held back`);
-      if (r.held && touched) throw late(`the amounts on the page changed just as ${it} was to be pressed, so the press was held back${SAW}`);
-      if (opts.key && !r.held) {  // keys go to whatever has the keyboard by then: the page whose total was read must have got it
+      if (r.late) throw late(`the amounts on the page changed while ${it} was being ${made}, so the ${opts.key || choose ? 'rest of it' : 'click'} was held back`);
+      if (r.held && touched) throw late(`the amounts on the page changed just as ${it} was to be ${made}, so ${choose ? 'it' : 'the press'} was held back${SAW}`);
+      if ((opts.key || choose) && !r.held) {  // keys go to whatever has the keyboard by then: the page whose total was read must have got it
         for (let i = 0; i < 20 && !touched; i++) await page.waitForTimeout(50);
-        if (!touched) throw late('the key did not reach the page whose total was read, so another page or frame got it');
+        if (!touched) throw late(choose ? 'the choice was made, but not seen on the list whose total was read, so it was not held to that total' : 'the key did not reach the page whose total was read, so another page or frame got it');
       }
       if (!r.held) return;
       if (Date.now() > end) throw unpressed('the amounts on the page kept changing for 30 s');
     }
   };
   // a click or a key with the card in: it may be the press that buys, so it is held to the total like the order button's. l is what is
-  // pressed; for a key, HERE is whatever has the keyboard
+  // pressed; for a key, HERE is whatever has the keyboard. more: tick: the state a box should get, choose: the option of a list
   const HERE = { waitFor: async () => {}, elementHandle: async () => {
     for (let f = page.mainFrame(); ;) {
       const h = (await f.evaluateHandle(() => { let e = document.activeElement || document.documentElement; while (e.shadowRoot && e.shadowRoot.activeElement) e = e.shadowRoot.activeElement; return e; })).asElement();
       const inner = h && await h.contentFrame(); if (!inner) return h; f = inner;
     }
   } };
-  const pressBuy = async (n, l, what, key = '', first = false) => {
+  const pressBuy = async (n, l, what, key = '', first = false, more = {}) => {
     for (let i = 0; ; i++) {
       const read = await pin(l, first); if (!read.btn && i < 2) { await l.waitFor({ timeout: 30000 }); continue; }
       if (!read.btn) throw new Stop(`step ${n + 1}: ${what} could not be held to press it. Nothing pressed` + (maybe() ? '. ' + MAYBE : ''));
-      try { await pressHeld(read, l, { max: maxC, currency, key }); return; }
+      try { await pressHeld(read, l, { max: maxC, currency, key, ...more }); return; }
       catch (e) { if ((e.unpressed || e.late) && maybe()) e.message += '. ' + MAYBE; if (i === 2 || e instanceof Stop || await read.kept()) throw e;
-        if (touched) throw new Stop(`the page changed to another one after it had seen the press of ${key ? 'the key' : 'its button'}` + (maybe() ? '. ' + MAYBE : '')); }  // another page came up before the press: its own button, its own total
+        if (touched) throw new Stop(`the page changed to another one after it had seen ${more.choose != null ? 'part of the choice' : `the press of ${key ? 'the key' : more.tick != null ? 'the box' : 'its button'}`}` + (maybe() ? '. ' + MAYBE : '')); }  // another page came up before the press: its own button, its own total
+    }
+  };
+  // what check() and uncheck() do, with the press held: a box that is already as wanted isn't touched, and one that doesn't change stops the run
+  const tickHeld = async (n, l, want, what) => {
+    if (await l.isChecked({ timeout: 30000 }) === want) return;
+    await pressBuy(n, l, what, '', fromCard(n), { tick: want });
+    for (let i = 0; await l.isChecked({ timeout: 1000 }).catch(() => want) !== want; i++) {
+      if (i === 20) throw new Stop(`step ${n + 1}: the box didn't change when it was pressed` + (maybe() ? '. ' + MAYBE : ''));
+      await page.waitForTimeout(100);
     }
   };
   const buys = (c) => !!cardIn && !dry && /[\r\n]/.test(c);  // a typed newline is the Enter key
@@ -1391,7 +1411,7 @@ async function run(a) {
       if ((kind === 'check' || kind === 'uncheck') && await el.isChecked({ timeout: 1000 }).catch(() => null) === (kind === 'check')) return;
       on = await el.isVisible().catch(() => false) && await el.isEnabled({ timeout: 1000 }).catch(() => false);
       if (on && kind === 'fill') on = await el.isEditable({ timeout: 1000 }).catch((e) => !/timeout/i.test(e.message));
-      if (on && kind === 'select') on = await el.evaluate((e, v) => { const x = e.closest('label')?.control || e; return !x.options || [...x.options].some((o) => [o.value, o.label, o.text.trim()].includes(v)); }, opt, { timeout: 1000 }).catch(() => false);
+      if (on && kind === 'select') on = await el.evaluate((e, v) => { const x = e.matches('select') ? e : e.closest('label')?.control || e; return !x.options || [...x.options].some((o) => [o.value, o.label, o.text.trim()].includes(v)); }, opt, { timeout: 1000 }).catch(() => false);
       if (!on) continue;
       if (kind === 'fill' || kind === 'select') return;
       if (await uncovered(el)) return;
@@ -1590,6 +1610,8 @@ async function run(a) {
           throw new Stop(`${no}: stopped while typing in step ${n + 1}, the rest was not typed` + (maybe() ? '. ' + MAYBE : ', nothing ordered'));
         }
       }
+      else if ('select' in s && cardIn && !dry) await pressBuy(n, loc(s.select), clean(s.select, card), '', fromCard(n), { choose: valOf(val) });
+      else if (('check' in s || 'uncheck' in s) && cardIn && !dry) await tickHeld(n, loc(s[kind]), kind === 'check', clean(s[kind], card));
       else if ('select' in s) await loc(s.select).selectOption(valOf(val));
       else if ('check' in s) await loc(s.check).check();
       else if ('uncheck' in s) await loc(s.uncheck).uncheck();
