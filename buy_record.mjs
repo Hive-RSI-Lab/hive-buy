@@ -870,19 +870,38 @@ export function judge(text, { max, total = null, currency = 'usd' }) {
 // FIRST puts its listeners in every document before the page's own scripts run, so no listener of the page sees a press before it does.
 // A page that writes itself anew (document.open) drops them: they are then put back when the button is armed, and a listener the page set
 // in between may have seen a press that is held back (first: false). Every touch the page may have seen is told to the run (say)
+// With key the press is a key: Enter in a field sends its form, Enter or Space presses a button. It is decided on the key's way down, and
+// what the browser makes of it (the keypress, the click or the submit) is held back when the amounts changed since (late)
 const FIRST = (e, key) => {
   if (window[key]) return;
   const g = e ? { first: false } : {}, say = console.debug.bind(console), see = (ev) => g.see && g.see(ev); Object.defineProperty(window, key, { value: g });
-  g.say = () => say(key); g.put = () => { for (const t of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) window.addEventListener(t, see, true); };  // one that is still there keeps its place
+  g.say = () => say(key); g.put = () => { for (const t of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click', 'keydown', 'keypress', 'keyup', 'submit']) window.addEventListener(t, see, true); };  // one that is still there keeps its place
   g.put(); window.addEventListener(key, () => { g.there = true; });
 };
-const GATE = (e, [key, money, max]) => {
+const GATE = (e, [key, money, max, keyed]) => {
   const figures = () => {
     const out = [], go = (w) => { try { out.push(...((w.document.body && w.document.body.innerText) || '').match(new RegExp(money, 'g')) || []); } catch {} for (let i = 0; i < w.length; i++) go(w[i]); };
     go(window.top); return out.join('|');
   };
-  const over = (now, was, max) => now.split('|').some((x) => {  // new: shown more times than before
-    const i = was.indexOf(x); if (i >= 0) { was.splice(i, 1); return false; }
+  // each amount with the words of its line, or of the line before too when it has none of its own: another option at $160.61 that goes away
+  // just as the total rises to $160.61 is not the same line. The amounts are found in the whole text, as figures does: $ and 160 can be two lines
+  const lines = () => {
+    const out = [], go = (w) => {
+      try {
+        const text = (w.document.body && w.document.body.innerText) || '', ms = [...text.matchAll(new RegExp(money, 'g'))].map((m) => [m[0], m.index + m[0].search(/\d/)]);
+        let last = '', from = 0;
+        for (const l of text.split('\n')) {
+          const words = l.replace(/[^\p{L}]+/gu, ' ').trim().toLowerCase(), said = /\p{L}{4}/u.test(words) ? words : last + ' ' + words, end = from + l.length;
+          for (; ms.length && ms[0][1] <= end; ms.shift()) out.push([ms[0][0], said]);
+          if (words) last = words; from = end + 1;
+        }
+      } catch {}
+      for (let i = 0; i < w.length; i++) go(w[i]);
+    };
+    go(window.top); return out;
+  };
+  const over = (now, was, max) => now.some(([x, said]) => {  // new: shown more times than before beside the same words
+    const i = was.findIndex((o) => o[0] === x && o[1] === said); if (i >= 0) { was.splice(i, 1); return false; }
     if (!/[^\d.,\s]|[.,]\d{2}$/.test(x)) return false;
     const n = x.replace(/[^\d.,]/g, ''), d = /[.,]\d{2}$/.test(n); return +n.replace(/\D/g, '') * (d ? 1 : 100) > max;
   });
@@ -890,13 +909,15 @@ const GATE = (e, [key, money, max]) => {
   if (g.first !== false) { g.there = false; window.dispatchEvent(new Event(key)); g.first = g.there; }  // dropped once, never first again
   g.see = (ev) => {
     if (!g.on || !ev.isTrusted) return;
-    if (ev.type === 'pointerdown') g.held = figures() !== g.was || performance.now() - g.at > 3000;
-    if (ev.type === 'pointerdown' && !(g.held && g.first)) { g.seen = true; g.say(); }
-    if (ev.type === 'click' && !g.held) { const now = figures(); g.late = now !== g.was && (g.max == null || over(now, g.was.split('|'), g.max)); }
+    if (ev.type !== 'click' && /^(?:key|submit)/.test(ev.type) !== keyed) return;
+    const down = ev.type === (keyed ? 'keydown' : 'pointerdown');
+    if (down) g.held = (keyed && g.held) || figures() !== g.was || performance.now() - g.at > 3000;  // (Control, then Enter: held from the first one on)
+    if (down && !(g.held && g.first)) { g.seen = true; g.say(); }
+    if (['click', 'keypress', 'submit'].includes(ev.type) && !g.held && !g.late) g.late = figures() !== g.was && (g.max == null || over(lines(), [...g.lines], g.max));
     if (g.held || g.late) { ev.preventDefault(); ev.stopImmediatePropagation(); }
   };
   g.put();
-  Object.assign(g, { on: true, held: false, late: false, seen: false, max, at: performance.now(), was: figures() });
+  Object.assign(g, { on: true, held: false, late: false, seen: false, max, at: performance.now(), was: figures(), lines: lines() });
   return g.first;
 };
 
@@ -1202,37 +1223,61 @@ async function run(a) {
   };
   const pressHeld = async (read, l, opts) => {
     const open = () => read.btn.evaluate((e, k) => { const g = window[k]; if (g) g.on = false; return g ? { held: g.held, late: g.late, seen: g.seen } : {}; }, gateKey).catch(() => ({})).then((r) => { if (r.seen) touched = true; return r; });
+    const it = opts.key ? 'the key' : 'its order button', the = opts.key ? 'the key' : 'the order button';
     const late = (why) => Object.assign(new Stop(why), { late: true }), SAW = ', and the page had already seen a press of it';
     // the mouse goes there first: a page may draw its button again when the mouse comes over it, and that must not look like the answer to a
     // touch. Always the button whose total was read, never one of a page that comes up; the total is read again below
-    await read.btn.hover({ timeout: 3000 }).catch(() => {});
+    // (a key's field gets the keyboard first, for the same reason: a shop may add a card fee when the field before it is left)
+    if (opts.key) { await read.btn.focus().catch(() => {}); await page.waitForTimeout(50); } else await read.btn.hover({ timeout: 3000 }).catch(() => {});
     touched = false;
     for (let end = Date.now() + 30000, lost = null; ;) {
       await read.btn.evaluate(FIRST, gateKey);  // only for a document that somehow came up without it
-      const first = await read.btn.evaluate(GATE, [gateKey, MONEY.source, opts.total == null ? opts.max : null]);
+      const first = await read.btn.evaluate(GATE, [gateKey, MONEY.source, opts.total == null ? opts.max : null, !!opts.key]);
       const bad = judged(await pageText(page), opts);
-      if (bad) { const w = `${bad}: the page changed it just as the order button was to be pressed`; await open(); throw touched ? late(w + SAW) : unpressed(w); }
+      if (bad) { const w = `${bad}: the page changed it just as ${the} was to be pressed`; await open(); throw touched ? late(w + SAW) : unpressed(w); }
       if (lost) {
         // found first, then the old button's page and frame looked at: a page that comes up in between is seen before its button is taken
-        const again = await l.elementHandle({ timeout: 5000 }).catch((e) => { throw touched ? late('the order button was gone' + SAW) : e; }); if (!(await read.kept())) throw lost;
+        const again = await l.elementHandle({ timeout: 5000 }).catch((e) => { throw touched ? late(`${opts.key ? 'the field' : 'the order button'} was gone${SAW}`) : e; }); if (!(await read.kept())) throw lost;
         read.btn = again; lost = null;
       }
-      try { await read.btn.click(); }
+      try { await (opts.key ? read.btn.press(opts.key) : read.btn.click()); }
       catch (e) {
         if (!first) touched = true;  // the page may have seen it before anything here did
-        if (Date.now() > end || !/not attached/i.test(e.message)) { await open(); throw touched && await read.kept() ? late(`the order button could not be pressed to the end (${e.message.split('\n')[0]})${SAW}`) : e; }
+        if (Date.now() > end || !/not attached/i.test(e.message)) { await open(); throw touched && await read.kept() ? late(`${the} could not be pressed to the end (${e.message.split('\n')[0]})${SAW}`) : e; }
         // drawn again after a touch: a button that is also drawn again with nobody touching it is pressed again. One that then stays may
         // have been drawn again because the page took the touch as an order, and a second press could order twice
-        if (touched && await read.kept() && !(await restless(l))) throw late('the page drew its order button again as it was being pressed' + SAW);
+        if (touched && await read.kept() && !(await restless(l))) throw late(`the page drew ${opts.key ? 'the field' : 'its order button'} again as ${opts.key ? 'the key' : 'it'} was being pressed${SAW}`);
         lost = e; continue;
       }
       const r = await open();
-      if (r.late) throw late('the amounts on the page changed while its order button was being pressed, so the click was held back');
-      if (r.held && touched) throw late('the amounts on the page changed just as its order button was to be pressed, so the press was held back' + SAW);
+      if (r.late) throw late(`the amounts on the page changed while ${it} was being pressed, so the ${opts.key ? 'rest of it' : 'click'} was held back`);
+      if (r.held && touched) throw late(`the amounts on the page changed just as ${it} was to be pressed, so the press was held back${SAW}`);
+      if (opts.key && !r.held) {  // keys go to whatever has the keyboard by then: the page whose total was read must have got it
+        for (let i = 0; i < 20 && !touched; i++) await page.waitForTimeout(50);
+        if (!touched) throw late('the key did not reach the page whose total was read, so another page or frame got it');
+      }
       if (!r.held) return;
       if (Date.now() > end) throw unpressed('the amounts on the page kept changing for 30 s');
     }
   };
+  // a click or a key with the card in: it may be the press that buys, so it is held to the total like the order button's. l is what is
+  // pressed; for a key, HERE is whatever has the keyboard
+  const HERE = { waitFor: async () => {}, elementHandle: async () => {
+    for (let f = page.mainFrame(); ;) {
+      const h = (await f.evaluateHandle(() => { let e = document.activeElement || document.documentElement; while (e.shadowRoot && e.shadowRoot.activeElement) e = e.shadowRoot.activeElement; return e; })).asElement();
+      const inner = h && await h.contentFrame(); if (!inner) return h; f = inner;
+    }
+  } };
+  const pressBuy = async (n, l, what, key = '', first = false) => {
+    for (let i = 0; ; i++) {
+      const read = await pin(l, first); if (!read.btn && i < 2) { await l.waitFor({ timeout: 30000 }); continue; }
+      if (!read.btn) throw new Stop(`step ${n + 1}: ${what} could not be held to press it. Nothing pressed` + (maybe() ? '. ' + MAYBE : ''));
+      try { await pressHeld(read, l, { max: maxC, currency, key }); return; }
+      catch (e) { if ((e.unpressed || e.late) && maybe()) e.message += '. ' + MAYBE; if (i === 2 || e instanceof Stop || await read.kept()) throw e;
+        if (touched) throw new Stop(`the page changed to another one after it had seen the press of ${key ? 'the key' : 'its button'}` + (maybe() ? '. ' + MAYBE : '')); }  // another page came up before the press: its own button, its own total
+    }
+  };
+  const buys = (c) => !!cardIn && !dry && /[\r\n]/.test(c);  // a typed newline is the Enter key
   const watchCard = async (field) => { if (!home || !numbered) home = { top: await topDoc(), fields: [], after: cardIn.after || 0 }; home.fields.push(field); };
   const wentOn = async () => {
     if (dry || R || pressed || !cardIn || !numbered || !home) return false;
@@ -1363,14 +1408,14 @@ async function run(a) {
     for (let i = 0; ; i++) {
       top = await page.evaluateHandle(() => document); h = await el.elementHandle({ timeout: 30000 });
       const no = await takenNow(); if (no) return no;
-      try { if (first === undefined) await h.focus(); else { start(); await h.type(first, { delay: 40 }); } break; }  // a field drawn again before its first key: find it again
+      try { if (first === undefined) await h.focus(); else { start(); await (buys(first) ? pressBuy(now, el, 'the field', 'Enter') : h.type(first, { delay: 40 })); } break; }  // a field drawn again before its first key: find it again
       catch (e) { if (i >= 5 || !/not attached/i.test(e.message)) throw e; }
     }
     for (const [i, c] of rest.entries()) {
       if (!(await same(top)) || !(await same(h))) return await takenNow() || 'the page changed to another one';
       const no = await takenNow(); if (no) return no;
       if (i === rest.length - 1) last();
-      await page.keyboard.type(c, { delay: 40 });
+      await (buys(c) ? pressBuy(now, HERE, 'the field', 'Enter') : page.keyboard.type(c, { delay: 40 }));
     }
     return null;
   };
@@ -1500,7 +1545,7 @@ async function run(a) {
           stay(n); const no = await fieldNo(held, val, R); if (no) halt(no);
           if (val === '$card.number' && i === 0) mark({ after: (cardIn.after || 0) + 1, at_button: false });
           const had = isCard ? await digitsIn(held) : '';
-          await held.type(c, { timeout: 10000 }); await page.waitForTimeout(40);
+          await (buys(c) ? pressBuy(n, { waitFor: async () => {}, elementHandle: async () => held }, 'the field', 'Enter') : held.type(c, { timeout: 10000 })); await page.waitForTimeout(40);
           if (isCard && /\d/.test(c) && !(await tookDigit(page, held, had, c))) halt('the field didn\'t take what was typed into it');
         }
       }
@@ -1529,15 +1574,7 @@ async function run(a) {
           throw new Stop('the page changed to another one just as its order button was to be pressed. Nothing was pressed on the new page, but an unpaid order may have been made on the old one: look at the orders at the shop, then ' + CMD + ' buy cancel');
         }
       }
-      else if ('click' in s && cardIn && !dry) {  // it may be the press that buys, so it is held to the total like the order button's
-        for (let i = 0; ; i++) {
-          const read = await pin(loc(s.click), fromCard(n)); if (!read.btn && i < 2) { await loc(s.click).waitFor({ timeout: 30000 }); continue; }
-          if (!read.btn) throw new Stop(`step ${n + 1}: ${clean(s.click, card)} could not be held to press it. Nothing pressed` + (maybe() ? '. ' + MAYBE : ''));
-          try { await pressHeld(read, loc(s.click), { max: maxC, currency }); break; }
-          catch (e) { if ((e.unpressed || e.late) && maybe()) e.message += '. ' + MAYBE; if (i === 2 || e instanceof Stop || await read.kept()) throw e;
-            if (touched) throw new Stop('the page changed to another one after it had seen the press of its button' + (maybe() ? '. ' + MAYBE : '')); }  // another page came up before the press: its own button, its own total
-        }
-      }
+      else if ('click' in s && cardIn && !dry) await pressBuy(n, loc(s.click), clean(s.click, card), '', fromCard(n));
       else if ('click' in s) await loc(s.click).click();
       else if ('fill' in s) {
         if (val === '$card.number' && cardIn) {  // a fill puts it in whole: a field that takes nothing stops here, with nothing in it
@@ -1560,6 +1597,7 @@ async function run(a) {
         const bad = wallet(await pageText(page), s.wallet); if (bad) throw new Stop(bad);
         console.log('  wallet: no saved card' + (balances(await pageText(page)).length ? ', balance 0' : ''));
       }
+      else if ('press' in s && cardIn && !dry && !/^(?:Shift\+)?(?:Tab|Escape)$/.test(s.press)) await pressBuy(n, s.on ? loc(s.on) : HERE, s.on ? clean(s.on, card) : 'the field with the keyboard', s.press);
       else if ('press' in s) await (s.on ? loc(s.on).press(s.press) : page.keyboard.press(s.press));
       else if ('wait' in s) await page.waitForTimeout(Math.min(+s.wait || 0, 60000));
       else if ('waitFor' in s) await loc(s.waitFor).waitFor({ timeout: 30000 });

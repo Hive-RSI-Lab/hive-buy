@@ -441,6 +441,37 @@ def live():
             out, o = go("chpay" + a[1:], pay("&hover=pay" + a), 0); assert json.loads((out / "card-used.json").read_text())["placed"], o
         out, o = go("chpick", [{"goto": page + "pay&menu=in&hover=pick"}, {"wallet": "no-card"}, card, {"type": "#addr", "value": "12 Ex"}, {"click": "#pick"}, {"place": "#pay"}, CONFIRM], 0)
         assert json.loads((out / "card-used.json").read_text())["placed"], o
+    def gone():
+        # the total rises to an amount another line showed until that moment: the higher amount is new beside the total's words
+        # or an amount set over several lines rises beside a total that stays
+        for i, more in enumerate(("Express option $160.61&gone", "Express option<br>$160.61&gone", "$<br><i>50</i><br>61", "<i>50</i><br>USD")):
+            out, o = go(f"cgone{i}", [{"goto": page + f"pay&fee=down&more={more}"}, {"wallet": "no-card"}, card, {"click": "#pay"}, {"shot": "clicked"}, {"place": "#none"}, CONFIRM], 4, ("changed while its order button was being pressed", "may have ordered"))
+            assert not (out / "clicked.png").exists(), (more, o)
+        # a higher amount that stays on its line stops nothing
+        out, o = go("cmenuhigh", [{"goto": page + "pay&menu=in&more=Express option $160.61"}, {"wallet": "no-card"}, card, {"type": "#addr", "value": "12 Ex"}, {"click": "#pick"}, {"place": "#pay"}, CONFIRM], 0)
+        assert json.loads((out / "card-used.json").read_text())["placed"], o
+    byKey = lambda h, *x: [{"goto": page + "pay&pop&enter=" + h}, {"wallet": "no-card"}, card, *x, {"place": "#none"}, CONFIRM]
+    zipEnter = {"press": "Enter", "on": "#zip"}
+    def enter():
+        # Enter or Space with the card in can order as a click can: never at a total the page changed just before it (a fee as the card field is left)
+        for i, (name, x) in enumerate((("form", zipEnter), ("key", zipEnter), ("form", {"type": "#zip", "value": "94107\n"}), ("form", {"press": "Space", "on": "#pay"}))):
+            out, o = go(f"cefee{i}", byKey(name + "&fee=blur", x), 4, ("160.61", "just as the key was to be pressed", "Nothing was pressed")); assert opened(o) == 0, (name, x, o)
+    def enter2():
+        # changed by the page's own listener on the key's way down: the form isn't sent, and as the page saw the key the owner looks
+        for i, x in enumerate((zipEnter, {"press": "Enter"}, {"press": "Space", "on": "#pay"})):
+            out, o = go(f"cedown{i}", byKey("form&fee=key", x), 4, ("changed while the key was being pressed", "may have ordered")); assert opened(o) == 0 and "Nothing was pressed" not in o, (x, o)
+        # the keyboard went to another frame, whose total nobody held: never told as "Nothing was pressed"
+        out, o = go("ceaway", byKey("away", zipEnter), 4, ("did not reach the page", "may have ordered")); assert "Nothing was pressed" not in o, o
+    def enter3():
+        # beside the approved total the key goes through, once: in a field, wherever the keyboard is
+        for i, (h, x) in enumerate((("form", zipEnter), ("key", zipEnter), ("form", {"press": "Enter"}))): sent(f"ceok{i}", h, x)
+    def sent(name, h, x):
+        out, o = go(name, byKey(h, x), 4, "may have ordered"); assert opened(o) == 1 and "Nothing was pressed" not in o and "held back" not in o, (h, x, o)
+    def enter4():
+        # so does a newline typed into a field, and Space on the button
+        sent("cenl", "form", {"type": "#zip", "value": "94107\n"}); sent("cespace", "form", {"press": "Space", "on": "#pay"})
+        # one that only opens the review page: the order button there is pressed as always
+        out, o = go("cenext", [{"goto": page + "pay&enter=next"}, {"wallet": "no-card"}, card, zipEnter, {"waitFor": "body:not(:has(#zip)) #pay"}, {"place": "#pay"}, CONFIRM], 0); assert json.loads((out / "card-used.json").read_text())["placed"], o
     sub, tail = {"click": "#submit"}, [{"goto": page + "pay"}, card, {"place": "#pay"}, CONFIRM]
     def coupon2():
         # --- the run that pays, after run 1 left its note in the buy's folder ---
@@ -991,7 +1022,7 @@ def live():
     # and a few parts named on the command line; the part "after" is everything below live()
     from concurrent.futures import ThreadPoolExecutor
     with ThreadPoolExecutor(int(os.environ.get("BUY_TEST_JOBS") or 6)) as ex:
-        parts = (coupon, redrawn, moved, moved2, moved3, fee, fee2, menus, touch, touch2, touch3, hover, coupon2, coupon3, coupon4, coupon5, whole, totals, totals2, button, pressing, pressing2, pressing3, pressing4, mask, hosts, scans, dry, contact, session, noconf, refused, refused2, takenover, typing, reread, lastkey, lastkey2, lastkey3, deadbutton, deadbutton2, unread, tall,
+        parts = (coupon, redrawn, moved, moved2, moved3, fee, fee2, menus, touch, touch2, touch3, hover, gone, enter, enter2, enter3, enter4, coupon2, coupon3, coupon4, coupon5, whole, totals, totals2, button, pressing, pressing2, pressing3, pressing4, mask, hosts, scans, dry, contact, session, noconf, refused, refused2, takenover, typing, reread, lastkey, lastkey2, lastkey3, deadbutton, deadbutton2, unread, tall,
                  guards, savebox, savebox2, savebox3, cents, tds, tds2, orderpress, orderpress2, orderpress3, orderpress4, orderpress5, orderpress6, orderpress7); only = sys.argv[1:]
         assert not set(only) - {t.__name__ for t in parts}, f"parts: {' '.join(t.__name__ for t in parts)}"
         for f in [ex.submit(t) for t in parts if not only or t.__name__ in only]: f.result()
