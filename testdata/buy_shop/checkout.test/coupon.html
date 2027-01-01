@@ -11,6 +11,11 @@
 // touch=first|rewritten: the page orders the moment its button is touched, before the click (each order opens a window); rewritten: it
 // writes itself anew first, which drops every listener set before. next=MS: then it goes on to another payment page after that long.
 // same: it shows no change and only draws the button again
+// order=box|list|drawn: a box, or a list of countries, and ticking or choosing orders; ticked: the box starts ticked, and unticking orders.
+// drawn: a box drawn by a script, which shows its tick 300 ms after the click; shadow: the box or the list sits in a shadow root (shadow=out: the words beside
+// the box stay outside it, and a click on them ticks the box). lab=in|for: the list sits in a label that belongs to another field. Then
+// fee=down is as the mouse goes down on the box, or on the list's input; fee=click: as the box is clicked; fee=wait: the box or the list is
+// switched off, and 1.5 s after the card is typed it comes on beside the total of $160.61 (to=another one)
 // redraw=MS: the order button is drawn again every MS milliseconds
 // hover=ID: that button is drawn again when the mouse comes over it, once, or with each: every time the mouse comes to it anew
 // enter=form|key|next|away: a ZIP field, and Enter orders: as the form's own submit, or from the page's own key listener. next: Enter only
@@ -42,8 +47,19 @@ if (h.has('menu')) {
   m.onmousedown = (e) => e.preventDefault(); m.onclick = () => { pay.disabled = false; m.hidden = true; };
 }
 const fee = () => { const part = document.querySelector('#more i'); if (part) part.textContent = '160'; else document.querySelector('b').textContent = '$160.61'; if (h.has('gone')) document.getElementById('more').remove(); }, cc = document.getElementById('cc');
+if (h.has('order')) {
+  const list = g('order') === 'list', s = document.createElement('p'); s.innerHTML = list ? '<select id="land"><option>Country</option><option value="CA">Canada</option></select>' : '<label id="lab"><input type="checkbox" id="agree"> I agree to the terms</label>';
+  if (g('order') === 'drawn') s.innerHTML = '<span role="checkbox" id="agree" aria-checked="false">[ ] I agree to the terms</span>';
+  if (h.has('lab')) s.innerHTML = (g('lab') === 'in' ? '<label>Country <input size="3"> ' : '<input id="other" size="3"><label for="other">') + s.innerHTML + '</label>';
+  const pay = document.getElementById('pay'), host = document.createElement('div'); pay.before(host); (h.has('shadow') ? host.attachShadow({ mode: 'open' }) : host).append(s);
+  const b = s.querySelector(list ? 'select' : 'input, span'); b.checked = h.has('ticked'); b.onchange = () => pay.click();
+  if (g('shadow') === 'out') { const out = document.createElement('p'); out.id = 'words'; out.textContent = 'I agree to the terms'; out.onclick = () => b.click(); host.after(out); }
+  if (g('order') === 'drawn') b.onclick = () => { open('?new#list'); setTimeout(() => b.setAttribute('aria-checked', 'true'), 300); };
+  if (g('fee') === 'down') b[list ? 'oninput' : 'onmousedown'] = fee; if (g('fee') === 'click') b.onclick = fee;
+  if (g('fee') === 'wait') { b.disabled = true; cc.addEventListener('input', () => { if (cc.value.length === 16) setTimeout(() => { document.querySelector('b').textContent = '$' + g('to', '160.61'); b.disabled = false; }, 1500); }); }
+}
 if (g('fee') === 'blur') cc.onblur = fee; if (g('fee') === 'later') cc.onblur = () => setTimeout(fee, 0);
-if (g('fee') === 'down') document.querySelector('#submit, #pay').onmousedown = fee;
+if (g('fee') === 'down' && !h.has('order')) document.querySelector('#submit, #pay').onmousedown = fee;
 if (h.has('move')) { let n = 0; document.querySelector('#submit, #pay').addEventListener('mousemove', () => { if (++n === +h.get('move')) fee(); }); }
 if (h.has('touch')) {
   const order = (e) => { if (e.target.matches('#submit, #pay')) { open('?new#list'); if (h.has('same')) { const b = e.target, c = b.cloneNode(true); b.replaceWith(c); } else v.innerHTML = '<h1>Order sent</h1>'; if (h.has('next')) setTimeout(() => { location.href = '?next#pay&pop'; }, +g('next')); } }, listen = () => addEventListener('pointerdown', order, true);
