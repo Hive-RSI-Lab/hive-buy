@@ -12,7 +12,7 @@ if a[:2] == ["auth", "status"]: print(json.dumps([{"authenticated": not os.path.
 elif a[:2] == ["spend-request", "create"]:
     if os.path.exists(os.path.join(d, "no_answer")): sys.exit(0)   # it may have reached Link, but nothing came back
     if int(opt("--amount")) > 50000 or os.path.exists(os.path.join(d, "refuse")): print(json.dumps({"code": "INVALID_INPUT", "message": "too much"})); sys.exit(1)
-    print(json.dumps([{"id": "lsrq_test" + str(len(open(os.path.join(d, "argv.jsonl")).readlines())), "status": "pending_approval",
+    print(json.dumps([{"id": "lsrq_test" + str(len(open(os.path.join(d, "argv.jsonl")).readlines())), "status": open(os.path.join(d, "born")).read() if os.path.exists(os.path.join(d, "born")) else "pending_approval",
                        "approval_url": "https://app.link.com/approve/x", "expires_at": "2099-01-01T00:00:00Z", **buffer("create")}]))
 elif a[:2] == ["spend-request", "retrieve"]:
     pt = os.path.join(d, "poll_timeouts")  # answer POLLING_TIMEOUT this many times first, as the real one does after --timeout
@@ -21,8 +21,12 @@ elif a[:2] == ["spend-request", "retrieve"]:
         open(pt, "w").write(str(left - 1))
         print(json.dumps({"code": "POLLING_TIMEOUT", "message": "Timed out after 600s waiting for a status change"})); sys.exit(1)
     s = st(); out = {"id": a[2], "status": s, **buffer("retrieve")}
+    if os.path.exists(os.path.join(d, "nostatus")): del out["status"]   # an answer that says nothing about how it stands
     if s == "requires_action": out["status_details"] = {"requires_action": {"next_action": {"action_url": "https://app.link.com/verify/x"}}}
-    if s == "approved" and opt("--output-file"):
+    nc = os.path.join(d, "no_card")   # so many approved answers carry no card yet: the real link-cli then writes no file and says nothing
+    bare = int(open(nc).read() or 0) if os.path.exists(nc) else 0
+    if s == "approved" and opt("--output-file") and bare: open(nc, "w").write(str(bare - 1))
+    elif s == "approved" and opt("--output-file"):
         f = opt("--output-file")
         if os.path.exists(f): print(json.dumps({"code": "OUTPUT_FILE_EXISTS", "message": "exists"})); sys.exit(1)
         fd = os.open(f, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -32,5 +36,7 @@ elif a[:2] == ["spend-request", "retrieve"]:
 elif a[:2] == ["spend-request", "cancel"]:
     if os.path.exists(os.path.join(d, "cancel_mute")): sys.exit(0)   # nothing came back
     if os.path.exists(os.path.join(d, "cancel_fail")): print(json.dumps({"code": "INVALID_STATE", "message": "cannot cancel"})); sys.exit(1)
-    print(json.dumps([{"id": a[2], "status": "canceled"}]))
+    cs = os.path.join(d, "cancel_says")   # what the cancel's answer says instead of canceled; an empty file leaves the status out
+    word = open(cs).read() if os.path.exists(cs) else "canceled"
+    print(json.dumps([{"id": a[2], **({"status": word} if word else {})}]))
 else: print(json.dumps({"code": "UNKNOWN", "message": "fake: " + " ".join(a)})); sys.exit(1)
