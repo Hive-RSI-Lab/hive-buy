@@ -791,6 +791,14 @@ def person_post(pid):
                     got = j
     except OSError: return None, []
     return got, after
+def drafted(j):
+    """Whether root's log marks this post drafted (core/signed.py drafted): the dash, which agents can write to, put in some of its words, so it is
+    never the person's own. A core from before those marks has no such check, and nothing to find. One that is there and fails raises."""
+    f = core_config().parent / "signed.py"
+    if not f.exists(): return False
+    import importlib.util
+    s = importlib.util.spec_from_file_location("hive_signed", f); m = importlib.util.module_from_spec(s); s.loader.exec_module(m)
+    return bool(m.drafted(j)) if hasattr(m, "drafted") else False
 # What the web app puts before the person's words: mentions, "reply to message ID:", "(edited message ID: ...)", "(from X, web app)" or
 # "(web app, simple mode: ...)". Any other bracket is the person's own words.
 SAID_HEAD = re.compile(r"^\s*(?:@[\w-]+\s+)*(?:reply to message (?P<re>[0-9a-f]+):\s*)?(?:(?:\(edited message [0-9a-f]+:[^\n()]*\)|\((?:from [^,()\n]{1,80}, )?web app(?:, simple mode:[^()\n]*)?\))\s*){0,2}(?:@[\w-]+\s+)*")
@@ -819,6 +827,9 @@ def not_picked(pid, spec, shops, mine):
     still ask no more than that card showed, on the same page. It only lets the ask go to Link: the person still approves the total there."""
     j, after = person_post(pid)
     if not j: return "not a post by the person on the board (only their pick lets another shop stand in)"
+    try:
+        if drafted(j): return "that post was drafted for them, so it isn't their own word: ask them to type 1 or the shop's name themselves"
+    except Exception as e: return f"it can't be checked whether that post was drafted for them ({type(e).__name__}): ask them again once core/signed.py works"
     if j.get("thread") != spec["thread"]: return f"that post is in thread {j.get('thread')}, not {spec['thread']}"
     at = parse_t(j.get("at"))
     if not at or now() - at > PICK_DAYS: return f"that post is over {PICK_DAYS.days} days old, or has no date: ask them again"

@@ -121,6 +121,14 @@ pick(said("1", thread="t2"), want="is in thread t2"); pick(said("1", mins=-20), 
 pick(said("McMaster-Carr", mins=-20), want="a newer shop choice"); pick(said("Bolt Depot", mins=-60 * 24 * 8), BD, S2, want="7 days old")
 pick(said("1", via="limited"), want="not a post by the person"); pick(said("1", relay_of="1126cccc0001"), want="not a post by the person")
 pick(said("1", reply_to="1126aaaa0009"), want="answers 1126aaaa0009"); pick(said("1", reply_to="1126aaaa0001"))
+# a post root's log marks drafted is never their own word; a core with no such check has no such marks, and one that fails is a refusal
+signed = tmp / "signed.py"; dlog = tmp / "drafted.json"
+signed.write_text(f"import json\ndef drafted(p): return p['id'] in json.load(open({str(dlog)!r}))\n")
+def marked(*ids): dlog.write_text(json.dumps(ids))
+for t in ("1", "McMaster-Carr"): p = said(t); marked(p); pick(p, want="was drafted for them"); marked("1126dddd0000"); pick(p)
+p = said("1"); q = said("1", fresh=False); marked(q); pick(p, want="wrote again in this thread"); pick(q, want="was drafted for them")   # a drafted post after a pick still stops it
+dlog.write_text("{"); pick(said("1"), want="can't be checked whether that post was drafted")
+signed.write_text("def wordlog(): return {}\n"); pick(said("1")); signed.unlink(); pick(said("1"))
 # it stands only while it is the last thing they said there, an edit included
 for t, kw in (("no, don't buy it", {}), ("3, pay it myself", {"edit_of": True}), ("", {"edit_of": True}), ("what does shipping cost?", {"via": "limited"})):
     p = said("1"); kw = {k: p if v is True else v for k, v in kw.items()}; said(t, fresh=False, **kw); pick(p, want="wrote again in this thread")
