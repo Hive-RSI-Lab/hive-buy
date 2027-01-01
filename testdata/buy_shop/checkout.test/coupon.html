@@ -7,6 +7,8 @@
 // fee=blur|later|down: the total becomes $160.61 when the card field is left, just after that, or while the button is on its way down
 // gone: the line named with more goes away in that same moment; an <i> in that line becomes 160 in place of the total, which stays
 // move=N: the total becomes $160.61 at the Nth mouse move over the order button: the 1st is the recorder coming over it, the 2nd its press
+// grey: the order button is switched off for good in that moment. then=TEXT: that text comes up in that moment. post=ADDRESS: it sends
+// that address something there. frame=ADDRESS: a frame from there shows. win: a window opens. after=MS: those three come that much later
 // menu=in|open: an address field whose menu opens as you type or as it is entered, and closes when it is left; the order goes on only with one picked
 // touch=first|rewritten: the page orders the moment its button is touched, before the click (each order opens a window); rewritten: it
 // writes itself anew first, which drops every listener set before. next=MS: then it goes on to another payment page after that long.
@@ -50,7 +52,8 @@ if (h.has('menu')) {
   a[g('menu') === 'in' ? 'oninput' : 'onfocus'] = () => { m.hidden = false; }; a.onblur = () => { m.hidden = true; };
   m.onmousedown = (e) => e.preventDefault(); m.onclick = () => { pay.disabled = false; m.hidden = true; };
 }
-const fee = () => { const part = document.querySelector('#more i'); if (part) part.textContent = '160'; else document.querySelector('b').textContent = '$160.61'; if (h.has('gone')) document.getElementById('more').remove(); }, cc = document.getElementById('cc');
+const fee = () => { const part = document.querySelector('#more i'); if (part) part.textContent = '160'; else document.querySelector('b').textContent = '$160.61'; if (h.has('gone')) document.getElementById('more').remove(); if (h.has('grey')) document.querySelector('#submit, #pay').disabled = true; if (h.has('then')) v.append(g('then'));
+  setTimeout(() => { if (h.has('post')) fetch(g('post'), { method: 'POST', mode: 'no-cors', body: '1' }); if (h.has('win')) open('?new#list'); if (h.has('frame')) { const f = document.createElement('iframe'); f.src = g('frame'); f.width = f.height = 200; v.append(f); } }, +g('after', 0)); }, cc = document.getElementById('cc');
 if (h.has('order')) {
   const list = g('order') === 'list', s = document.createElement('p'); s.innerHTML = list ? '<select id="land"><option>Country</option><option value="CA">Canada</option></select>' : '<label id="lab"><input type="checkbox" id="agree"> I agree to the terms</label>';
   if (g('order') === 'drawn') s.innerHTML = '<span role="checkbox" id="agree" aria-checked="false">[ ] I agree to the terms</span>';

@@ -18,6 +18,7 @@ json.dump({{"status_seen": [json.loads(l).get('status') for l in open(o('--ledge
 if plan.get('press'):
     if plan['press'] != 'file': open(o('--ledger'), 'a').write(json.dumps({{"at": plan['at'], "ev": "pressing", "id": o('--buy-id'), "status": "ordered, not confirmed"}}) + '\\n')
     json.dump({{"placed": True, "at": plan['at']}}, open(os.path.join(o('--out'), 'card-used.json'), 'w'))
+if plan.get('held'): open(o('--ledger'), 'a').write(json.dumps({{"at": plan['at'], "ev": "held", "id": o('--buy-id'), "status": "checkout started"}}) + '\\n')
 if 'cut' in plan: open(os.path.join(o('--out'), 'card-used.json'), 'w').write(plan['cut'])
 if plan.get('used'): json.dump(plan['used'], open(os.path.join(o('--out'), 'card-used.json'), 'w'))
 open({str(tmp / 'up')!r}, 'w').close()
@@ -229,6 +230,11 @@ odd = tmp / "receipt-1766549012345.png"; odd.write_text("png")
 assert "rename the file" in run("done", b, "--recording", str(video), "--receipt", str(odd), code=1) and card(b).is_file() and not cancels(b)
 run("done", b, "--recording", str(video), "--receipt", str(receipt), "--charged", "12.34")
 assert st(b)["status"] == "done" and not card(b).exists() and cancels(b) == 1
+# the recorder takes its own press back: approved again. Only one of its two notes, or a kill between them: the owner looks
+both = {"typed": True, "at_button": True, "placed": False}
+for p, ends in ((dict(held=True, used=both), "approved"), (dict(held=True), "check the order"), (dict(used=both), "check the order"), (dict(held=True, used={**both, "at_button": False}), "check the order")):
+    b = approved(); plan(press=True, exit=4, **p); record(b, 4); assert st(b)["status"] == ends, p
+    if ends == "approved": run("cancel", b); assert st(b)["status"] == "canceled" and cancels(b) == 1 and not card(b).exists()
 # a press after the card, and the order button never seen again: it may have ordered. Seen again: it didn't
 for used, ends in (({"after": 1}, "check the order"), ({"after": 1, "at_button": False}, "check the order"), ({"after": 2, "at_button": True}, "approved"), ({"after": 0}, "approved"),
                    ({"typed": True, "at_button": False}, "check the order"), ({"after": 0, "typed": True}, "check the order"), ({"typed": True, "at_button": True}, "approved")):

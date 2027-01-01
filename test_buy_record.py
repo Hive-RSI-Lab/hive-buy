@@ -379,7 +379,7 @@ def live():
         # the order button is switched off after its total was read, and comes back beside another total: not pressed at that one
         why, placed = "just as the order button was to be pressed", lambda out: json.loads((out / "card-used.json").read_text()).get("placed")
         out, o = go("cmoved", first("&recalc=2"), 4, (why, "160.61", "Nothing was pressed")); assert not (out / "made.png").exists(), o
-        out, o = go("cpaymoved", pay("&recalc=40"), 4, "160.61"); assert "WAS pressed" not in o and (why not in o or placed(out) and "Nothing was pressed" in o and "buy checked" in o), o
+        out, o = go("cpaymoved", pay("&recalc=40"), 4, "160.61"); assert "WAS pressed" not in o and (why not in o or not placed(out) and "Nothing was pressed" in o and "no longer written down as ordered" in o), o
     def moved2():
         # beside the same total it is pressed, also when the page took longer over it than a reading of the total holds for (3 s)
         for name, h in (("csame", ""), ("csamelong", "&for=4500")):
@@ -556,6 +556,25 @@ def live():
         # the forms too, and a button that no longer names the total once it is pressed
         fieldSent("clautook", "auto", ({"select": "#odd", "value": "CA"}, none)); fieldSent("clbusy", "send&busy", (odd, none))
         out, o = go("clbusyplace", [{"goto": page + "pay&field=send&busy"}, {"wallet": "no-card"}, card, {"place": "#odd"}, CONFIRM], 0); assert json.loads((out / "card-used.json").read_text())["placed"], o
+    def heldPay(name, h, back, says=()):
+        # an order press with the total going up: back: the ledger says at the end that nothing was ordered
+        out, o = go(name, pay(h), 4, says); ls = [json.loads(x) for x in (tmp / f"{name}.jsonl").read_text().splitlines()][1:]; u = json.loads((out / "card-used.json").read_text())
+        assert [x["ev"] for x in ls] == ["pressing", "held"][:1 + back] and ls[-1]["status"] == ("checkout started" if back else "ordered, not confirmed") and {x["id"] for x in ls} == {"lsrq_c"}, (name, ls, o)
+        assert u["placed"] is not back and ("no longer written down as ordered" in o) is back and ("buy checked" in o) is not back, (name, u, o)
+        assert not back or u["at_button"] and not u.get("after", 0) > 1 and "Nothing was pressed" in o and opened(o) == 0, (name, u, o)
+        return o
+    def heldclose():
+        # the page never saw the press: the line that says ordered is taken back. Also on a page that would order at a touch
+        heldPay("chback", "&move=2", True, "160.61"); heldPay("chback1", "&move=1&touch=first", True, "160.61"); heldPay("chback2", "&move=2&touch=first", True, "160.61")
+    def heldclose2():
+        # it may have seen part of it: still ordered, and the owner looks
+        heldPay("chdown", "&fee=down", False, "WAS pressed"); assert opened(heldPay("chsaw", "&move=2&touch=rewritten", False, "WAS pressed")) == 1
+    def heldclose3():
+        # it saw nothing, but something else may have ordered: a button that is off now, a bank's check, a frame from a host nobody knows
+        for name, h in (("chgrey", "&grey"), ("chbank", "&then=Please verify your payment"), ("chframe", "&frame=https://pay.test/card.html")): heldPay(name, "&move=1" + h, False, "Nothing was pressed")
+    def heldclose4():
+        # an order sent as the mouse came over the button, to the shop or elsewhere, done long before anyone looks; one sent, or a window opened, a little later
+        for name, h in (("chsent", "&post=/order"), ("chaway", "&post=https://pay.test/order"), ("chlate", "&post=/order&after=2000"), ("chwin", "&win&after=1500")): heldPay(name, "&move=1" + h, False, "Nothing was pressed")
     sub, tail = {"click": "#submit"}, [{"goto": page + "pay"}, card, {"place": "#pay"}, CONFIRM]
     def coupon2():
         # --- the run that pays, after run 1 left its note in the buy's folder ---
@@ -1106,7 +1125,7 @@ def live():
     # and a few parts named on the command line; the part "after" is everything below live()
     from concurrent.futures import ThreadPoolExecutor
     with ThreadPoolExecutor(int(os.environ.get("BUY_TEST_JOBS") or 6)) as ex:
-        parts = (coupon, redrawn, moved, moved2, moved3, fee, fee2, menus, touch, touch2, touch3, hover, gone, enter, enter2, enter3, enter4, tick, tick2, tick3, tick4, tick5, tick6, tick7, tick8, tick9, tick10, unseen, letgo, letgo2, letgo3, letgo4, letgo5, letgo6, letgo7, letgo8, letgo9, coupon2, coupon3, coupon4, coupon5, whole, totals, totals2, button, pressing, pressing2, pressing3, pressing4, mask, hosts, scans, dry, contact, session, noconf, refused, refused2, takenover, typing, reread, lastkey, lastkey2, lastkey3, deadbutton, deadbutton2, unread, tall,
+        parts = (coupon, redrawn, moved, moved2, moved3, fee, fee2, menus, touch, touch2, touch3, hover, gone, enter, enter2, enter3, enter4, tick, tick2, tick3, tick4, tick5, tick6, tick7, tick8, tick9, tick10, unseen, letgo, letgo2, letgo3, letgo4, letgo5, letgo6, letgo7, letgo8, letgo9, heldclose, heldclose2, heldclose3, heldclose4, coupon2, coupon3, coupon4, coupon5, whole, totals, totals2, button, pressing, pressing2, pressing3, pressing4, mask, hosts, scans, dry, contact, session, noconf, refused, refused2, takenover, typing, reread, lastkey, lastkey2, lastkey3, deadbutton, deadbutton2, unread, tall,
                  guards, savebox, savebox2, savebox3, cents, tds, tds2, orderpress, orderpress2, orderpress3, orderpress4, orderpress5, orderpress6, orderpress7); only = sys.argv[1:]
         assert not set(only) - {t.__name__ for t in parts}, f"parts: {' '.join(t.__name__ for t in parts)}"
         for f in [ex.submit(t) for t in parts if not only or t.__name__ in only]: f.result()
@@ -1149,6 +1168,19 @@ if LIVE:
     o = buy("audit")
     assert "test buys done 1 (met 1); breaches 0" in o and "real buys done 0" in o, o
     assert "all met" in o, o
+    # the total goes up just before the press, and the page never sees it: nobody has to close that buy, and the next ask goes out. If the page
+    # saw part of the press, the owner looks first and no agent asks at that shop
+    def again(code=0): return buy("ask", "--thread", "t1", "--merchant", "Dummy shop", "--url", "https://checkout.test/", "--item", "Rod", "--detail", "1 x rod", "--amount", "50.61", "--shipping", "8.50",
+                                  "--tax", "2.13", "--why", "the test fixture's other cart, whose total goes up at the button", "--test", code=code)
+    def held(h, name):
+        (fake / "status").write_text("pending_approval"); b = re.search(r"(lsrq_\w+)\s+pending_approval", again()).group(1); (fake / "status").write_text("approved"); buy("wait", b)
+        o = buy("record", b, "--steps", steps(name, [{"goto": "https://checkout.test/coupon.html#pay&nocoupon&" + h}, {"type": "#cc", "value": "$card.number"}, {"place": "#pay"}, CONFIRM]), code=4)
+        return b, o, next(x["status"] for x in json.loads(buy("list", "--all", "--json")) if x["id"] == b)
+    b, o, s = held("move=2", "heldback"); assert s == "approved" and "no longer written down as ordered" in o and "stopped before the order button" in o and "asked to look" not in o, (s, o)
+    buy("cancel", b); assert not list(cards.iterdir()) and json.loads(buy("list", "--json")) == [], "nothing is open"
+    o = buy("audit"); assert "test buys done 1 (met 1); breaches 0" in o and re.search(re.escape(b[-12:]) + r" +canceled +test .*card gone", o), o
+    b, o, s = held("fee=down", "helddown"); assert s == "check the order" and "WAS pressed" in o, (s, o)
+    assert "waits for the owner" in again(1) or "still waits" in again(1); assert "only they close it" in buy("cancel", b, code=1)
     # a dry run never picks up the person's own contact file: a world-readable one there would be refused if it did
     (st / "buy-contact.json").write_text(json.dumps(CONTACT)); (st / "buy-contact.json").chmod(0o644)
     o = buy("record", "--dry", "--url", "https://checkout.test/", "--max-total", "37.63", "--steps", steps("bd", [{"goto": "https://checkout.test/"}, {"place": "#place"}]))

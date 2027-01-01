@@ -1149,6 +1149,8 @@ async function run(a) {
   };
   // the frames a bank challenge could be in: shown and at least 50x50 (a hidden fraud-check or captcha frame is no challenge)
   const frameUrls = async () => { const u = []; for (const f of page.frames()) if (await shown(f, 50, 50).catch(() => false)) u.push(f.url()); return u; };
+  // a shown frame from another host that wasn't there before: a bank's challenge on a URL no pattern knows is the person's too
+  const newFrame = (urls, before) => urls.find((u) => !before.has(u) && !ok(u) && !NOT3DS_URL.test(u));
   const strayed = (f, p) => { if (R && f === p.mainFrame() && f.url() && f.url() !== 'about:blank' && !ok(f.url())) off(`the ${p === page ? 'page went' : 'shop opened a window'} to ${clean(hostOf(f.url()) || 'an address')}, which is not one of the shop's hosts`); };
   const popups = []; ctx.on('page', (p) => { if (p !== page) { popups.push(p); strayed(p.mainFrame(), p); p.on('framenavigated', (f) => strayed(f, p)); console.log('a popup opened: ' + clean(hostOf(p.url()), card)); } });
   let host = '';
@@ -1183,10 +1185,12 @@ async function run(a) {
   const begunIn = () => { if (!dry && !R && !numbered) { mark({ begun: true, at_button: false }); MAYBE = TYPING; } };
   const wholeIn = () => { numbered = true; if (!dry && !R) { mark({ typed: true, at_button: false }); MAYBE = TYPED; } typedAt = Date.now(); };
   // what the page sends the shop once the number is in: a page it opens, a form, a script's order. A beacon is no order
-  const busy = new Set();
+  // (posts counts everything that could carry an order, to any address, from the run's first page on: takeBack asks whether it moved)
+  const busy = new Set(); let posts = 0;
   ctx.on('request', (q) => {
-    if (!numbered || dry || R || pressed) return;
     let main = false; try { main = q.frame() === page.mainFrame(); } catch { main = true; }  // a page on its way has no frame yet
+    if (q.isNavigationRequest() && main || q.method() !== 'GET' && (q.resourceType() !== 'ping' || ok(q.url()))) posts++;
+    if (!numbered || dry || R) return;
     if (q.isNavigationRequest() ? main || ok(q.url()) : q.method() !== 'GET' && q.resourceType() !== 'ping' && ok(q.url())) busy.add(q);
   });
   for (const ev of ['requestfinished', 'requestfailed']) ctx.on(ev, (q) => busy.delete(q));
@@ -1243,11 +1247,13 @@ async function run(a) {
     // (a key's field gets the keyboard first, for the same reason: a shop may add a card fee when the field before it is left)
     if (opts.key) { await read.btn.focus().catch(() => {}); await page.waitForTimeout(50); } else if (!choose) await read.btn.hover({ timeout: 3000 }).catch(() => {});
     touched = false;
+    let sent = 0, back = 0;  // presses sent, and those the page itself said were held back before it saw them. An answer that never came counts as seen
+    const none = (why) => Object.assign(unpressed(why), { unseen: sent === back });
     for (let end = Date.now() + 30000, lost = null; ;) {
       await read.btn.evaluate(FIRST, gateKey);  // only for a document that somehow came up without it
       const first = await read.btn.evaluate(GATE, [gateKey, MONEY.source, opts.max, opts.key ? 'key' : choose ? 'choose' : '', opts.total != null]);
       const bad = judged(await pageText(page), opts);
-      if (bad) { const w = `${bad}: the page changed it just as ${the} was to be ${made}`; await open(); throw touched ? late(w + SAW) : unpressed(w); }
+      if (bad) { const w = `${bad}: the page changed it just as ${the} was to be ${made}`; await open(); throw touched ? late(w + SAW) : none(w); }
       if (lost) {
         // found first, then the old button's page and frame looked at: a page that comes up in between is seen before its button is taken
         const again = await l.elementHandle({ timeout: 5000 }).catch((e) => { throw touched ? late(`${on} was gone${SAW}`) : e; }); if (!(await read.kept())) throw lost;
@@ -1255,6 +1261,7 @@ async function run(a) {
       }
       // a box drawn again, or on a page that came up, may be as wanted by now: a click would turn it back
       if (tick && await read.btn.isChecked().catch(() => null) === opts.tick) { await open(); return; }
+      sent++;
       try { await (opts.key ? read.btn.press(opts.key) : choose ? read.btn.selectOption(opts.choose) : read.btn.click()); }
       catch (e) {
         if (!first) touched = true;  // the page may have seen it before anything here did
@@ -1272,7 +1279,8 @@ async function run(a) {
         if (!touched) throw late(choose ? 'the choice was made, but not seen on the list whose total was read, so it was not held to that total' : 'the key did not reach the page whose total was read, so another page or frame got it');
       }
       if (!r.held) return;
-      if (Date.now() > end) throw unpressed('the amounts on the page kept changing for 30 s');
+      if (!r.seen) back++;
+      if (Date.now() > end) throw none('the amounts on the page kept changing for 30 s');
     }
   };
   // a click or a key with the card in: it may be the press that buys, so it is held to the total like the order button's. l is what is
@@ -1405,6 +1413,23 @@ async function run(a) {
       }
       if (Date.now() >= end) return false;
     }
+  };
+  // the order button's press was held back, and the page said it saw none of it: the line that says "ordered" is taken back, so that nobody has to
+  // look at the shop. Only when nothing else may have ordered either. Since the total was read (was) and for 3 s from now, no page sent or
+  // opened anything and no window or frame came up; the page is still the same one, asks for no bank check, and shows its order button, on
+  // and not covered. True once both notes are written; until then the buy counts as ordered
+  const takeBack = async (read, s, was) => {
+    pressed = false;
+    try {
+      await page.waitForTimeout(3000);
+      const same = !away && await settled() && !(await wentOn()) && await live(s, 5000) && !tds(await pageText(page), await frameUrls()) && !newFrame(await frameUrls(), was.frames) && await read.kept();
+      if (same && !away && !maybe() && popups.length === was.pops && posts === was.posts) {  // nothing waits between this look and the line
+        if (ledger) addLine(ledger, JSON.stringify({ at: new Date().toISOString().replace(/\.\d+Z$/, '+00:00'), ev: 'held', id: buyId, status: 'checkout started' }));
+        if (cardIn) mark({ placed: false });
+        return true;
+      }
+    } catch {}
+    pressed = true; return false;
   };
   // waits as the step's own action does: a fill for a field it can change, a click for a button that is on, in view and not covered, a
   // select for its option. Typing and keys go to a field as soon as it is there, so those wait for no more than that
@@ -1650,7 +1675,7 @@ async function run(a) {
         // and a form that sent itself on the card's last key needs a moment to leave: pressing a button that still shows could order twice
         // and one that is greyed out or covered may be a page busy with an order it sent by its own script
         // Then the total and the rest, read on the page that gets the press: if another page came up since, all of it is done again on that one
-        const total = cents(s.total ?? max); let read;
+        const total = cents(s.total ?? max); let read, was;
         for (let again = 0; ; again++) {
           let shows = false, on = false;
           for (let i = 0; i < 5; i++) {
@@ -1670,6 +1695,7 @@ async function run(a) {
           // the button showed up only after the last press, so no press before it placed the order
           // (not with --shop: such a page isn't trusted to order only by its button)
           if (!R && cardIn && !cardIn.at_button && !cardIn.unsure) mark({ at_button: true });
+          was = { posts, pops: popups.length, frames: new Set(await frameUrls()) };
           const bad = await check({ max: maxC, total, currency });
           let went = await wentOn() || !(await read.kept());
           if (!went) {
@@ -1693,14 +1719,14 @@ async function run(a) {
         pressed = true;
         if (cardIn) mark({ placed: true });
         const pops = popups.length, framesBefore = new Set((await frameUrls()).filter((u) => !ok(u)));
-        await pressHeld(read, loc(s.place), { max: maxC, total, currency });
+        try { await pressHeld(read, loc(s.place), { max: maxC, total, currency }); }
+        catch (e) { if (e.unpressed && e.unseen) e.undone = await takeBack(read, s, was); throw e; }
         // a bank's 3-D Secure challenge within 20 s, in the page, a frame, a new window or a redirect to another host: the person's
         // step, never the agent's
         for (let i = 0, looks = bankLooks(R ? [...R.hosts, ...(R.pay_host ? [R.pay_host] : [])] : [allow]); i < looks; i++) {
           await page.waitForTimeout(500);
           const text = await pageText(page), urls = await frameUrls();
-          // any new shown frame from another host after the button (a bank's challenge on a URL no pattern knows) is the person's too
-          const fresh = urls.find((u) => !framesBefore.has(u) && !ok(u) && !NOT3DS_URL.test(u));
+          const fresh = newFrame(urls, framesBefore);
           const gone = !ok(page.url()) ? 'the page went to ' + clean(hostOf(page.url()) || 'another site', card) : popups.length > pops ? 'a new window opened'
             : fresh ? 'a frame from ' + clean(hostOf(fresh) || 'another site', card) + ' showed' : '';
           if (gone || tds(text, urls))
@@ -1734,7 +1760,8 @@ async function run(a) {
       e = new Stop((e instanceof Stop ? e.message.replace(/(?:, nothing ordered|[:.,] [Tt]he order was not placed.*)$/s, '') : `step ${now + 1}: ${e.message.split('\n')[0].replace(/\.$/, '')}`) + '. ' + MAYBE);
     code = e instanceof Stop ? e.code : 4; why = clean(e instanceof Stop ? e.message : e.message.split('\n')[0], card);
     // a stop after the order button was pressed: the order may exist, and a cancel would only hide it
-    if (pressed && e.unpressed) why += '. The buy was written down as ordered just before that: the owner looks at the shop and closes it (' + CMD + ' buy checked)';
+    if (e.undone) why += '. The buy is no longer written down as ordered: cancel it (' + CMD + ' buy cancel), then ask again';
+    else if (pressed && e.unpressed) why += '. The buy was written down as ordered just before that: the owner looks at the shop and closes it (' + CMD + ' buy checked)';
     else if (pressed && code === 4) why += '. The order button WAS pressed, so the order may be placed: do not cancel it or run it again; the owner looks at the shop and closes it (' + CMD + ' buy checked)';
   }
   if (dry) try {  // what the last page is made of: which frames are cross-origin, canvas-drawn fields, payment fields' autocomplete
