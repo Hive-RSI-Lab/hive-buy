@@ -20,6 +20,7 @@ for (const v of [(k) => k, two, (k) => k + 1, (k) => two(k + 1), name('en')]) {
 all('unknown names', list((k) => k + 1, (k) => 'm' + 'abcdefghijkl'[k], head));
 all('unknown names, the heading has the value 0', list((k) => k + 1, (k) => 'm' + 'abcdefghijkl'[k], head0));
 none('unknown names from 0', list((k) => k, (k) => 'm' + 'abcdefghijkl'[k], head));
+none('unknown names from 0, January can\'t be chosen', list((k) => k, (k) => 'm' + 'abcdefghijkl'[k], head).filter((o) => o.value !== '0'));
 none('unknown names from 00', list(two, (k) => 'm' + 'abcdefghijkl'[k], head));
 all('Sept, from 0', list((k) => k, (k) => k === 8 ? 'Sept' : name('en', 'short')(k), head));
 // month and year in one list: not a list of months

@@ -7,12 +7,13 @@
 // fee=blur|later|down: the total becomes $160.61 when the card field is left, just after that, or while the button is on its way down
 // gone: the line named with more goes away in that same moment; an <i> in that line becomes 160 in place of the total, which stays
 // move=N: the total becomes $160.61 at the Nth mouse move over the order button: the 1st is the recorder coming over it, the 2nd its press
+// renew=N: the order button is drawn again at the Nth mouse move over it: at the 2nd, the press lands on a button nobody has looked at
 // grey: the order button is switched off for good in that moment. then=TEXT: that text comes up in that moment. post=ADDRESS: it sends
 // that address something there. frame=ADDRESS: a frame from there shows. win: a window opens. after=MS: those three come that much later
 // menu=in|open: an address field whose menu opens as you type or as it is entered, and closes when it is left; the order goes on only with one picked
 // touch=first|rewritten: the page orders the moment its button is touched, before the click (each order opens a window); rewritten: it
 // writes itself anew first, which drops every listener set before. next=MS: then it goes on to another payment page after that long.
-// same: it shows no change and only draws the button again. at=EVENT: it orders on that event instead, such as pointerup, as the button is let go
+// same: it shows no change and only draws the button again. over=MS: it shows no change, and something covers the button for that long. at=EVENT: it orders on that event instead, such as pointerup, as the button is let go
 // order=box|list|drawn: a box, or a list of countries, and ticking or choosing orders; ticked: the box starts ticked, and unticking orders.
 // drawn: a box drawn by a script, which shows its tick 300 ms after the click; shadow: the box or the list sits in a shadow root (shadow=out: the words beside
 // the box stay outside it, and a click on them ticks the box). lab=in|for: the list sits in a label that belongs to another field. Then
@@ -79,8 +80,9 @@ if (g('fee') === 'blur') cc.onblur = fee; if (g('fee') === 'later') cc.onblur = 
 if (g('fee') === 'down' && !h.has('order')) document.querySelector('#submit, #pay').onmousedown = fee;
 if (g('fee') === 'touch') document.querySelector('#submit, #pay').onpointerdown = fee;
 if (h.has('move')) { let n = 0; document.querySelector('#submit, #pay').addEventListener('mousemove', () => { if (++n === +h.get('move')) fee(); }); }
+if (h.has('renew')) { let n = 0; addEventListener('mousemove', (e) => { const b = document.querySelector('#submit, #pay'); if (b && e.target === b && ++n === +h.get('renew')) { const c = b.cloneNode(true); c.onclick = b.onclick; b.replaceWith(c); } }, true); }
 if (h.has('touch')) {
-  const order = (e) => { if (e.target.matches('#submit, #pay')) { open('?new#list'); if (h.has('same')) { const b = e.target, c = b.cloneNode(true); b.replaceWith(c); } else v.innerHTML = '<h1>Order sent</h1>'; if (h.has('next')) setTimeout(() => { location.href = '?next#pay&pop'; }, +g('next')); } }, listen = () => addEventListener(g('at', 'pointerdown'), order, true);
+  const order = (e) => { if (e.target.matches('#submit, #pay')) { open('?new#list'); if (h.has('over')) { const c = document.createElement('div'); c.style.cssText = 'position:fixed;inset:0;background:#fffc'; document.body.append(c); setTimeout(() => c.remove(), +h.get('over')); } else if (h.has('same')) { const b = e.target, c = b.cloneNode(true); b.replaceWith(c); } else v.innerHTML = '<h1>Order sent</h1>'; if (h.has('next')) setTimeout(() => { location.href = '?next#pay&pop'; }, +g('next')); } }, listen = () => addEventListener(g('at', 'pointerdown'), order, true);
   if (g('touch') === 'first') listen(); else onload = () => { v.remove(); document.open(); document.write('<title>Checkout</title>'); document.close(); document.body.append(v); listen(); };
 }
 if (h.has('enter')) {
