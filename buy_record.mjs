@@ -861,6 +861,10 @@ export function stockWords(text) {
 // file the account has; a part short on another file is no word about this order). When one matches, the stock words are read from
 // those blocks only; when none does (a checkout page that lists only the ticked items) the whole page is read, as with no key.
 export function scopedStock(page, blocks) { return stockWords(blocks && blocks.length ? blocks.join('\n') : page); }
+export async function stockRead(blocks, text) {
+  const first = await blocks(), page = await text();
+  return scopedStock(page, first.length || !stockWords(page).length ? first : await blocks());
+}
 export function stockSels(x) {
   if (x == null) return [];
   const l = [].concat(x);
@@ -1351,10 +1355,14 @@ async function run(a) {
     try { await browser.close(); } catch {} wipe(); die('--steps: stock_in has a selector the page can\'t parse: ' + clean(x), 2);
   }
   // the stock words of the page as it stands: the stock_in blocks' text in every shown frame when any matches, else the whole page
+  // (the blocks are looked for before the page is read, and again after it when the page has such words and no block was there: on a busy
+  // machine a cart's rows can come between the two, and another file's "out of stock" then counted as the order's)
   const stockNow = async () => {
-    const blocks = [];
-    if (stockIn.length) for (const f of page.frames()) { try { if (await shown(f)) for (const x of stockIn) blocks.push(...await f.locator(x).allInnerTexts()); } catch {} }
-    return scopedStock(await pageText(page), blocks);
+    const blocks = async () => {
+      const l = []; if (stockIn.length) for (const f of page.frames()) { try { if (await shown(f)) for (const x of stockIn) l.push(...await f.locator(x).allInnerTexts()); } catch {} }
+      return l;
+    };
+    return stockRead(blocks, () => pageText(page));
   };
   // the frames a bank challenge could be in: shown and at least 50x50 (a hidden fraud-check or captcha frame is no challenge)
   const frameUrls = async () => { const u = []; for (const f of page.frames()) if (await shown(f, 50, 50).catch(() => false)) u.push(f.url()); return u; };

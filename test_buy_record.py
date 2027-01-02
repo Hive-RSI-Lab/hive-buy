@@ -106,6 +106,12 @@ ok(m.stockWords('Sorry, we do not have enough "Black Pill" in stock to fulfill y
 ok(m.scopedStock('Y18 x 5\\nY14 x 5\\n[C2879306] out of stock', ['Y18 x 5']).length === 0, 'scopedStock: another item short, the order in stock');
 ok(JSON.stringify(m.scopedStock('Y18 x 5 out of stock\\nY14 x 5', ['Y18 x 5 out of stock'])) === '["out of stock"]', 'scopedStock: the order short');
 ok(JSON.stringify(m.scopedStock('Y18 x 5\\nY14 out of stock', [])) === '["out of stock"]' && m.scopedStock('Sold out', null).length === 1, 'scopedStock: no block, the whole page');
+// stockRead: the blocks and the page are read one after the other, so a cart's rows can come between them, or the page can go on to the checkout
+const seq = (...x) => async () => x.length > 1 ? x.shift() : x[0], CARTP = 'Y18 x 5\\nY14 x 5\\n[C2879306] out of stock';
+ok((await m.stockRead(seq([], ['Y18 x 5']), seq(CARTP))).length === 0, 'stockRead: the rows come between the two readings');
+ok(JSON.stringify(await m.stockRead(seq([], ['Y18 x 5 out of stock']), seq(CARTP))) === '["out of stock"]', 'stockRead: the rows come late and the order itself is short');
+ok((await m.stockRead(seq(['Y18 x 5'], []), seq(CARTP))).length === 0, 'stockRead: the page goes on to the checkout after the blocks are read');
+ok(JSON.stringify(await m.stockRead(seq([]), seq('Sold out'))) === '["sold out"]', 'stockRead: a page with no block of the order counts whole');
 ok(JSON.stringify(m.stockSels(null)) === '[]' && JSON.stringify(m.stockSels('.a')) === '[".a"]' && m.stockSels(['.a', '']) === null
    && m.stockSels([]) === null && m.stockSels(['a\\nb']) === null && m.stockSels(3) === null, 'stockSels');
 ok(m.cartPage('https://www.universal-solder.ca/cart/?add-to-cart=1') && m.cartPage('https://www.adafruit.com/shopping_cart') && m.cartPage('https://shop.test/checkouts/cn/x') && !m.cartPage('https://www.adafruit.com/product/5337'), 'cart and checkout pages by url');
