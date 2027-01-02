@@ -2,6 +2,8 @@
 """A stand-in for link-cli in test_buy.py: logs its argv, answers like link-cli --format json (a list), writes a fake card file."""
 import json, os, sys
 d = os.environ["FAKE_LINK_DIR"]; a = sys.argv[1:]
+if a == ["--version"]:   # not logged: the tests count what reaches Link
+    v = os.path.join(d, "version"); print(open(v).read() if os.path.exists(v) else "1.6.0"); sys.exit()
 open(os.path.join(d, "argv.jsonl"), "a").write(json.dumps(a) + "\n")
 def opt(k): return a[a.index(k) + 1] if k in a else None
 # an empty file is one a test is writing just now: not answered yet

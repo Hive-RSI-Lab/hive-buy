@@ -263,5 +263,19 @@ assert bad["scanned"][0] == "breach" and buy.events()[-1] == {**buy.events()[-1]
 assert seen_c == [buy.CONTACT], seen_c  # the audit scans for the contact file too (the record event's, else the default)
 buy.scan_files = lambda files, card=None, contact=None: 0; assert buy.audit_one("lsrq_audit2", buy.buys()["lsrq_audit2"], buy.events(), scan=True)["scanned"][0] == "breach", "a scan that once found a card stays a breach"
 for a in argvs(): assert not set(a) & set(buy.FORBIDDEN), a
+# --- a link-cli this file wasn't tested with: setup warns and no real ask goes on; a practice one does ---
+import datetime as dt
+ENV["HIVE_BUY_HOME"] = str(tmp / "h2ver"); cmp = tmp / "cmp.json"; cmp.write_text(json.dumps({"why": "Cheapest all in, in stock, and arrives soonest of the two.", "shops": [
+    {"name": n, "url": u, "total": t, "shipping": "8.50", "stock": "in stock", "arrives": "Dec 30", "pays": "link", "quoted": dt.date.today().isoformat()} for n, u, t in
+    (("McMaster-Carr", "https://www.mcmaster.com/9056K75", "37.63"), ("Far Shop", "https://far.example/item", "45.00"))]}))
+real = [x for x in own() if x != "--test"] + ["--shops", str(cmp)]; n0 = len(argvs()); ver = fake / "version"
+for v, said_so in (("9.9.9", "this link-cli is 9.9.9"), ("1.6.0-beta.1", "this link-cli is 1.6.0-beta.1"), ("", "didn't say which version"), ("link-cli 1.6.0 or so", "didn't say which version")):
+    ver.write_text(v); o = run("setup"); assert "WARNING" in o and said_so in o and "link-cli@1.6.0" in o, o
+    for more in (["--check"], []): o = run(*real, *more, ok=False); assert said_so in o and "tested with 1.6.0" in o and "LINK_TESTED" in o, o
+    assert "passes every refusal a test ask makes" in run(*own(), "--check"), v
+assert not [a for a in argvs()[n0:] if a[:1] == ["spend-request"]], "a refused ask must not reach Link"
+for v in ("1.6.0", None):   # None: the stand-in's own answer
+    ver.write_text(v) if v else ver.unlink(); o = run("setup"); assert "1.6.0 (tested)" in o and "WARNING" not in o, o
+    assert "passes every refusal a real ask makes" in run(*real, "--check")
 import shutil; shutil.rmtree(tmp, ignore_errors=True)
 print("ok")

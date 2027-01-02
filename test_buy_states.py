@@ -148,11 +148,84 @@ for wake in ((), ("--wake",)):
 b = ask(); link_says("approved"); (fake / "no_card").write_text("99"); n = nposts(); once(b, "--wake"); (fake / "no_card").unlink(); s = st(b)
 assert s["status"] == "canceled" and s["was_approved"] and cancels(b) == 1 and nposts() == n + 1 and "Link gave no card with its yes" in last_post() and "checks out now" not in last_post(), (s, last_post())
 
+# --- approved with no card yet, and then the request ends: the yes stays on the books, so it is never asked again and never "without an answer" ---
+def half(*wake):
+    b = ask(); link_says("approved"); (fake / "no_card").write_text("99")
+    p = subprocess.Popen([sys.executable, "-I", str(CORE / "buy.py"), "wait", b, *wake], env=ENV, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    until(lambda: any(e.get("was_approved") for e in ledger(b))); return b, p
+for wake in ((), ("--wake",)):
+    b, p = half(*wake); n = nposts(); link_says("expired"); o = p.communicate(timeout=60)[0]; (fake / "no_card").unlink(); s = st(b)
+    assert s["status"] == "expired" and s["was_approved"] and nposts() == n + 1 and "its card never came here" in last_post() and "without an answer" not in last_post(), (o, s, last_post())
+    assert ("@tester" in last_post()) == bool(wake) and sum(bool(e.get("was_approved")) for e in ledger(b)) == 1, last_post()
+    assert "approved" in run("renew", b, code=1) and not cancels(b)
+b, p = half(); p.kill(); p.wait(); (fake / "no_card").unlink(); link_says("expired"); add(id=b, expires_at=ago(minutes=1)); n = nposts(); run("sweep"); s = st(b)   # its watcher died: the sweep says so
+assert s["status"] == "expired" and nposts() == n + 1 and "@tester" in last_post() and "the card was never used" in last_post() and "approved" in run("renew", b, code=1), (s, last_post())
+b, p = half(); p.kill(); p.wait(); (fake / "no_card").unlink(); link_says("succeeded"); add(id=b, expires_at=ago(minutes=1)); n = nposts(); run("sweep"); looks(b, "succeeded", n)   # paid after all: the owner looks
+
+# --- the request runs out, and only the answer to the cancel tells of a payment: the owner looks, with a yes on the books or not, with a card file here or not ---
+there = state; state = tmp / "h2late"; ENV["HIVE_BUY_HOME"] = str(state)   # its own month
+def ended(b, **kw): add(id=b, expires_at=ago(minutes=1), **kw); n = nposts(); run("sweep"); return n
+def paid_late(b, n, c=1):
+    s = st(b); assert s["status"] == "check the order" and cancels(b) == c and nposts() == n + 1 and "Did this order go through" in last_post() and "nothing was bought" not in last_post() and not card(b).exists(), (s, last_post())
+def halved(says): b, p = half(); p.kill(); p.wait(); (fake / "no_card").unlink(); link_says(says); return b
+csays = fake / "cancel_says"
+for word in paid:
+    for mute, says in ((True, "pending_approval"), (False, "approved"), (False, "pending_approval")):
+        for have in ("yes", "file", "nothing", "approved"):
+            b = halved(says) if have == "yes" else approved() if have == "approved" else ask(); link_says(says)
+            if have == "file": card(b).write_text("{}")
+            csays.write_text(word); (fake / "nostatus").touch() if mute else None
+            n = ended(b); (fake / "nostatus").unlink(missing_ok=True); csays.unlink(); paid_late(b, n)
+# a card file here, and Link says paid when it is asked: no cancel at all
+for have in ("yes", "file", "approved"):
+    b = halved("succeeded") if have == "yes" else approved() if have == "approved" else ask(); link_says("succeeded")
+    if have == "file": card(b).write_text("{}")
+    n = ended(b); paid_late(b, n, 0)
+# a yes on the books and no word from Link at all: never "nothing was bought"; with a cancel that came through nothing can be
+for mute in (True, False):
+    b = halved("approved"); (fake / "nostatus").touch(); (fake / "cancel_mute").touch() if mute else None; n = ended(b); (fake / "nostatus").unlink(); (fake / "cancel_mute").unlink(missing_ok=True)
+    assert st(b)["status"] == "expired" and nposts() == n + 1 and last_post().startswith("@tester ") and ("nothing was bought" in last_post()) != mute and ("doesn't say how the request ended" in last_post()) == mute, last_post()
+# a yes, and then a no, or Link goes back to waiting, or it runs out there: the post says so and wakes the agent
+b = halved("denied"); n = ended(b); assert st(b)["status"] == "denied" and nposts() == n + 1 and last_post().startswith("@tester ") and "declined there after that" in last_post(), last_post()
+for says in ("pending_approval", "expired"):
+    b = halved(says); add(id=b, approve_by=ago(minutes=11)); n = nposts(); run("sweep"); assert st(b)["status"] == "expired" and nposts() == n + 1 and last_post().startswith("@tester Approved in Link"), last_post()
+# the same answer to a cancel by the watcher (a yes without a card) and by hand on a buy that is over: the owner looks
+b = ask(); link_says("approved"); (fake / "no_card").write_text("99"); csays.write_text("succeeded"); n = nposts(); once(b, "--wake"); (fake / "no_card").unlink(); paid_late(b, n)
+b = ask(); link_says("expired"); csays.unlink(); once(b); csays.write_text("succeeded"); n = nposts(); assert "waits for the owner" in run("cancel", b, code=1); csays.unlink(); paid_late(b, n)
+# on a request still open the word counts at once, also when Link says nothing more after it: the sweep gives up, the watcher gives up, a cancel by hand, a renew
+state = tmp / "h2late2"; ENV["HIVE_BUY_HOME"] = str(state)   # its own month again
+def mute_end(b, c=1):
+    (fake / "nostatus").touch(); (fake / "cancel_mute").touch(); k = nposts(); ended(b); run("sweep"); (fake / "nostatus").unlink(); (fake / "cancel_mute").unlink()
+    assert st(b)["status"] == "check the order" and cancels(b) == c and nposts() == k, (st(b), last_post())
+for word in paid:
+    for who in ("sweep", "watcher", "cancel", "cancel approved", "renew"):
+        b = approved() if who == "cancel approved" else ask(); link_says("approved" if who == "cancel approved" else "pending_approval"); csays.write_text(word); n = nposts()
+        if who in ("sweep", "watcher"): add(id=b, approve_by=ago(minutes=11)); out = run("sweep") if who == "sweep" else run("wait", b, "--wake"); assert who == "sweep" or "is check the order" in out and "stays open" not in out, out
+        else:
+            if who == "renew": add(id=b, approve_by=ago(minutes=3))
+            out = run(who.split()[0], b, code=1); assert "waits for the owner" in out, (who, out)
+        csays.unlink(); paid_late(b, n); mute_end(b)
+# and the watcher stops there: a yes Link gives right after that fetches no card
+b = ask(); link_says("pending_approval"); csays.write_text("succeeded"); add(id=b, approve_by=ago(minutes=11)); n = nposts(); k = sum(x[:2] == ["spend-request", "retrieve"] for x in argvs())
+run("wait", b, "--wake"); csays.unlink(); paid_late(b, n); assert sum(x[:2] == ["spend-request", "retrieve"] for x in argvs()) == k + 2, "one look, and one more under the lock"
+# a word nobody here knows is no answer: with a yes on the books and a silent cancel the owner is asked to look, also for a card that was here and not used
+for says in ("processing", ""):
+    for have in ("yes", "approved", "told"):
+        b = approved() if have == "approved" else halved("approved"); link_says(says or "approved")
+        if have == "told": add(id=b, unfetched=True)   # "nothing here was waiting for the answer" is posted already
+        (fake / "cancel_mute").touch(); None if says else (fake / "nostatus").touch(); n = ended(b); (fake / "cancel_mute").unlink(); (fake / "nostatus").unlink(missing_ok=True)
+        assert st(b)["status"] == "expired" and nposts() == n + 1 and last_post().startswith("@tester ") and "doesn't say how the request ended" in last_post() and "nothing was bought" not in last_post(), (says, have, last_post())
+        run("sweep"); assert nposts() == n + 1
+state = there; ENV["HIVE_BUY_HOME"] = str(state)
+
 # --- Link answers the cancel, and the answer doesn't say it is canceled: never "canceled at Link" here ---
 cs = fake / "cancel_says"
 for word in ("", "approved", "in_review", "submitted", "succeeded"):
-    b = approved(); cs.write_text(word); out = run("cancel", b, code=1); s = st(b); assert "didn't confirm" in out and "didn't confirm" in last_post() and s["status"] != "canceled" and not s.get("revoked"), (word, out, s)
-    b = ask(); add(id=b, approve_by=ago(minutes=11)); n = nposts(); run("sweep"); assert st(b)["status"] == "pending_approval" and nposts() == n, word
+    b = approved(); cs.write_text(word); out = run("cancel", b, code=1); s = st(b); paid_word = word in paid
+    if paid_word: assert "waits for the owner" in out and s["status"] == "check the order" and not s.get("revoked"), (word, out, s)
+    else: assert "didn't confirm" in out and "didn't confirm" in last_post() and s["status"] != "canceled" and not s.get("revoked"), (word, out, s)
+    b = ask(); add(id=b, approve_by=ago(minutes=11)); n = nposts(); run("sweep"); assert st(b)["status"] == ("check the order" if paid_word else "pending_approval") and nposts() == n + paid_word, word
+    if paid_word: cs.unlink(); link_says("pending_approval"); continue
     cs.unlink(); link_says("pending_approval"); run("sweep"); assert st(b)["status"] == "expired" and nposts() == n + 1, word
 for word, over in (("succeeded", True), ("submitted", False), ("approved", False)):   # after a buy that went through, a paid request is over
     b = approved(); cs.write_text(word); run("done", b, "--recording", str(video), "--receipt", str(receipt)); cs.unlink()
@@ -427,5 +500,9 @@ for name, dirs, core, books in (("both", (".hive", ".h2"), "h2", ".h2"), ("h2onl
     for m in ("order", "drafts"):
         d = subprocess.run([sys.executable, "-c", f"import sys; sys.path.insert(0, {str(CORE)!r}); import {m}; print({m}.HIVE_DIR)"], env=e, capture_output=True, text=True).stdout.strip()
         assert d == str(tmp / name / books), (name, m, d)
+
+# --- an order the owner found after Link said it was paid: the audit says why no approval is written down ---
+state = tmp / "h2paid"; ENV["HIVE_BUY_HOME"] = OWNER["HIVE_BUY_HOME"] = str(state); b = ask(); link_says("succeeded"); once(b); run("checked", b, "--ordered", "--charged", "12.34", env=OWNER)
+o = run("audit", code=1); assert "link_approved breach: Link says its payment went through, and no checkout of it ran here: no approval from Link in the ledger" in o, o
 
 shutil.rmtree(tmp); print("ok")
