@@ -1487,7 +1487,7 @@ async function run(a) {
   // reads it until ok(cart), 20 times at most, because a shop may still be writing its cart; returns the last one read
   const cartWhen = async (l, ok) => { for (let i = 0, was = null; ; i++) { const c = await cartBy(l).catch(() => null); if (i === 20 || c && ok(c, was)) return c; was = c; await page.waitForTimeout(500); } };
   const pressHeld = async (read, l, opts) => {
-    const open = () => read.btn.evaluate((e, k) => { const g = window[k]; if (g) g.on = false; return g ? { held: g.held, missed: g.missed, again: g.again, late: g.late, seen: g.seen, gone: g.gone } : {}; }, gateKey).catch(() => ({})).then((r) => { if (r.seen) touched = true; return r; });
+    const open = () => read.btn.evaluate((e, k) => { const g = window[k]; if (!g) return {}; g.on = g.there = false; window.dispatchEvent(new Event(k)); return { there: g.there, held: g.held, missed: g.missed, again: g.again, late: g.late, seen: g.seen, gone: g.gone }; }, gateKey).catch(() => ({})).then((r) => { if (r.seen) touched = true; return r; });
     const choose = opts.choose != null, tick = opts.tick != null, made = choose ? 'made' : 'pressed';
     const the = opts.key ? 'the key' : choose ? 'the choice' : tick ? 'the box' : 'the order button', it = the === 'the order button' ? 'its order button' : the;
     const on = opts.key ? 'the field' : choose ? 'the list' : the;
@@ -1498,6 +1498,7 @@ async function run(a) {
     if (opts.key) { if (!(await leave({ to: read.btn }))) await read.btn.focus().catch(() => {}); await page.waitForTimeout(50); } else if (!choose) await read.btn.hover({ timeout: 3000 }).catch(() => {});
     touched = false;
     let sent = 0, back = 0;  // presses sent, and those the page itself said were held back before it saw them. An answer that never came counts as seen
+    const REDRAWN = `the page kept drawing ${on === 'the order button' ? it : on} again for 30 s`;
     const none = (why) => Object.assign(unpressed(why), { unseen: sent === back });
     for (let end = Date.now() + 30000, lost = null; ;) {
       await read.btn.evaluate(FIRST, gateKey);  // only for a document that somehow came up without it
@@ -1515,7 +1516,12 @@ async function run(a) {
       sent++;
       try { await (opts.key ? read.btn.press(opts.key) : choose ? read.btn.selectOption(opts.choose) : read.btn.click()); }
       catch (e) {
-        await open(); if (!first) touched = true;  // (the page may have seen it before anything here did)
+        const r = await open(), off = /not attached/i.test(e.message.split('\n')[0]); if (!first) touched = true;  // (the page may have seen it before anything here did)
+        // a page that wrote itself anew on the press's way (document.open) dropped the guard's listeners, and its own may have heard the press alone
+        if (r.there === false) touched = true;
+        // the button was drawn again before the press got to it: nothing was sent, when the page's guard still listens and heard nothing either
+        if (off && !choose && !touched && r.there) back++;
+        if (off && Date.now() > end && !touched && sent === back && await read.kept()) throw none(REDRAWN);
         if (Date.now() > end || !/not attached/i.test(e.message)) throw touched && await read.kept() ? late(`${the} could not be ${made} to the end (${e.message.split('\n')[0]})${SAW}`) : e;
         // drawn again after the page saw the touch: it may have taken that as an order, and a second press could order twice. A page that draws
         // its button again all by itself doesn't get that far: a touch that would land on the new one is held back before the page sees it
@@ -1523,6 +1529,7 @@ async function run(a) {
         lost = e; continue;
       }
       const r = await open();
+      if (r.held && !r.there) touched = true;  // dropped after the way down: the page may have heard the rest
       if (r.late && r.gone) throw late(`the amounts on the page changed just as ${it} had been ${made}, so that may have gone out at another total`);
       if (r.late) throw late(`the amounts on the page changed while ${it} was being ${made}, so the ${opts.key || choose ? 'rest of it' : 'click'} was held back`);
       if (r.held && r.missed && touched) throw late(`the page drew ${on === 'the order button' ? it : on} again as ${opts.key || choose ? the : 'it'} was being ${made}${SAW}`);
@@ -1534,7 +1541,7 @@ async function run(a) {
       }
       if (!r.held) return;
       if (!r.seen) back++;
-      if (Date.now() > end) throw none(r.missed ? `the page kept drawing ${on === 'the order button' ? it : on} again for 30 s` : 'the amounts on the page kept changing for 30 s');
+      if (Date.now() > end) throw none(r.missed ? REDRAWN : 'the amounts on the page kept changing for 30 s');
     }
   };
   // a click or a key with the card in: it may be the press that buys, so it is held to the total like the order button's. l is what is

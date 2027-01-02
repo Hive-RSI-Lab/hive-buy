@@ -120,6 +120,10 @@ assert show(i)["buffer"] == 62 and "cancel it in the Link app" in said()[-1] and
 fresh(max=12.5); link("create", buffer_amount=62, **AUTO); out = create("real = buy.revoke\ndef gone(b): buy.LINK = '/no/link-cli'; return real(b)\nbuy.revoke = gone")
 assert "couldn't be canceled" in out and "decline it in your Link app" in said()[0] and only()["status"] == "pending_approval" and only()["over"], out
 
+# --- the cancel's answer tells of a payment: the owner looks at the shop ---
+fresh(max=12.5); link("create", buffer_amount=62, **AUTO); (fake / "cancel_says").write_text("succeeded"); out = create(); (fake / "cancel_says").unlink()
+assert "waits for the owner" in out and only()["status"] == "check the order" and "Did this order go through" in said()[-1], (out, said())
+
 # --- a quoted ask from the sandbox: its posts name the limit and no figure of the owner's; the ledger keeps the whole reason ---
 for conf, limit, figure in (({"max": 12.5}, "the owner's limit for one purchase", "$12.50"), ({"month_max": 100}, "the owner's limit for this month", "$100"), ({"box_month_max": 12.95}, "what agents in the sandbox may ask for this month", "$12.95")):
     for unsure in (False, True):

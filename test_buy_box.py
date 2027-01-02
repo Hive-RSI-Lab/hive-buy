@@ -165,6 +165,8 @@ def flow():
     (state / "buy-rules.json").write_text(json.dumps({"box.test": {"verdict": "NO", "why": "robots.txt bars its checkout", "at": str(datetime.date.today())}}))
     o = run("ask", "--quote", q, "--thread", "t1", "--why", WHY, "--check", code=1); assert "no agent buys at" in o and "robots.txt bars its checkout, read" in o, o
     run("ask", "--quote", q, "--thread", "t1", "--why", WHY, "--test", "--check"); (state / "buy-rules.json").unlink(); assert nposts() == n and not (fake / "argv.jsonl").exists()
+    (fake / "version").write_text("9.9.9"); o = run("ask", "--quote", q, "--thread", "t1", "--why", WHY, "--check", code=1); assert "tested with 1.6.0" in o, o   # nor a real one through a link-cli this wasn't tested with
+    run("ask", "--quote", q, "--thread", "t1", "--why", WHY, "--test", "--check"); (fake / "version").unlink(); assert nposts() == n and not (fake / "argv.jsonl").exists()
     bid = asked(q); link = json.dumps(next(a for a in argvs() if a[:2] == ["spend-request", "create"])); po = last_post(); b = buy(bid)
     assert "The board needs" not in link and "tester" not in link and "t1" not in link and "evil" not in link and "BP-101" in link and "1977" in link and "not compared" in link, link
     assert "The board needs them, see and tell boss now ." in po and "evil.test" not in po and "@boss" not in po and "one shop's price" in po, po

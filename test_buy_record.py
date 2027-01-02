@@ -385,6 +385,20 @@ def live():
             out, o = go(f"cpaydrawswap{n}", pay(f"&redraw=1&swap={n}"), 4); assert res_of(o)["popups"] == [], o
             if json.loads((out / "card-used.json").read_text()).get("placed"): break
         else: raise AssertionError("the page always changed before the press: " + o)
+    def redrawn2():
+        # drawn again so often that no press ever lands: it says so, and nothing counts as ordered
+        kept = "kept drawing its order button again for 30 s. Nothing was pressed"
+        out, o = go("cdrawever", first("&storm=36000"), 4, (kept, "cancel the buy")); assert opened(o) == 0 and not (out / "made.png").exists(), o
+        out, o = go("cpaydrawever", pay("&storm=36000"), 4, kept); assert opened(o) == 0 and "WAS pressed" not in o and "no longer written down as ordered" in o, o
+        assert not json.loads((out / "card-used.json").read_text())["placed"], o
+    def redrawn3():
+        # one that took the press and then answered nothing for 40 s, drawing its button again or not: the owner looks at the shop
+        for name, h in (("chang", ""), ("changdraw", "&redraw=60")):
+            out, o = go(name, pay("&touch=first&hang=40000" + h), 4, "WAS pressed"); assert "othing was pressed" not in o and json.loads((out / "card-used.json").read_text())["placed"], (name, o)
+    def redrawn4():
+        # the page writes itself anew as the press comes, so the guard hears nothing more, and orders on the touch by a plain GET: never "not ordered"
+        out, o = go("cpayanew", pay("&anew=2"), 4, ("WAS pressed", "already seen a press of it")); assert "othing was pressed" not in o and json.loads((out / "card-used.json").read_text())["placed"], o
+        out, o = go("canew", first("&anew=2"), 4, "n unpaid order may still have been made"); assert "othing was pressed" not in o and not (out / "made.png").exists(), o
     def moved():
         # the order button is switched off after its total was read, and comes back beside another total: not pressed at that one
         why, placed = "just as the order button was to be pressed", lambda out: json.loads((out / "card-used.json").read_text()).get("placed")
@@ -1313,7 +1327,7 @@ def live():
     # and a few parts named on the command line; the parts "after" and "after2" are everything below live()
     from concurrent.futures import ThreadPoolExecutor
     with ThreadPoolExecutor(int(os.environ.get("BUY_TEST_JOBS") or 6)) as ex:
-        parts = (coupon, redrawn, moved, moved2, moved3, fee, fee2, menus, touch, touch2, touch3, touch4, touch5, hover, gone, enter, enter2, enter3, enter4, tick, tick2, tick3, tick4, tick5, tick6, tick7, tick8, tick9, tick10, unseen, letgo, letgo2, letgo3, letgo4, letgo5, letgo6, letgo7, letgo8, letgo9, heldclose, heldclose2, heldclose3, heldclose4, dryhold, dryhold2, dryhold3, dryhold4, samecart, samecart2, samecart3, samecart4, samecart5, samecart6, samecart7, walkcart, walkcart2, walkcart3, walkcart4, walkcart5, walkcart6, walkcart7, leftfield, leftfield2, leftfield3, leftfield4, leftfield5, leftfield6, coupon2, coupon3, coupon4, coupon5, whole, totals, totals2, button, pressing, pressing2, pressing3, pressing4, mask, hosts, scans, dry, contact, session, noconf, refused, refused2, takenover, typing, reread, lastkey, lastkey2, lastkey3, deadbutton, deadbutton2, unread, tall,
+        parts = (coupon, redrawn, redrawn2, redrawn3, redrawn4, moved, moved2, moved3, fee, fee2, menus, touch, touch2, touch3, touch4, touch5, hover, gone, enter, enter2, enter3, enter4, tick, tick2, tick3, tick4, tick5, tick6, tick7, tick8, tick9, tick10, unseen, letgo, letgo2, letgo3, letgo4, letgo5, letgo6, letgo7, letgo8, letgo9, heldclose, heldclose2, heldclose3, heldclose4, dryhold, dryhold2, dryhold3, dryhold4, samecart, samecart2, samecart3, samecart4, samecart5, samecart6, samecart7, walkcart, walkcart2, walkcart3, walkcart4, walkcart5, walkcart6, walkcart7, leftfield, leftfield2, leftfield3, leftfield4, leftfield5, leftfield6, coupon2, coupon3, coupon4, coupon5, whole, totals, totals2, button, pressing, pressing2, pressing3, pressing4, mask, hosts, scans, dry, contact, session, noconf, refused, refused2, takenover, typing, reread, lastkey, lastkey2, lastkey3, deadbutton, deadbutton2, unread, tall,
                  guards, savebox, savebox2, savebox3, cents, tds, tds2, orderpress, orderpress2, orderpress3, orderpress4, orderpress5, orderpress6, orderpress7); only = sys.argv[1:]
         assert not set(only) - {t.__name__ for t in parts}, f"parts: {' '.join(t.__name__ for t in parts)}"
         for f in [ex.submit(t) for t in parts if not only or t.__name__ in only]: f.result()

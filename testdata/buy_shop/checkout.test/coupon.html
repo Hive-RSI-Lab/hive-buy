@@ -8,12 +8,14 @@
 // gone: the line named with more goes away in that same moment; an <i> in that line becomes 160 in place of the total, which stays
 // move=N: the total becomes $160.61 at the Nth mouse move over the order button: the 1st is the recorder coming over it, the 2nd its press
 // renew=N: the order button is drawn again at the Nth mouse move over it: at the 2nd, the press lands on a button nobody has looked at
+// anew=N: at that mouse move the page writes itself anew with the same words, which drops every listener, and from then on it orders the
+// moment its button is touched, by a plain GET, and the total becomes $160.61
 // grey: the order button is switched off for good in that moment. then=TEXT: that text comes up in that moment. post=ADDRESS: it sends
 // that address something there. frame=ADDRESS: a frame from there shows. win: a window opens. after=MS: those three come that much later
 // menu=in|open: an address field whose menu opens as you type or as it is entered, and closes when it is left; the order goes on only with one picked
 // touch=first|rewritten: the page orders the moment its button is touched, before the click (each order opens a window); rewritten: it
 // writes itself anew first, which drops every listener set before. next=MS: then it goes on to another payment page after that long.
-// same: it shows no change and only draws the button again. over=MS: it shows no change, and something covers the button for that long. at=EVENT: it orders on that event instead, such as pointerup, as the button is let go
+// same: it shows no change and only draws the button again. over=MS: it shows no change, and something covers the button for that long. hang=MS: it shows no change and answers nothing for that long. at=EVENT: it orders on that event instead, such as pointerup, as the button is let go
 // order=box|list|drawn: a box, or a list of countries, and ticking or choosing orders; ticked: the box starts ticked, and unticking orders.
 // drawn: a box drawn by a script, which shows its tick 300 ms after the click; shadow: the box or the list sits in a shadow root (shadow=out: the words beside
 // the box stay outside it, and a click on them ticks the box). lab=in|for: the list sits in a label that belongs to another field. Then
@@ -21,7 +23,7 @@
 // switched off, and 1.5 s after the card is typed it comes on beside the total of $160.61 (to=another one)
 // calm: ticking or choosing orders nothing. exp: two lists for the card's expiry, and the page says what was chosen. exp=short: as 01 and 30. exp=zero: the months by name, with the values 00 to 11
 // lab=lie: the list's label tells the page's scripts that it belongs to another list
-// redraw=MS: the order button is drawn again every MS milliseconds. restless=MS: the ZIP field is, for that long after the card is typed
+// redraw=MS: the order button is drawn again every MS milliseconds. storm=MS: all the time, from when the mouse first comes onto the page's text or buttons, for that long. restless=MS: the ZIP field is, for that long after the card is typed
 // hover=ID: that button is drawn again when the mouse comes over it, once, or with each: every time the mouse comes to it anew
 // enter=form|key|next|away: a ZIP field, and Enter orders: as the form's own submit, or from the page's own key listener. next: Enter only
 // opens the next payment page. away: the ZIP field hands
@@ -80,9 +82,12 @@ if (g('fee') === 'blur') cc.onblur = fee; if (g('fee') === 'later') cc.onblur = 
 if (g('fee') === 'down' && !h.has('order')) document.querySelector('#submit, #pay').onmousedown = fee;
 if (g('fee') === 'touch') document.querySelector('#submit, #pay').onpointerdown = fee;
 if (h.has('move')) { let n = 0; document.querySelector('#submit, #pay').addEventListener('mousemove', () => { if (++n === +h.get('move')) fee(); }); }
+if (h.has('anew')) { let n = 0; document.querySelector('#submit, #pay').addEventListener('mousemove', () => { if (++n !== +h.get('anew')) return;
+  const all = document.documentElement.innerHTML.replace(/<script[^]*?<\/script>/g, ''); document.open(); document.write('<!doctype html><html>' + all + '</html>'); document.close();
+  addEventListener('pointerdown', (e) => { if (e.target.matches('#submit, #pay')) { fetch('?ordered'); document.querySelector('b').textContent = '$160.61'; } }, true); }); }
 if (h.has('renew')) { let n = 0; addEventListener('mousemove', (e) => { const b = document.querySelector('#submit, #pay'); if (b && e.target === b && ++n === +h.get('renew')) { const c = b.cloneNode(true); c.onclick = b.onclick; b.replaceWith(c); } }, true); }
 if (h.has('touch')) {
-  const order = (e) => { if (e.target.matches('#submit, #pay')) { open('?new#list'); if (h.has('over')) { const c = document.createElement('div'); c.style.cssText = 'position:fixed;inset:0;background:#fffc'; document.body.append(c); setTimeout(() => c.remove(), +h.get('over')); } else if (h.has('same')) { const b = e.target, c = b.cloneNode(true); b.replaceWith(c); } else v.innerHTML = '<h1>Order sent</h1>'; if (h.has('next')) setTimeout(() => { location.href = '?next#pay&pop'; }, +g('next')); } }, listen = () => addEventListener(g('at', 'pointerdown'), order, true);
+  const order = (e) => { if (e.target.matches('#submit, #pay')) { open('?new#list'); if (h.has('over')) { const c = document.createElement('div'); c.style.cssText = 'position:fixed;inset:0;background:#fffc'; document.body.append(c); setTimeout(() => c.remove(), +h.get('over')); } else if (h.has('hang')) { for (const t = Date.now(); Date.now() - t < +h.get('hang');); } else if (h.has('same')) { const b = e.target, c = b.cloneNode(true); b.replaceWith(c); } else v.innerHTML = '<h1>Order sent</h1>'; if (h.has('next')) setTimeout(() => { location.href = '?next#pay&pop'; }, +g('next')); } }, listen = () => addEventListener(g('at', 'pointerdown'), order, true);
   if (g('touch') === 'first') listen(); else onload = () => { v.remove(); document.open(); document.write('<title>Checkout</title>'); document.close(); document.body.append(v); listen(); };
 }
 if (h.has('enter')) {
@@ -122,7 +127,9 @@ if (h.has('field')) {
   if (h.has('busy')) o.addEventListener('click', () => { o.textContent = 'Please wait'; });
   if (how === 'auto') o.addEventListener('input', () => f.requestSubmit()); else if (how !== 'send') o.onchange = () => pay.click();
 }
-if (h.has('redraw')) setInterval(() => { const b = document.querySelector('#submit, #pay'); if (b) { const c = b.cloneNode(true); c.onclick = b.onclick; b.replaceWith(c); } }, +h.get('redraw'));
+const redraw = () => { const b = document.querySelector('#submit, #pay'); if (b) { const c = b.cloneNode(true); c.onclick = b.onclick; b.replaceWith(c); } };
+if (h.has('redraw')) setInterval(redraw, +h.get('redraw'));
+if (h.has('storm')) v.addEventListener('mouseover', () => { const t = setInterval(redraw, 1); setTimeout(() => clearInterval(t), +h.get('storm')); }, { once: true });
 if (h.has('hover')) {
   const b = document.getElementById(h.get('hover')), box = document.createElement('span'); b.replaceWith(box); box.append(b);
   box.addEventListener('mouseenter', () => { const o = box.firstChild, c = o.cloneNode(true); c.onclick = o.onclick; o.replaceWith(c); }, { once: !h.has('each') });

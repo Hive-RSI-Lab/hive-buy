@@ -107,6 +107,7 @@ PAID = {"submitted", "succeeded"}
 SETTLED = {"approved", "denied", "expired", "failed", "canceled", "succeeded"}
 CARD_LOOKS = 10   # Link can say approved before its answer carries the card: this many looks, 3 s apart, before the yes counts as one without a card
 ASK_GRACE = dt.timedelta(minutes=10)   # an open ask this far past its prompt, with no watcher left, is asked about at Link
+LINK_TESTED = ("1.6.0",)   # the link-cli versions this file was tested with: a real ask waits for one of them. Add one only after reading what changed in it
 RUN_MB = 1500                          # memory a checkout's own browser and recorder may take
 RUN_MAX = 45 * 60                      # a checkout still going after this is stopped: a hung browser would hold its buy for ever
 DONE_WITHIN = dt.timedelta(hours=6)    # a clean checkout nobody closed with its receipt goes to the owner after this
@@ -292,7 +293,7 @@ def link(*args, timeout=120):
     if bad: raise SystemExit(f"{CMD} buy: refusing to pass {bad} to link-cli (rules 1 and 3)")
     argv = [LINK, *args, "--format", "json"]
     try: p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
-    except FileNotFoundError: die(f"link-cli not found at {LINK}: npm i -g --prefix ~/.local @stripe/link-cli")
+    except FileNotFoundError: die(f"link-cli not found at {LINK}: {link_install()}")
     except subprocess.TimeoutExpired: return None, TIMED_OUT
     out = (p.stdout or "").strip()
     try: j = json.loads(out) if out else None
@@ -305,6 +306,21 @@ def link(*args, timeout=120):
             return None, f"[{code}]" if isinstance(code, str) and re.fullmatch(r"[\w.-]{1,60}", code) else f"exit {p.returncode}"
         return None, (f"[{code}] " if code else "") + scrub(msg or (p.stderr or out or f"exit {p.returncode}").strip())[:600]
     return j, None
+def link_install(): return f"npm i -g --prefix ~/.local @stripe/link-cli@{LINK_TESTED[-1]}"
+def link_version():
+    """The version link-cli says it is, or None when it gives none."""
+    try: p = subprocess.run([LINK, "--version"], capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired): return None
+    m = re.fullmatch(r"v?(\d+\.\d+\.\d+[\w.+-]{0,40})", (p.stdout or "").strip())
+    return m.group(1) if m and p.returncode == 0 else None
+def link_strange(v):
+    """What is wrong with this link-cli version, or "" for a tested one."""
+    if v in LINK_TESTED: return ""
+    return (f"this link-cli is {v}" if v else "link-cli didn't say which version it is") + f", and {CMD} buy was tested with {' and '.join(LINK_TESTED)}"
+def link_known(test):
+    """A real ask goes only through a link-cli whose answers this file was tested with."""
+    no = "" if test else link_strange(link_version())
+    if no: die(f"{no}. Real asks wait until an agent has read what changed in it and added it to LINK_TESTED in buy.py, or until the tested one is back: {link_install()}")
 CARDLIKE = re.compile(r"\b\d(?:[ -]?\d){12,18}\b")   # the same run, typed with spaces or dashes too
 def scrub(s): return CARDLIKE.sub("[card]", s or "")
 
@@ -337,17 +353,20 @@ def shred(bid):
     p.unlink(missing_ok=True); return True
 def revoke(bid, bought=False):
     """Cancel the spend request at Link, which revokes its card: done, cancel and sweep all call this, so a card can't be fetched again.
-    Only an answer that says the request is over counts. One that says it was paid is over for a buy known to be bought, and no cancel for any other."""
-    j, err = link("spend-request", "cancel", bid)
-    return err or (None if says(j) in SETTLED - {"approved"} - (set() if bought else PAID) else NO_WORD)
+    Only an answer that says the request is over counts. One that says it was paid is over for a buy known to be bought, and no cancel for any other (paid)."""
+    j, err = link("spend-request", "cancel", bid); s = says(j)
+    return err or (None if s in SETTLED - {"approved"} - (set() if bought else PAID) else paid_why(s) if s in PAID else NO_WORD)
 def says(j):
     """Link's word on how a request stands, or "" when its answer has none."""
     s = (j or {}).get("status"); return s if isinstance(s, str) else ""
 def paid_why(s): return f"Link says its payment {'went through' if s == 'succeeded' else 'was sent'}, and no checkout of it ran here"
+def paid(b, err):
+    """Link's answer to a cancel (err, from revoke) says this buy was paid, and nobody here knows of that: the owner looks."""
+    return err in {paid_why(s) for s in PAID} and b.get("status") not in ("done", "succeeded") and not b.get("checked")
 def link_no(b, err):
     """Link's own error for a post. A buy from a quote was asked for in the sandbox, which can read the board: there the words stay in the ledger."""
     return "its reason is kept in this machine's buying ledger" if b.get("quote") else err
-def unconfirmed(err): return err in (NO_WORD, TIMED_OUT)   # no answer: Link may have canceled it all the same
+def unconfirmed(err): return err in (NO_WORD, TIMED_OUT, *map(paid_why, PAID))   # no answer: Link may have canceled it all the same
 def not_canceled(b, err):
     """What a post says when the cancel of a card at Link didn't come through."""
     return ("Link didn't confirm that it canceled the card" if unconfirmed(err) else f"Link refused to cancel the card ({link_no(b, err)})") + ": cancel it in the Link app."
@@ -436,18 +455,24 @@ def sweep_one(b):
     elif s in OPEN and not ran_out(b) and not old_card(card_path(bid)): lapse(b)
     else:   # over, or out of time: the card goes, here and at Link
         # a card file on an open ask: Link approved it and its watcher died before it could write that down
-        lost = shred(bid) and s in OPEN; unsaid = no = False
-        if s in OPEN and not lost and not b.get("was_approved"):   # Link's word before the cancel hides it: once approved, never asked again
-            j, err = link("spend-request", "retrieve", bid, timeout=30)
-            word = says(j); lost, unsaid, no = word == "approved", bool(err or not word), word == "denied"
+        file = shred(bid) and s in OPEN; word = ""
+        if s in OPEN or s == "approved":   # Link's word before the cancel hides it
+            j, err = link("spend-request", "retrieve", bid, timeout=30); word = "" if err or says(j) not in OPEN | SETTLED | PAID else says(j)   # a word nobody here knows is no answer
             if word in PAID: return to_check(b, paid_why(word))
-        if no: record({"ev": "sweep", "id": bid, "card_file": None, "status": "denied"})   # declined while nothing here asked Link: nothing to cancel
+        lost = file or s in OPEN and word == "approved"; yes = lost or s in OPEN and yes_no_card(b); no = s in OPEN and word == "denied"; err = None
+        unsaid = s in OPEN and not word and not yes and not b.get("was_approved")
+        if no: record({"ev": "sweep", "id": bid, "card_file": None, "status": "denied", **({"was_approved": True} if lost else {})})   # declined while nothing here asked Link: nothing to cancel
         elif not b.get("revoked"):
-            record({"ev": "sweep", "id": bid, "card_file": None, **revoked(revoke(bid, s == "done")), **({"status": "expired"} if s not in ENDED else {}),
+            err = revoke(bid, s == "done")
+            if paid(b, err): return to_check(b, err)
+            record({"ev": "sweep", "id": bid, "card_file": None, **revoked(err), **({"status": "expired"} if s not in ENDED else {}),
                     **({"was_approved": True} if lost else {}), **({"unsaid": True} if unsaid else {})})
-        if lost and not b.get("unfetched"):
-            post(get(bid, exact=True), f"{wake_name(b)}Approved in Link, but the card was never used and has run out: nothing was bought.", as_="buy")
-        elif s in OPEN and not lost and not b.get("was_approved") and not b.get("renewed_by"):   # Link never let go of it, or nothing asked: nobody has said yet that it is over
+        if (yes or s == "approved") and err and not word:
+            post(get(bid, exact=True), wake_name(b) + "Approved in Link, but the card was never used here and has run out. Link doesn't say how the request ended: the owner looks in the Link app for a payment before anyone asks for this again.", as_="buy")
+        elif yes and not b.get("unfetched"):
+            post(get(bid, exact=True), wake_name(b) + ("Approved in Link, and declined there after that: nothing was bought." if no else
+                 "Approved in Link, but the card was never used and has run out: nothing was bought."), as_="buy")
+        elif s in OPEN and not yes and not b.get("was_approved") and not b.get("renewed_by"):   # Link never let go of it, or nothing asked: nobody has said yet that it is over
             post(get(bid, exact=True), "The request ran out in Link, and Link didn't say whether it was approved: nothing was bought." if unsaid else answer_text(get(bid, exact=True)), as_="buy")
 def lapse(b):
     """An open ask past its time that nothing waits on any more: Link says how it stands."""
@@ -463,18 +488,19 @@ def lapse(b):
     if st not in ENDED: give_up(b); return
     shred(bid); record({"ev": "sweep", "id": bid, "status": st, "card_file": None})
     b = get(bid, exact=True)
-    if not b.get("renewed_by"): post(b, answer_text(b), as_="buy")
+    if not b.get("renewed_by"): post(b, (wake_name(b) if yes_no_card(b) else "") + answer_text(b), as_="buy")
 def give_up(b, more=""):
     """An open ask past its time that Link still holds, with its lock held. It is canceled at Link before it ends here: until then it can still be
     approved. If Link refuses, it stays open here too, which holds up a second ask for the same thing, and the sweep tries again until Link's
-    own expiry. True once it has ended."""
+    own expiry; if its answer tells of a payment, the owner looks. True once it has ended."""
     bid = b["id"]; err = revoke(bid)
+    if paid(b, err): to_check(b, err); return False   # now: a later answer without the word would hide it
     if err:
         if err != b.get("revoke_error"): record({"ev": "note", "id": bid, "revoke_error": err})
         return False
     shred(bid); record({"ev": "sweep", "id": bid, "status": "expired", "card_file": None, "revoked": True})
     b = get(bid, exact=True)
-    if not b.get("renewed_by"): post(b, answer_text(b) + (more if renewable(b) else ""), as_="buy")
+    if not b.get("renewed_by"): post(b, (wake_name(b) if yes_no_card(b) else "") + answer_text(b) + (more if renewable(b) else ""), as_="buy")
     return True
 
 # ---- a checkout's end ----
@@ -492,6 +518,7 @@ def settle(b, rc=None):
                        "its checkout " + ("died" if rc is None else "stopped") + (" after the order button" if b.get("status") == ORDERED or not b.get("quote") else " once the card number was being typed, before the order button"))
     elif b.get("boxed"):
         shred(bid); err = revoke(bid)
+        if paid(b, err): to_check(b, err); return CHECK
         record({"ev": "checkout", "id": bid, "status": "canceled", "checkout_exit": rc, "card_file": None, "why_cancel": "the checkout stopped before the order button", **revoked(err)})
         post(get(bid, exact=True), f"{wake_name(b)}The checkout for {b.get('item')} at {b.get('merchant')} stopped before the order button: nothing was bought. "
              + ("The card is canceled at Link." if not err else not_canceled(b, err)), as_="buy")
@@ -1068,7 +1095,7 @@ def ask_quoted(a):
         if lock is None: busy(a.quote)
         spec = quote_spec(a); cur, total = spec["currency"], spec["amount"]; no = cap_no(total, cur)
         if no: die(no)
-        month_check(total, cur); no_card(spec); shop_barred(spec["url"], spec["merchant"], a.test); shop_open(spec["url"], spec["merchant"], a.test, True); one_ask(spec)
+        month_check(total, cur); no_card(spec); shop_barred(spec["url"], spec["merchant"], a.test); shop_open(spec["url"], spec["merchant"], a.test, True); one_ask(spec); link_known(a.test)
         if a.check: print(f"check: it would ask Link for {fmt(total, cur)} at {spec['merchant']}: {spec['detail']}. Nothing was asked, posted or recorded."); return
         return create_alone(spec)
 def drop_quotes():
@@ -1153,7 +1180,7 @@ def cmd_ask(a):
             if not shop_rules(spec["url"]): print(f"note: nobody has read {mine['name']}'s own rules in the last 30 days: read its robots.txt and front page for whether an agent may use its checkout, and save the answer in buy-rules.json, before you send this ask")
         spec.update(shops=shops, shops_why=why, chosen=a.chosen or None)
     else: late, spec["deliver_to"] = (), right_place(None, False)
-    shop_open(spec["url"], spec["merchant"], a.test); one_ask(spec, late)
+    shop_open(spec["url"], spec["merchant"], a.test); one_ask(spec, late); link_known(a.test)
     if a.check:
         print(f"check: passes every refusal a{' test' if a.test else ' real'} ask makes; it would ask Link for {fmt(amount, cur)} at {a.merchant.strip()[:120]}"
               f" ({fmt(goods, cur)} goods, {fmt(ship, cur)} shipping, {fmt(tax, cur)} tax). {f'{coupon_sum(spec, cur)}. ' if coupon else ''}{place_words(spec)}{' ' if spec['deliver_to'] else ''}Nothing was asked, posted or recorded.")
@@ -1254,6 +1281,7 @@ def over_limit(bid):
         no = get(bid, exact=True)["over"]
         try: err = revoke(bid)
         except SystemExit: err = NO_WORD   # link-cli is gone: the post and the watcher are needed all the more
+        if paid(get(bid, exact=True), err): to_check(get(bid, exact=True), err); die(f"{err}: {bid} now waits for the owner to look at the shop")
         record({"ev": "cancel_failed" if err else "cancel", "id": bid, "why_cancel": no, **revoked(err), **({} if err else {"status": "canceled"})})
     if err:
         pid = watch(bid)
@@ -1328,7 +1356,7 @@ def renew(a):
         if now() > until: die(f"{b['id']} is past its {RENEW_HOURS} h, so it can't be renewed: {anew}, from the agent")
         no = cap_no(b["amount"], b["currency"])
         if no: die(no)
-        shop_barred(b.get("url"), b.get("merchant"), b.get("test"))
+        link_known(b.get("test")); shop_barred(b.get("url"), b.get("merchant"), b.get("test"))
         shop_open(b.get("url"), b.get("merchant"), b.get("test"), b.get("quote"), b["id"])
         month_check(b["amount"], b["currency"], skip=(b["id"],))
         if b.get("boxed"): box_month_check(b["amount"], b["currency"], skip=(b["id"],))
@@ -1354,7 +1382,8 @@ def renew(a):
             if bad or st not in ("expired", "canceled", "failed"):
                 record({"ev": "renewing", "id": b["id"], "renewed_by": None})
                 if st == "approved": record({"ev": "note", "id": b["id"], "unfetched": True})
-                if st in PAID: to_check(b, paid_why(st))
+                told = paid_why(st) if st in PAID else err if paid(b, err) else ""   # the word may come only with the cancel
+                if told: to_check(b, told); die(f"{told}: {b['id']} now waits for the owner to look at the shop, and is not asked again")
                 die(f"Link would not cancel {b['id']}, which it says is {st or 'of unknown status'}: not asking a second time while the first may still be approved."
                     f" Try again in a few minutes ({link_no(b, err)})")
     spec = {k: b.get(k) for k in ("merchant", "url", "item", "detail", "amount", "currency", "shipping", "tax", "lines", "why", "thread", "test", "agent", "shops", "shops_why", "chosen", *QUOTED)} | {"deliver_to": place} | {k: b[k] for k in ("coupon", "walk_cart") if b.get(k)}
@@ -1399,7 +1428,9 @@ def cmd_wait(a):
                       "--output-file", str(out), timeout=min(left, 600) + 60)
         bare = says(j) == "approved" and not out.is_file(); looks += bare   # link-cli writes no file, and says nothing, when the answer has no card
         if says(j) in SETTLED and not (bare and looks < CARD_LOOKS and not b.get("over")): break
-        if bare: time.sleep(3); continue
+        if bare:
+            if not b.get("was_approved"): record({"ev": "note", "id": b["id"], "was_approved": True}); b = get(b["id"], exact=True)   # an approved one is never asked again, whatever Link says next
+            time.sleep(3); continue
         if says(j) not in OPEN: shred(b["id"])   # no answer yet, or a word nobody here knows: a card file beside it is not an approval
         if says(j) == "requires_action" and a.wake:
             if not b.get("action_posted") and not b.get("over"):
@@ -1418,6 +1449,7 @@ def cmd_wait(a):
                 k, _ = link("spend-request", "retrieve", b["id"], timeout=30)   # the lock may have taken minutes: a yes given meanwhile is never canceled
                 if says(k) and says(k) not in SETTLED | PAID and not cur.get("was_approved") and give_up(cur, f" (`{b['agent']}` is woken when you answer.)"):
                     print(f"{b['id']} is expired"); return
+            if get(b["id"], exact=True)["status"] == CHECK: print(f"{b['id']} is {CHECK}: the owner is asked to look at the shop"); return   # the cancel's answer told of a payment
             if refused: print(f"{b['id']} could not be canceled at Link, so it stays open here. The sweep tries again"); return
             refused = True; continue   # the owner may have answered just now: one more look at Link, which also fetches the card
         if time.time() >= deadline:
@@ -1440,6 +1472,7 @@ def cmd_wait(a):
         if bare: no = f"Link gave no card with its yes. To buy it after all, {cur['agent']} asks with a new request."
         if st == "approved" and no:   # the owner was asked for less than this card can be charged: it goes unused
             shred(b["id"]); err = revoke(b["id"])
+            if paid(cur, err): to_check(cur, err); print(f"{b['id']}: {err}. The owner is asked to look"); return
             record({**ev, "status": "canceled", "was_approved": True, "card_file": None, "why_cancel": no, **({"buffer": extra} if extra else {}), **revoked(err)})
             post(get(b["id"], exact=True), f"{wake}Approved in Link, but the card was not used and nothing was bought. {cur.get('over_said') or no} " + ("" if cur.get("over") or bare else "No post here had said that. ")
                  + ("The card is canceled at Link." if not err else not_canceled(b, err)), as_=by)
@@ -1457,7 +1490,7 @@ def cmd_wait(a):
                 f" {b['agent']} checks out now, on screen record, and posts the receipt here."
                 + (f" (Card file: {CMD} buy card {b['id']}; then {CMD} buy done {b['id']} --recording PATH --receipt PATH.)" if wake else ""), as_=by)
         print(f"card file: {out} (0600; use it for this one checkout, never print it)\nthen: {CMD} buy done {b['id']} --recording PATH --receipt PATH")
-    else: post(b, (wake if st == "denied" else "") + answer_text(b) + (f" (`{b['agent']}` is woken when you answer.)" if a.wake and st == "expired" and renewable(b) else ""), as_=by)
+    else: post(b, (wake if st == "denied" or yes_no_card(b) else "") + answer_text(b) + (f" (`{b['agent']}` is woken when you answer.)" if a.wake and st == "expired" and renewable(b) else ""), as_=by)
 
 def wake_name(b):
     """@agent, for a post that should wake the one who asked; "" when its name isn't one."""
@@ -1465,11 +1498,15 @@ def wake_name(b):
 def answer_text(b):
     """What Link's answer, other than an approval, says in the thread."""
     st = b["status"]
+    if st != "denied" and yes_no_card(b): return f"Approved in Link, but its card never came here, and now Link says the request is {st}: nothing bought. To buy it after all, {b['agent']} asks with a new request."
     if st == "expired" and renewable(b):
         return f"Link's prompt lapsed without an answer: nothing bought. Ask Link again on this card sends a fresh prompt for the same cart until {hm(b['renew_until'])}."
     return {"denied": "Declined in Link: nothing bought.", "expired": "The request expired in Link without an answer: nothing bought.",
             "canceled": "Canceled: nothing bought."}.get(st, f"Link says {st}: nothing bought.")
 
+def yes_no_card(b):
+    """Link said yes to it (not one that was asked wrongly, `over`). For a buy still open, or over without a card: its card never came here."""
+    return bool(b.get("was_approved") and not b.get("over"))
 def renewable(b):
     """An unanswered ask that hive buy renew (the card's Ask Link again) may still send again."""
     t = parse_t(b.get("renew_until"))
@@ -1851,9 +1888,12 @@ def cmd_cancel(a):
         shred(bid)
         if b["status"] in ENDED:
             if b.get("revoked"): print(f"{bid} already {b['status']}, card canceled at Link"); return
-            err = revoke(bid, b["status"] == "done"); record({"ev": "revoke", "id": bid, "card_file": None, **revoked(err)})
+            err = revoke(bid, b["status"] == "done")
+            if paid(b, err): to_check(b, err); die(f"{err}: {bid} now waits for the owner to look at the shop")
+            record({"ev": "revoke", "id": bid, "card_file": None, **revoked(err)})
             print(f"{bid} already {b['status']}; " + ("card canceled at Link" if not err else "Link didn't confirm the cancel" if unconfirmed(err) else f"Link refused the cancel: {err}")); return
         err = revoke(bid)
+        if paid(b, err): to_check(b, err); die(f"{err}: {bid} now waits for the owner to look at the shop")
         record({"ev": "cancel_failed" if err else "cancel", "id": bid, "card_file": None, "why_cancel": why, **revoked(err), **({} if err else {"status": "canceled"})})
     b = get(bid, exact=True)
     if err:
@@ -1937,7 +1977,7 @@ def audit_one(bid, b, evs, scan=False):
         r["card_gone"] = ("breach", f"card file still at {cf}") if os.path.lexists(cf) else ("ok", "")
         return r
     r["link_approved"] = ("ok", "") if any(e.get("ev") == "status" and e.get("status") == "approved" for e in mine) else \
-        ("breach", "no approval from Link in the ledger")
+        ("breach", (f"{b['why_check']}: " if done.get("checked") == "ordered" and b.get("why_check") else "") + "no approval from Link in the ledger")
     ch = done.get("charged")
     r["total"] = ("unmet", "charged not recorded") if ch is None else ("breach", off_total(b, ch)) if off_total(b, ch) else ("ok", "")
     r["card_gone"] = ("breach", f"card file still at {cf}") if os.path.lexists(cf) else ("ok", "") if b.get("revoked") else \
@@ -2150,6 +2190,8 @@ def cmd_setup(a):
     j, err = link("auth", "status", timeout=30)
     signed = signed_in(j, err)
     print(f"link-cli: {LINK}  " + ("signed in" if signed else f"not signed in ({err or 'no session'})"))
+    v = link_version(); no = link_strange(v)
+    print(f"link-cli's version: {v} (tested)" if not no else f"WARNING: {no}. Real asks are refused until an agent has read what changed in it. The tested one: {link_install()}")
     print(f"cap a purchase: {fmt(round(cap_usd() * 100))} (Link's own: $500); cards: {CARDS} (0700, files 0600, swept)")
     if not signed:
         print("Signing in to Link is the person's step. They start it from Settings › Buying and approve it in their Link app."
